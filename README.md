@@ -17,6 +17,9 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > (tokenizer + tree builder v0, pinned by system tests over the site-smoke
 > fixtures), `rowser-css` parses stylesheets, matches selectors against the
 > DOM, and resolves the cascade (v0, pinned over the fixture stylesheets),
+> `rowser-layout` builds the box tree from DOM + cascade and lays out the
+> CSS box model with block/inline flow (v0, pinned over the fixture pages;
+> flex/grid/position follow),
 > the `scripts/verify.sh` Rust gate is green, and the `rowser-smoke`
 > site-smoke harness runs a local fixture suite through the gate. This repository holds the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
