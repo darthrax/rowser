@@ -1506,6 +1506,9 @@ dependencies = [
 [[package]]
 name = "rowser-css"
 version = "0.1.0"
+dependencies = [
+ "rowser-dom",
+]
 
 [[package]]
 name = "rowser-dom"

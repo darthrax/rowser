@@ -6,3 +6,8 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Our own DOM crate (Tier C): selector matching and the `<style>` extraction
+# glue run over rowser-dom trees (docs/decisions.md D2/D32).
+rowser-dom = { path = "../rowser-dom" }
