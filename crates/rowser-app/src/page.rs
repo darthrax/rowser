@@ -195,6 +195,21 @@ fn paint_box(
                             push_control_box(list, fragment, is_checked, kind);
                         }
                     }
+                    // Empty-control boxes (leg 30, D45): an intrinsic-marked
+                    // run whose text is empty paints its box — a 1 px border
+                    // ring around the box fragment, the control's stand-in
+                    // look. Toggleable runs keep the D43 square box (an
+                    // empty-valued checkbox/radio is toggleable, and the
+                    // ring would double-paint its fragment).
+                    for run in segment.runs.iter() {
+                        if !run.intrinsic_box || !run.text.is_empty() || toggle_kind(run).is_some()
+                        {
+                            continue;
+                        }
+                        for fragment in &run.fragments {
+                            push_intrinsic_box(list, fragment);
+                        }
+                    }
                 }
                 // The focus ring (leg 21): the path's remaining slice must
                 // be exactly [segment, run] to name a run in this group;
@@ -280,6 +295,54 @@ fn push_control_box(list: &mut DisplayList, fragment: &RectF, checked: bool, kin
             y: fragment.y + inset,
             width: side - 2.0 * inset,
             height: side - 2.0 * inset,
+        },
+        CONTROL_BOX,
+    );
+}
+
+/// Paints one empty control's box (leg 30, D45): a 1 px border ring around
+/// the run's intrinsic box fragment — the rectangular sibling of the D43
+/// control box. The interior stays the canvas (an empty control carries no
+/// ink). Strips pixel-snap like every rect (D23).
+fn push_intrinsic_box(list: &mut DisplayList, fragment: &RectF) {
+    // Border ring: top, right, bottom, left (the push_control_box order).
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x,
+            y: fragment.y,
+            width: fragment.width,
+            height: 1.0,
+        },
+        CONTROL_BOX,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x + fragment.width - 1.0,
+            y: fragment.y + 1.0,
+            width: 1.0,
+            height: fragment.height - 2.0,
+        },
+        CONTROL_BOX,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x,
+            y: fragment.y + fragment.height - 1.0,
+            width: fragment.width,
+            height: 1.0,
+        },
+        CONTROL_BOX,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x,
+            y: fragment.y + 1.0,
+            width: 1.0,
+            height: fragment.height - 2.0,
         },
         CONTROL_BOX,
     );
@@ -1006,5 +1069,72 @@ mod tests {
             2,
             "the two text glyphs stay, the checkbox's go"
         );
+    }
+
+    // --- Empty-control boxes (leg 30, D45) ---------------------------------------
+    //
+    // An intrinsic-box run whose text is empty paints its box: a 1 px
+    // border ring around the box fragment (the D43 control box's
+    // rectangular sibling). Toggleable runs keep the D43 square box.
+
+    #[test]
+    fn should_paint_an_empty_controls_box_ring() {
+        // <body><input></body>: the empty input's box is (0, 0, 160, 16)
+        // (10 em at 16 px); the ring strips pixel-snap like every rect.
+        let list = list_of("<body><input></body>");
+        assert_eq!(
+            box_strips(&list),
+            vec![
+                Rect::new(0, 0, 160, 1),
+                Rect::new(159, 1, 1, 14),
+                Rect::new(0, 15, 160, 1),
+                Rect::new(0, 1, 1, 14),
+            ],
+            "the empty control's border ring"
+        );
+    }
+
+    #[test]
+    fn should_not_paint_a_ring_for_a_value_carrying_control() {
+        // v0: the box paints only while the control's value is empty —
+        // a valued control keeps its D41/D42 value-text look.
+        let list = list_of("<body><input type=\"text\" value=\"A\"></body>");
+        assert!(
+            box_strips(&list).is_empty(),
+            "a value-carrying control has no box (v0)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_square_box_for_an_empty_checkbox() {
+        // An empty-valued checkbox is toggleable: the D43 square box (at
+        // the box fragment's origin) owns its look; the ring would
+        // double-paint the fragment.
+        let list = list_of("<body><input type=\"checkbox\" value=\"\"></body>");
+        assert_eq!(
+            box_strips(&list),
+            vec![
+                Rect::new(0, 0, 16, 1),
+                Rect::new(15, 1, 1, 14),
+                Rect::new(0, 15, 16, 1),
+                Rect::new(0, 1, 1, 14),
+            ],
+            "the D43 square box, not the ring"
+        );
+    }
+
+    #[test]
+    fn should_rasterize_an_empty_controls_box() {
+        let list = list_of("<body><input></body>");
+        let mut fb = Framebuffer::new(640, 360);
+        list.rasterize(&mut fb);
+        let box_color = box_color();
+        // One pixel inside each ring strip.
+        assert_eq!(fb.pixel(80, 0), Some(box_color), "top strip");
+        assert_eq!(fb.pixel(159, 8), Some(box_color), "right strip");
+        assert_eq!(fb.pixel(80, 15), Some(box_color), "bottom strip");
+        assert_eq!(fb.pixel(0, 8), Some(box_color), "left strip");
+        // The interior stays the canvas (an empty control carries no ink).
+        assert_eq!(fb.pixel(80, 8), Some(Color::WHITE));
     }
 }

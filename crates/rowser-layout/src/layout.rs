@@ -32,7 +32,7 @@ use std::fmt;
 
 use rowser_css::Stylesheet;
 use rowser_dom::Document;
-use rowser_text::{LineBox, TextDirection, font_metrics, layout_lines};
+use rowser_text::{LineBox, PlacedGlyph, TextDirection, font_metrics, layout_lines};
 
 use crate::box_tree::{BoxChild, LayoutBox, RunIdentity, build};
 use crate::style::BoxStyle;
@@ -138,6 +138,11 @@ pub struct LaidRun {
     /// y-down; the font's content area: ascent above and descent below the
     /// baseline, D39).
     pub fragments: Vec<RectF>,
+    /// Whether the run is an intrinsic-marked form control (leg 30, D45):
+    /// while the run's text is empty, layout places its box fragment (a
+    /// [`INTRINSIC_BOX_WIDTH_EM`]-wide rect at its pen) instead of text
+    /// fragments.
+    pub intrinsic_box: bool,
 }
 
 /// A laid-out box: computed style plus absolute border-box geometry plus
@@ -381,6 +386,47 @@ fn layout_box(
                         content_width,
                     )
                     .map_err(LayoutError::Text)?;
+                    let line_height_px = paragraph.line_height_px;
+                    // D45: intrinsic control boxes — an empty-valued
+                    // control run (intrinsic-marked with empty text)
+                    // lays out as a fixed-width box at its pen position
+                    // instead of shaped text (there is none). A box-only
+                    // segment (no shaped text at all) gets one synthesized
+                    // blank line.
+                    let control_box_width = INTRINSIC_BOX_WIDTH_EM * style.font_size_px;
+                    let mut line_boxes: Vec<LineBox> = paragraph.lines;
+                    if line_boxes.is_empty()
+                        && segment
+                            .runs
+                            .iter()
+                            .any(|run| run.intrinsic_box && run.text.is_empty())
+                    {
+                        line_boxes.push(LineBox {
+                            glyphs: Vec::new(),
+                            width_px: 0.0,
+                        });
+                    }
+                    // Assign each box to a line: the first line with a glyph
+                    // at or after the run's offset, else the last line (the
+                    // box ends the segment's text).
+                    let assignments: Vec<(usize, usize, usize)> = segment
+                        .runs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, run)| run.intrinsic_box && run.text.is_empty())
+                        .map(|(run_index, _)| {
+                            let offset = ranges[run_index].start;
+                            let line_index = line_boxes
+                                .iter()
+                                .position(|line| {
+                                    line.glyphs
+                                        .iter()
+                                        .any(|placed| placed.glyph.cluster as usize >= offset)
+                                })
+                                .unwrap_or(line_boxes.len() - 1);
+                            (line_index, run_index, offset)
+                        })
+                        .collect();
                     let mut laid_runs: Vec<LaidRun> = segment
                         .runs
                         .iter()
@@ -388,12 +434,45 @@ fn layout_box(
                             text: run.text.clone(),
                             style: run.style.clone(),
                             identity: run.identity.clone(),
+                            intrinsic_box: run.intrinsic_box,
                             fragments: Vec::new(),
                         })
                         .collect();
-                    let mut lines = Vec::with_capacity(paragraph.lines.len());
-                    for line in paragraph.lines {
+                    let mut lines = Vec::with_capacity(line_boxes.len());
+                    for (line_index, mut line) in line_boxes.into_iter().enumerate() {
                         let baseline_y = cursor + ascent_px;
+                        // Place this line's intrinsic boxes (run order): each
+                        // at its pen — the original glyph positions plus the
+                        // prior boxes' widths on this line — then shift the
+                        // glyphs at or after each box's offset past it, so
+                        // following content clears the box (v0: the box does
+                        // not participate in line breaking; recorded).
+                        let mut extra = 0.0;
+                        for &(box_line, run_index, offset) in &assignments {
+                            if box_line != line_index {
+                                continue;
+                            }
+                            let pen =
+                                pen_at(&line.glyphs, offset, style.font_size_px, text.units_per_em)
+                                    + extra;
+                            laid_runs[run_index].fragments.push(RectF {
+                                x: content_x + pen,
+                                y: baseline_y - ascent_px,
+                                width: control_box_width,
+                                height: text.em_height_per_em * style.font_size_px,
+                            });
+                            extra += control_box_width;
+                        }
+                        if extra > 0.0 {
+                            for placed in &mut line.glyphs {
+                                let cluster = placed.glyph.cluster as usize;
+                                let boxes_before = assignments
+                                    .iter()
+                                    .filter(|&&(bl, _, o)| bl == line_index && o <= cluster)
+                                    .count();
+                                placed.x_px += boxes_before as f32 * control_box_width;
+                            }
+                        }
                         for (run_index, range) in ranges.iter().enumerate() {
                             if let Some(fragment) = run_fragment(
                                 &line,
@@ -409,7 +488,7 @@ fn layout_box(
                                 laid_runs[run_index].fragments.push(fragment);
                             }
                         }
-                        cursor += paragraph.line_height_px;
+                        cursor += line_height_px;
                         lines.push(LaidLine { baseline_y, line });
                     }
                     laid_segments.push(LaidSegment {
@@ -454,6 +533,11 @@ fn layout_box(
     Ok((laid, margin_top + border_box_height + margin_bottom))
 }
 
+/// The v0 intrinsic width of an empty control's box (leg 30, D45): 10 em
+/// — a barebones stand-in for the UA default input width (the `size`
+/// attribute is not honored; a recorded refinement).
+const INTRINSIC_BOX_WIDTH_EM: f32 = 10.0;
+
 /// One run's hit fragment on a laid line (D39): the absolute rectangle
 /// spanning the run's non-whitespace glyphs on the line — from the leftmost
 /// glyph's pen to the rightmost glyph's advance point, over the font's
@@ -495,6 +579,22 @@ fn run_fragment(
         y: baseline_y - ascent_px,
         width: right - left,
         height: em_height_px,
+    })
+}
+
+/// The pen x at a byte offset of the shaped text on a laid line (internal,
+/// leg 30/D45): the first glyph at or after the offset's pen; the last
+/// glyph's advance point when the offset ends the line; 0 for a glyph-less
+/// line. Glyphs are in logical order (clusters ascend in LTR — v0 shapes
+/// LTR).
+fn pen_at(glyphs: &[PlacedGlyph], offset: usize, size_px: f32, units_per_em: f32) -> f32 {
+    for placed in glyphs {
+        if placed.glyph.cluster as usize >= offset {
+            return placed.x_px;
+        }
+    }
+    glyphs.last().map_or(0.0, |placed| {
+        placed.x_px + placed.glyph.x_advance as f32 * size_px / units_per_em
     })
 }
 
@@ -952,5 +1052,103 @@ mod tests {
             }],
             "the fragment spans the edited ink"
         );
+    }
+
+    // --- Intrinsic control boxes (leg 30, D45) ----------------------------------
+    //
+    // An empty-valued control run lays out as a fixed-width (10 em) box at
+    // its pen position: the box fragment replaces the (nonexistent) text
+    // fragment, and the box width shifts the line's glyphs at or after the
+    // run's offset so following content clears it. A box-only segment (no
+    // shaped text) gets one synthesized blank line.
+
+    /// The intrinsic box width in px at `size_px` (10 em, D45).
+    fn control_box_width(size_px: f32) -> f32 {
+        10.0 * size_px
+    }
+
+    #[test]
+    fn should_lay_out_an_empty_control_as_an_intrinsic_box() {
+        // <p>AB <input></p>: joined "AB" (A 8.0 + B 9.6) — the run's
+        // offset ends the text, so the box sits at the last advance point.
+        let result = layout_html("<body><p>AB <input type=\"text\"></p></body>", 640.0)
+            .expect("layout must not fail");
+        let segment = &inline_of(&result).segments[0];
+        assert_eq!(segment.runs.len(), 2);
+        assert_eq!(segment.runs[1].text, "");
+        assert!(segment.runs[1].intrinsic_box);
+        assert_eq!(segment.runs[1].fragments.len(), 1, "one box fragment");
+        let fragment = segment.runs[1].fragments[0];
+        assert_close(fragment.x, 17.6, "the box sits at the pen after \"AB\"");
+        assert_close(fragment.y, 0.0, "the box spans the line's content area");
+        assert_close(fragment.width, control_box_width(16.0), "10 em wide");
+        assert_close(fragment.height, em_height(16.0), "one em tall");
+        // The text run's fragment is untouched by the box.
+        assert_close(segment.runs[0].fragments[0].width, 17.6, "the AB ink");
+    }
+
+    #[test]
+    fn should_shift_following_text_past_an_intrinsic_box() {
+        // <p>AB <input> CD</p>: joined "AB CD" — the box's offset is 3
+        // (after "AB "); the first glyph at or after it is 'C' at 22.4,
+        // so the box lands there and C/D shift past the 160 px width.
+        let result = layout_html("<body><p>AB <input type=\"text\"> CD</p></body>", 640.0)
+            .expect("layout must not fail");
+        let segment = &inline_of(&result).segments[0];
+        let fragment = segment.runs[1].fragments[0];
+        assert_close(fragment.x, 22.4, "the box sits at the pen after the gap");
+        assert_close(fragment.width, control_box_width(16.0), "10 em wide");
+        let cd = &segment.runs[2].fragments[0];
+        assert_close(cd.x, 182.4, "CD clears the box (22.4 + 160)");
+        // C maps (700 units = 11.2 px); D is unmapped (.notdef, 300 units
+        // = 4.8 px — D39's advance table), so the fragment spans 16.0.
+        assert_close(cd.width, 16.0, "C 11.2 + .notdef 4.8 past the shift");
+    }
+
+    #[test]
+    fn should_lay_out_a_lone_empty_control_on_its_own_line() {
+        // <p><input></p>: no shaped text at all — one synthesized blank
+        // line carries the box at the content origin.
+        let result = layout_html("<body><p><input type=\"text\"></p></body>", 640.0)
+            .expect("layout must not fail");
+        let segment = &inline_of(&result).segments[0];
+        assert_eq!(segment.lines.len(), 1, "the synthesized blank line");
+        let fragment = segment.runs[0].fragments[0];
+        assert_close(fragment.x, 0.0, "the box at the content origin");
+        assert_close(fragment.y, 0.0, "the line's content area");
+        assert_close(fragment.width, control_box_width(16.0), "10 em wide");
+        assert_close(fragment.height, em_height(16.0), "one em tall");
+    }
+
+    #[test]
+    fn should_place_two_adjacent_empty_controls_side_by_side() {
+        // Both runs sit at offset 0 with no glyphs: the first box takes
+        // the origin, the second clears it (the prior boxes' widths).
+        let result = layout_html(
+            "<body><p><input type=\"text\"><input type=\"text\"></p></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let segment = &inline_of(&result).segments[0];
+        assert_eq!(segment.lines.len(), 1);
+        let first = segment.runs[0].fragments[0];
+        let second = segment.runs[1].fragments[0];
+        assert_close(first.x, 0.0, "the first box at the origin");
+        assert_close(second.x, control_box_width(16.0), "the second clears it");
+    }
+
+    #[test]
+    fn should_not_box_a_value_carrying_control() {
+        // The box geometry applies only while the run's text is empty:
+        // a valued control shapes its text like any run (D41/D42).
+        let result = layout_html(
+            "<body><p><input type=\"text\" value=\"A\"></p></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let segment = &inline_of(&result).segments[0];
+        let fragment = segment.runs[0].fragments[0];
+        assert_close(fragment.x, 0.0, "the A ink at the origin");
+        assert_close(fragment.width, 8.0, "A's advance, not the box width");
     }
 }

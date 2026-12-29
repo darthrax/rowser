@@ -82,6 +82,15 @@ pub struct InlineRun {
     /// Which source element produced the run, for hit-testing (None for
     /// text outside any inline element).
     pub identity: Option<RunIdentity>,
+    /// Whether the run is a form control that lays out as an intrinsic
+    /// box while its text is empty (leg 30, D45): an empty-valued control
+    /// has no text to shape, so layout gives it a fixed-width box fragment
+    /// (the control's stand-in geometry) instead of leaving it
+    /// fragment-less — unclickable, unfocusable, invisible. Set on every
+    /// control run (`input`/`select`/`textarea`/`button`); layout and
+    /// paint act on it only while the run's text is empty, so an edit
+    /// that empties a valued control lands on the same box geometry.
+    pub intrinsic_box: bool,
 }
 
 /// The interaction identity of a run (D39): the source element behind it.
@@ -457,7 +466,25 @@ fn group_runs(parts: Vec<PendingPart>) -> Vec<InlineRun> {
     let mut owner: Option<usize> = None;
     for part in parts {
         let words: Vec<&str> = part.text.split_whitespace().collect();
+        let is_control = part
+            .identity
+            .as_ref()
+            .is_some_and(|identity| is_control(&identity.tag));
         if words.is_empty() {
+            if part.text.is_empty() && is_control {
+                // D45: an empty-valued control is still a run — its
+                // intrinsic box (layout) stands in for the missing text.
+                // The zero-width range keeps the runs' texts concatenating
+                // to the segment's normalized text.
+                ranges.push((text.len(), text.len()));
+                runs.push(InlineRun {
+                    text: String::new(),
+                    style: part.style.clone(),
+                    identity: part.identity.clone(),
+                    intrinsic_box: true,
+                });
+                continue;
+            }
             // Whitespace-only or empty part: no run; its whitespace keeps
             // the gap open for the next part.
             if !part.text.is_empty() {
@@ -487,6 +514,7 @@ fn group_runs(parts: Vec<PendingPart>) -> Vec<InlineRun> {
             text: String::new(),
             style: part.style.clone(),
             identity: part.identity.clone(),
+            intrinsic_box: is_control,
         });
         owner = Some(runs.len() - 1);
     }
@@ -1103,6 +1131,88 @@ mod tests {
                 checked: false,
             }),
             "the label text carries the label identity"
+        );
+    }
+
+    // Leg 30 (D45): an empty-valued control is still a run — it carries
+    // the intrinsic-box marker so layout gives it box geometry (an empty
+    // control has no text to shape, and fragment-less means unclickable).
+    // Whitespace-only and non-control empty parts still normalize away.
+
+    #[test]
+    fn should_give_an_empty_text_input_an_intrinsic_run() {
+        let root = build_html("<body><p>AB <input type=\"text\"></p></body>");
+        let runs = &block_inline(first_block(&root))[0].runs;
+        assert_eq!(
+            run_texts(runs),
+            ["AB", ""],
+            "the empty input is a zero-text run after the label text"
+        );
+        assert!(
+            runs[1].intrinsic_box,
+            "the empty input carries the intrinsic-box marker"
+        );
+        assert_eq!(
+            runs[1].identity,
+            Some(RunIdentity {
+                tag: "input".to_owned(),
+                href: None,
+                input_type: Some("text".to_owned()),
+                name: None,
+                checked: false,
+            }),
+            "the empty input keeps its identity"
+        );
+    }
+
+    #[test]
+    fn should_give_empty_textarea_button_and_select_intrinsic_runs() {
+        // Every control family's empty shape: an empty textarea, an
+        // empty button, and a select with no options all show nothing.
+        let root =
+            build_html("<body><textarea></textarea><button></button><select></select></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["", "", ""], "three empty control runs");
+        assert!(
+            runs.iter().all(|run| run.intrinsic_box),
+            "every empty control carries the marker"
+        );
+        let tags: Vec<&str> = runs
+            .iter()
+            .map(|run| {
+                run.identity
+                    .as_ref()
+                    .map(|id| id.tag.as_str())
+                    .unwrap_or("?")
+            })
+            .collect();
+        assert_eq!(tags, ["textarea", "button", "select"], "in source order");
+    }
+
+    #[test]
+    fn should_leave_a_whitespace_only_part_without_a_run() {
+        // The D39 normalization holds for non-controls: a whitespace-only
+        // span and an empty span produce no runs (only empty controls do).
+        let root = build_html("<body><p>AB <span> </span><span></span></p></body>");
+        let runs = &block_inline(first_block(&root))[0].runs;
+        assert_eq!(run_texts(runs), ["AB"], "the empty parts normalize away");
+        assert!(
+            !runs.iter().any(|run| run.intrinsic_box),
+            "no intrinsic marker outside controls"
+        );
+    }
+
+    #[test]
+    fn should_carry_the_intrinsic_marker_on_a_value_carrying_control() {
+        // The marker rides on every control run (layout and paint act on
+        // it only while the run's text is empty), so an edit that empties
+        // a valued control lands on the same box geometry.
+        let root = build_html("<body><input type=\"text\" value=\"AB\"></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["AB"]);
+        assert!(
+            runs[0].intrinsic_box,
+            "the marker is on the control run, valued or not"
         );
     }
 

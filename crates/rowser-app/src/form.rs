@@ -265,6 +265,7 @@ mod tests {
                 checked: false,
             }),
             fragments: Vec::new(),
+            intrinsic_box: false,
         }
     }
 
@@ -386,6 +387,7 @@ mod tests {
             style: Default::default(),
             identity: None,
             fragments: Vec::new(),
+            intrinsic_box: false,
         };
         assert!(!is_text_editable(&bare), "plain text is not a control");
     }
@@ -414,6 +416,7 @@ mod tests {
             style: Default::default(),
             identity: None,
             fragments: Vec::new(),
+            intrinsic_box: false,
         };
         assert!(!is_toggleable(&bare), "plain text is not toggleable");
     }

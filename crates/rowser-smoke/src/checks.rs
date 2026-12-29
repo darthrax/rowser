@@ -1683,6 +1683,133 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: WHITE,
             },
         ],
+        // Leg 30 (D45): empty-control boxes — every shape the intrinsic
+        // box lands on. Measured from the render (probe, D44): the box is
+        // 10 em (160 px) at its pen — after "AAA" at x 24 (the AA fringe
+        // of the mapped ink reaches x 25, so the interior Rect starts at
+        // 26), synthesized at the origin on the box-only lines, after
+        // "BB" at 19.2 (strips snap to 19/178), and at the body level
+        // below the three paragraphs (y 48). Each box pins its four ring
+        // strips plus the white interior; the mapped inks pin as Ink.
+        "empty-controls" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 24,
+                height: 16,
+            },
+            Check::Pixel {
+                x: 100,
+                y: 0,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 100,
+                y: 15,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 24,
+                y: 13,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 183,
+                y: 8,
+                rgb: [0, 0, 0],
+            },
+            Check::Rect {
+                x: 26,
+                y: 1,
+                width: 157,
+                height: 14,
+                rgb: WHITE,
+            },
+            Check::Pixel {
+                x: 80,
+                y: 16,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 80,
+                y: 31,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 0,
+                y: 24,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 159,
+                y: 24,
+                rgb: [0, 0, 0],
+            },
+            Check::Rect {
+                x: 1,
+                y: 17,
+                width: 158,
+                height: 14,
+                rgb: WHITE,
+            },
+            Check::Ink {
+                x: 0,
+                y: 32,
+                width: 18,
+                height: 16,
+            },
+            Check::Pixel {
+                x: 100,
+                y: 32,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 100,
+                y: 47,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 19,
+                y: 40,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 178,
+                y: 40,
+                rgb: [0, 0, 0],
+            },
+            Check::Rect {
+                x: 20,
+                y: 33,
+                width: 158,
+                height: 14,
+                rgb: WHITE,
+            },
+            Check::Pixel {
+                x: 80,
+                y: 48,
+                rgb: [0, 0, 0],
+            },
+            Check::Pixel {
+                x: 80,
+                y: 63,
+                rgb: [0, 0, 0],
+            },
+            Check::Rect {
+                x: 1,
+                y: 49,
+                width: 158,
+                height: 14,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 64,
+                width: 640,
+                height: CANVAS_HEIGHT - 64,
+                rgb: WHITE,
+            },
+        ],
         _ => &[],
     }
 }
@@ -2081,6 +2208,7 @@ mod tests {
             "cookie-banner",
             "divider",
             "empty",
+            "empty-controls",
             "error-404",
             "faq",
             "footer",

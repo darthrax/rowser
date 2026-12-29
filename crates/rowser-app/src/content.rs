@@ -517,4 +517,42 @@ mod tests {
         assert_eq!(glyph_blits(&page), 3, "the edited value shapes");
         assert_eq!(fill_rects(&page), 4, "the toggle applied");
     }
+
+    #[test]
+    fn should_relayout_an_edited_empty_control_value() {
+        // D45: the empty control's box fragment gives way to the edited
+        // value's text geometry on re-layout (v0: the box paints only
+        // while the value is empty).
+        let html = "<body><input type=\"text\"></body>";
+        let mut page = build(html, 640, &fixture_text()).expect("the pipeline must not fail");
+        let run = page_run(&page, &[0, 0, 0]);
+        assert_eq!(run.text, "");
+        assert_eq!(
+            run.fragments,
+            vec![rowser_layout::RectF {
+                x: 0.0,
+                y: 0.0,
+                width: 160.0,
+                height: 16.0,
+            }],
+            "the built page carries the box fragment"
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert(vec![0, 0, 0], "AB".to_owned());
+        page.relayout(&overrides, &BTreeMap::new(), 640, None, &fixture_text())
+            .expect("the relayout must not fail");
+        let run = page_run(&page, &[0, 0, 0]);
+        assert_eq!(run.text, "AB");
+        assert_eq!(glyph_blits(&page), 2, "the edited value shapes");
+        assert_eq!(
+            run.fragments,
+            vec![rowser_layout::RectF {
+                x: 0.0,
+                y: 0.0,
+                width: 17.6,
+                height: 16.0,
+            }],
+            "the value's ink geometry replaces the box"
+        );
+    }
 }

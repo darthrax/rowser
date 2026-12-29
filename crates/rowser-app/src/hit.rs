@@ -541,6 +541,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn should_hit_and_focus_an_empty_controls_box() {
+        // D45: an empty-valued control has box geometry — a point inside
+        // its intrinsic box hits the control run and focuses it (the
+        // fragment-less empty control was unclickable before).
+        let result = layout("<body><input type=\"text\"></body>");
+        let hit = hit_test(&result, 80.0, 8.0).expect("a point inside the box must hit");
+        assert_eq!(hit.path, vec![0, 0, 0], "root child 0, segment 0, run 0");
+        assert_eq!(hit.run.text, "", "the empty control's zero-text run");
+        let mut focus = FocusState::new();
+        assert!(focus.click(Some(&hit)), "an empty text input focuses");
+        assert!(focus.focused().is_some());
+    }
+
     // --- Radio groups (leg 25) ------------------------------------------------
 
     #[test]
