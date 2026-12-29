@@ -1,8 +1,8 @@
 //! The content pipeline as a pure function: an HTML string becomes a
 //! rasterized framebuffer (leg 17, docs/decisions.md D36). Extracted from
 //! the headless render entry point so `--render` and the windowed mode
-//! share one deterministic path: parse ([rowse_dom]) -> stylesheet
-//! ([rowse_css]) -> layout ([rowse_layout]) at `width` -> display-list glue
+//! share one deterministic path: parse ([rowser_dom]) -> stylesheet
+//! ([rowser_css]) -> layout ([rowser_layout]) at `width` -> display-list glue
 //! ([crate::page]) -> CPU rasterizer (D23/D35). File IO, PNG encoding, and
 //! font selection stay with the callers.
 //!
@@ -12,13 +12,15 @@
 //! byte-compared gate reference (D24/D30) and windowed presentation remain
 //! machine-independent.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use rowser_css::stylesheet_from_document;
-use rowser_dom::parse;
-use rowser_layout::{LayoutError, LayoutResult, TextContext, layout};
+use rowser_css::{Stylesheet, stylesheet_from_document};
+use rowser_dom::{Document, parse};
+use rowser_layout::{LayoutError, LayoutResult, TextContext, layout, layout_tree, set_run_text};
 use rowser_render::{DisplayList, Framebuffer};
 
+use crate::hit::RunPath;
 use crate::page::{PaintError, display_list};
 
 /// Why the content pipeline failed. Only the font seam (layout) and the
@@ -30,6 +32,11 @@ pub(crate) enum ContentError {
     Layout(LayoutError),
     /// The display-list glue's raster seam failed (see [`PaintError`]).
     Paint(PaintError),
+    /// An edited control's run path no longer names a run in the rebuilt
+    /// tree (leg 24): the kept document and the edit state disagree — an
+    /// internal inconsistency (D35 precedent: signal it, never silently
+    /// drop the edit).
+    StaleOverride(RunPath),
 }
 
 impl fmt::Display for ContentError {
@@ -37,18 +44,28 @@ impl fmt::Display for ContentError {
         match self {
             Self::Layout(err) => write!(f, "{err}"),
             Self::Paint(err) => write!(f, "{err}"),
+            Self::StaleOverride(path) => write!(
+                f,
+                "the edited control at path {path:?} no longer exists in the page"
+            ),
         }
     }
 }
 
 impl std::error::Error for ContentError {}
 
-/// A built page: the laid-out tree, its display list, and its total
-/// height — the pieces the scroll (D37) and focus (leg 21) seams need. The
-/// list is built once (glyph rasterization included); scrolling only
-/// translates and re-rasterizes it, and a focus change rebuilds it from
-/// the kept tree.
+/// A built page: the parsed document and its stylesheet (kept for the
+/// form-edit re-layout, leg 24), the laid-out tree, its display list, and
+/// its total height — the pieces the scroll (D37), focus (leg 21), and
+/// form-edit (leg 24) seams need. The list is built once (glyph
+/// rasterization included); scrolling only translates and re-rasterizes
+/// it, a focus change rebuilds it from the kept tree, and a form edit
+/// re-layouts through [`Page::relayout`].
 pub(crate) struct Page {
+    /// The parsed document (the re-layout source, leg 24).
+    document: Document,
+    /// The document's stylesheet (the re-layout source, leg 24).
+    sheet: Stylesheet,
     /// The laid-out tree: hit-testing consumes its D39 run fragments.
     result: LayoutResult,
     /// The display list of the whole document, at the top of the content,
@@ -82,6 +99,35 @@ impl Page {
         self.list = list;
         Ok(())
     }
+
+    /// Re-layouts the page with edited control values applied (the form-edit
+    /// seam, leg 24): rebuilds the box tree from the kept document, rewrites
+    /// each edited control's run text ([`set_run_text`]), re-runs layout at
+    /// `width` px, and rebuilds the display list with `focus`. The tree
+    /// structure is identical to the built page (same document, same sheet),
+    /// so the run paths stay valid; an override naming a missing run is an
+    /// internal inconsistency ([`ContentError::StaleOverride`]). Atomic: on
+    /// failure the previous result/list/height stay (D35 precedent).
+    pub(crate) fn relayout(
+        &mut self,
+        overrides: &BTreeMap<RunPath, String>,
+        width: u32,
+        focus: Option<&[usize]>,
+        text: &TextContext<'_>,
+    ) -> Result<(), ContentError> {
+        let mut tree = rowser_layout::build(&self.document, &self.sheet);
+        for (path, value) in overrides {
+            if !set_run_text(&mut tree, path, value) {
+                return Err(ContentError::StaleOverride(path.clone()));
+            }
+        }
+        let result = layout_tree(&tree, width as f32, text).map_err(ContentError::Layout)?;
+        let list = display_list(&result, text, focus).map_err(ContentError::Paint)?;
+        self.content_height = result.height_px;
+        self.result = result;
+        self.list = list;
+        Ok(())
+    }
 }
 
 /// Runs the parse -> stylesheet -> layout -> display-list half of the
@@ -93,6 +139,8 @@ pub(crate) fn build(html: &str, width: u32, text: &TextContext<'_>) -> Result<Pa
     let list = display_list(&result, text, None).map_err(ContentError::Paint)?;
     let content_height = result.height_px;
     Ok(Page {
+        document,
+        sheet,
         result,
         list,
         content_height,
@@ -134,6 +182,7 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hit::run_at;
     use crate::sample::SAMPLE_FONT;
     use rowser_render::Color;
 
@@ -297,5 +346,106 @@ mod tests {
         page.rebuild(None, &fixture_text())
             .expect("the rebuild must not fail");
         assert_eq!(page.list.ops(), unfocused.as_slice());
+    }
+
+    // --- The form-edit re-layout seam (leg 24) --------------------------------
+
+    /// The input fixture: a text input showing "AB" (the root's inline
+    /// group is the body box's child 0; the run is [0, 0, 0]).
+    const INPUT_HTML: &str = "<body><input type=\"text\" value=\"AB\"></body>";
+    /// The input run's path in [`INPUT_HTML`].
+    const INPUT_PATH: [usize; 3] = [0, 0, 0];
+
+    /// The run at `path` in `page` (panics without a run).
+    fn page_run<'p>(page: &'p Page, path: &[usize]) -> &'p rowser_layout::LaidRun {
+        run_at(&page.result, path).expect("the path names a run")
+    }
+    /// Counts the display list's glyph blits.
+    fn glyph_blits(page: &Page) -> usize {
+        page.list
+            .ops()
+            .iter()
+            .filter(|op| matches!(op, rowser_render::PaintOp::DrawGlyph { .. }))
+            .count()
+    }
+
+    #[test]
+    fn should_relayout_with_the_edited_control_value() {
+        let mut page = build(INPUT_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
+        assert_eq!(page_run(&page, &INPUT_PATH).text, "AB");
+        assert_eq!(glyph_blits(&page), 2, "A and B blit (the font maps them)");
+        let mut overrides = BTreeMap::new();
+        overrides.insert(INPUT_PATH.to_vec(), "ABC".to_owned());
+        page.relayout(&overrides, 640, None, &fixture_text())
+            .expect("the relayout must not fail");
+        // The edited value shapes with fresh geometry: three blits, the
+        // fragment spans the new ink (28.8 px at 16 px em).
+        let run = page_run(&page, &INPUT_PATH);
+        assert_eq!(run.text, "ABC");
+        assert_eq!(glyph_blits(&page), 3);
+        assert_eq!(
+            run.fragments,
+            vec![rowser_layout::RectF {
+                x: 0.0,
+                y: 0.0,
+                width: 28.8,
+                height: 16.0,
+            }]
+        ); // The default path (no overrides) stays identical: relayout with an
+        // empty map reproduces the built page's list exactly.
+        let mut plain =
+            build(INPUT_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
+        let built: Vec<_> = plain.list.ops().to_vec();
+        plain
+            .relayout(&BTreeMap::new(), 640, None, &fixture_text())
+            .expect("the relayout must not fail");
+        assert_eq!(
+            plain.list.ops(),
+            built.as_slice(),
+            "an empty override map is a no-op"
+        );
+        assert_eq!(plain.content_height(), page.content_height());
+    }
+
+    #[test]
+    fn should_update_the_content_height_when_an_edit_wraps() {
+        // 40 "ABC" words (33.6 px apart: 28.8 ink + 4.8 space) exceed the
+        // 640 px viewport: the edited value wraps to three lines and the
+        // page grows (the scroll seam's height source follows the edit).
+        let long: String = std::iter::repeat_n("ABC ", 40)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        let mut page = build(INPUT_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
+        assert_eq!(page.content_height(), 16.0, "one line before the edit");
+        let mut overrides = BTreeMap::new();
+        overrides.insert(INPUT_PATH.to_vec(), long);
+        page.relayout(&overrides, 640, None, &fixture_text())
+            .expect("the relayout must not fail");
+        assert_eq!(page.content_height(), 48.0, "three lines of 16 px");
+        assert_eq!(
+            page_run(&page, &INPUT_PATH).fragments.len(),
+            3,
+            "one fragment per line (D39)"
+        );
+    }
+
+    #[test]
+    fn should_report_a_stale_override_and_keep_the_page() {
+        let mut page = build(INPUT_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
+        let before = page.list.ops().to_vec();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(vec![0, 9, 0], "X".to_owned());
+        let err = page
+            .relayout(&overrides, 640, None, &fixture_text())
+            .expect_err("a missing run must fail the relayout");
+        assert!(
+            matches!(err, ContentError::StaleOverride(ref path) if *path == vec![0, 9, 0]),
+            "got {err:?}"
+        );
+        // Atomic: the failed relayout changed nothing.
+        assert_eq!(page.list.ops(), before.as_slice());
+        assert_eq!(page_run(&page, &INPUT_PATH).text, "AB");
+        assert_eq!(page.content_height(), 16.0);
     }
 }

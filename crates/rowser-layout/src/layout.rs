@@ -174,13 +174,27 @@ pub fn layout(
     text: &TextContext<'_>,
 ) -> Result<LayoutResult, LayoutError> {
     let tree = build(document, sheet);
+    layout_tree(&tree, viewport_width, text)
+}
+
+/// Lays out a kept box tree at `viewport_width` px — the layout half of
+/// [`layout`] without the box-tree construction (leg 24: the app re-layouts
+/// a tree after editing a control's value text via
+/// [`crate::box_tree::set_run_text`], keeping the document/CSS stages out
+/// of the edit path).
+#[must_use = "the laid-out tree is the point of the call"]
+pub fn layout_tree(
+    tree: &LayoutBox,
+    viewport_width: f32,
+    text: &TextContext<'_>,
+) -> Result<LayoutResult, LayoutError> {
     let text = TextLayout::new(text)?;
     let viewport = if viewport_width.is_finite() && viewport_width > 0.0 {
         viewport_width
     } else {
         0.0
     };
-    let (root, margin_box_height) = layout_box(&tree, Containing::new(viewport, 0.0), 0.0, &text)?;
+    let (root, margin_box_height) = layout_box(tree, Containing::new(viewport, 0.0), 0.0, &text)?;
     Ok(LayoutResult {
         height_px: root.border_box.y + margin_box_height,
         root,
@@ -487,6 +501,7 @@ fn run_fragment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::box_tree::set_run_text;
 
     /// The committed deterministic fixture font (D28 test-font policy):
     /// compile-time embed keeps layout tests hermetic.
@@ -735,7 +750,8 @@ mod tests {
             run.identity,
             Some(RunIdentity {
                 tag: "a".to_owned(),
-                href: Some("basic.html".to_owned())
+                href: Some("basic.html".to_owned()),
+                input_type: None,
             })
         );
         assert_eq!(run.fragments.len(), 1, "short text stays on one line");
@@ -889,5 +905,50 @@ mod tests {
         };
         let err = layout(&document, &sheet, 640.0, &bad).unwrap_err();
         assert!(matches!(err, LayoutError::Text(_)), "got {err:?}");
+    }
+
+    // Leg 24 (form editing): `layout_tree` lays out a kept box tree directly
+    // (the app re-layouts after editing a control's value text), and the
+    // edited run's new text shapes with fresh hit geometry.
+
+    #[test]
+    fn should_layout_a_kept_tree_equally_to_the_document_entry() {
+        let document =
+            rowser_dom::parse("<body><div><input type=\"text\" value=\"AB\"></div></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let via_document = layout(&document, &sheet, 640.0, &ctx()).unwrap();
+        let via_tree = layout_tree(&build(&document, &sheet), 640.0, &ctx()).unwrap();
+        assert_eq!(
+            via_document, via_tree,
+            "the split halves compose identically"
+        );
+    }
+
+    #[test]
+    fn should_shape_an_edited_run_text_over_a_relaid_tree() {
+        // The form-edit re-layout path: set_run_text rewrites the control
+        // run's value, layout_tree shapes the new text, and the run's
+        // fragment covers the new ink (A+B+C = 8.0 + 9.6 + 11.2 px at
+        // 16 px em; the root-level inline group names the run [0, 0, 0]).
+        let document = rowser_dom::parse("<body><input type=\"text\" value=\"AB\"></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let mut tree = build(&document, &sheet);
+        assert!(set_run_text(&mut tree, &[0, 0, 0], "ABC"));
+        let result = layout_tree(&tree, 640.0, &ctx()).unwrap();
+        let LaidChild::Inline(inline) = &result.root.children[0] else {
+            panic!("expected the root's inline group");
+        };
+        let run = &inline.segments[0].runs[0];
+        assert_eq!(run.text, "ABC");
+        assert_eq!(
+            run.fragments,
+            vec![RectF {
+                x: 0.0,
+                y: 0.0,
+                width: 28.8,
+                height: 16.0,
+            }],
+            "the fragment spans the edited ink"
+        );
     }
 }

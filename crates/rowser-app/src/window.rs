@@ -46,6 +46,7 @@ use rowser_layout::TextContext;
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 
 use crate::content::{self, ContentError, Page};
+use crate::form::{FormKey, FormState};
 use crate::hit::{self, FocusState};
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH, sample_page};
 use crate::scroll::{ScrollInput, ScrollState};
@@ -114,6 +115,10 @@ struct WindowApp {
     /// The focus state of the presented page (leg 21): which run a click
     /// focused; nothing is focusable on the placeholder.
     focus: FocusState,
+    /// The form-editing state of the presented page (leg 24): the editable
+    /// value and caret of the edited controls, keyed by run path; empty
+    /// until the first key reaches a focused editable control.
+    form: FormState,
     /// The last cursor position in window coordinates (physical px,
     /// window top-left — winit's [`WindowEvent::CursorMoved`] space);
     /// `MouseInput` carries no position, so a press consumes the last one.
@@ -147,9 +152,16 @@ impl WindowApp {
     /// Applies one scroll input: on a change, re-rasterizes the built page
     /// at the new offset and re-uploads (D37). No-op without a built page.
     fn apply_scroll(&mut self, input: ScrollInput) {
-        if !self.scroll.apply(input) {
-            return;
+        if self.scroll.apply(input) {
+            self.present();
         }
+    }
+
+    /// Rasterizes the built page at the current scroll offset and
+    /// re-presents it (upload + frame): the shared presentation tail of the
+    /// scroll (D37), focus (D40), and form-edit (leg 24) seams. No-op
+    /// without a built page, in fallback mode, or after degrading.
+    fn present(&mut self) {
         let Some(page) = self.page.as_ref() else {
             return;
         };
@@ -171,6 +183,97 @@ impl WindowApp {
             Key::Named(NamedKey::End) => Some(ScrollInput::End),
             _ => None,
         }
+    }
+
+    /// Maps a pressed key onto a form-edit input (leg 24): printable
+    /// characters, Backspace/Delete, and the caret keys. `None` for keys
+    /// the editing control consumes without acting on (arrows up/down and
+    /// the page keys — the focused control captures them, D37 precedent:
+    /// the window layer maps, the pure state machine consumes).
+    fn form_key(key: &Key) -> Option<FormKey> {
+        match key {
+            Key::Character(text) => Some(FormKey::Character(text.to_string())),
+            Key::Named(NamedKey::Backspace) => Some(FormKey::Backspace),
+            Key::Named(NamedKey::Delete) => Some(FormKey::Delete),
+            Key::Named(NamedKey::ArrowLeft) => Some(FormKey::ArrowLeft),
+            Key::Named(NamedKey::ArrowRight) => Some(FormKey::ArrowRight),
+            Key::Named(NamedKey::Home) => Some(FormKey::Home),
+            Key::Named(NamedKey::End) => Some(FormKey::End),
+            _ => None,
+        }
+    }
+
+    /// Handles one pressed keyboard event (leg 24): a focused
+    /// text-editable control captures the key (form editing); otherwise the
+    /// navigation keys scroll the page (D37). The focused-control check
+    /// reads the laid-out tree through [`hit::run_at`], so the placeholder
+    /// (no page) and plain text never capture.
+    fn apply_key(&mut self, key: &Key) {
+        if self.focused_is_text_editable() {
+            self.apply_form_key(key);
+        } else if let Some(input) = Self::scroll_input(key) {
+            self.apply_scroll(input);
+        }
+    }
+
+    /// Whether the focused run is a text-editable control (leg 24): a
+    /// `<textarea>` or a text-like `<input>` ([`crate::form::is_text_editable`]).
+    fn focused_is_text_editable(&self) -> bool {
+        let Some(page) = self.page.as_ref() else {
+            return false;
+        };
+        let Some(path) = self.focus.focused() else {
+            return false;
+        };
+        hit::run_at(page.result(), path).is_some_and(crate::form::is_text_editable)
+    }
+
+    /// Applies one key to the focused text-editable control (leg 24): the
+    /// event loop only calls this while an editable control is focused.
+    /// The edit feeds [`FormState`]; on a **value** change the page
+    /// re-layouts with the edited values (box-tree text override +
+    /// [`rowse_layout::layout_tree`]) and re-presents. A caret-only move
+    /// changes no pixels (caret rendering is a recorded refinement) and
+    /// does not re-present. A relayout failure keeps the last frame (D26
+    /// degrade policy — the same content already rasterized, so a failure
+    /// signals an internal inconsistency, D35).
+    fn apply_form_key(&mut self, key: &Key) {
+        let Some(path) = self.focus.focused().cloned() else {
+            return;
+        };
+        let Some(base) = self.focused_run_text(&path) else {
+            return;
+        };
+        let Some(form_key) = Self::form_key(key) else {
+            return;
+        };
+        if !self.form.apply_key(&path, &base, &form_key) {
+            return;
+        }
+        let overrides = self.form.values();
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        if let Err(err) = page.relayout(
+            &overrides,
+            SAMPLE_WIDTH,
+            self.focus.focused().map(Vec::as_slice),
+            &text,
+        ) {
+            eprintln!("rowser-app: form-edit relayout failed ({err}); keeping the last frame");
+            return;
+        }
+        self.present();
+    }
+
+    /// The focused run's current text (the edit's seed value, leg 24).
+    fn focused_run_text(&self, path: &[usize]) -> Option<String> {
+        let page = self.page.as_ref()?;
+        hit::run_at(page.result(), path).map(|run| run.text.clone())
     }
 
     /// Applies one left-click (leg 21): maps the last cursor position onto
@@ -293,10 +396,8 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && let Some(input) = Self::scroll_input(&event.logical_key)
-                {
-                    self.apply_scroll(input);
+                if event.state == ElementState::Pressed {
+                    self.apply_key(&event.logical_key);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
@@ -387,6 +488,7 @@ pub(crate) fn run(
         page,
         scroll,
         focus: FocusState::new(),
+        form: FormState::new(),
         cursor: None,
         surface: (0, 0),
         framebuffer,
@@ -441,6 +543,7 @@ mod tests {
             page: Some(page),
             scroll,
             focus: FocusState::new(),
+            form: FormState::new(),
             cursor: None,
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             framebuffer,
@@ -487,5 +590,96 @@ mod tests {
         app.surface = (0, 0);
         app.apply_click();
         assert_eq!(app.focus.focused(), None, "degenerate surface: no hit");
+    }
+
+    // --- Form editing (leg 24) ------------------------------------------------
+    //
+    // The 64 px em fixture makes the edited value's ink observable at the
+    // D30-pinned blit positions: A at (3, 6), B at (35, 6), C at (73, 6),
+    // full ink at blit + (1, 1). The surface maps 1:1 at scroll 0, so
+    // window px are document px.
+
+    /// The typing fixture: a text input showing "AB" at 64 px em.
+    const TYPING_HTML: &str = "<style>body { font-size: 64px }</style>\
+                              <body><input type=\"text\" value=\"AB\"></body>";
+    /// The C glyph's full-coverage ink pixel at 64 px (blit (73, 6) + 1,1).
+    const C_INK: (i32, i32) = (74, 7);
+
+    #[test]
+    fn should_type_into_a_focused_text_input() {
+        let mut app = app_over(TYPING_HTML);
+        // Click inside the input's value run: it focuses (D41) and the
+        // ring paints; the C ink is absent before the edit.
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the input focuses");
+        assert_eq!(app.framebuffer.pixel(C_INK.0, C_INK.1), Some(Color::WHITE));
+        // Type "C": the edit re-layouts with the new value and re-presents.
+        app.apply_key(&Key::Character("C".into()));
+        assert_eq!(
+            app.framebuffer.pixel(C_INK.0, C_INK.1),
+            Some(Color::BLACK),
+            "the edited value's ink appears"
+        );
+        // The focus survives the edit (same run path, fresh geometry).
+        assert!(app.focus.focused().is_some());
+        // Backspace removes it again.
+        app.apply_key(&Key::Named(NamedKey::Backspace));
+        assert_eq!(app.framebuffer.pixel(C_INK.0, C_INK.1), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn should_capture_navigation_keys_when_a_text_control_is_focused() {
+        // A tall page (five 100 px bands below a 16 px input line) with a
+        // text input at the top: the focused editable control captures the
+        // navigation keys — they move the caret, not the viewport (leg 24).
+        let html = "<style>body { margin: 0 } div { width: 640px; height: 100px }</style>\
+                    <input type=\"text\" value=\"AB\">\
+                    <div></div><div></div><div></div><div></div><div></div>";
+        let mut app = app_over(html);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the input focuses");
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        app.apply_key(&Key::Named(NamedKey::PageDown));
+        app.apply_key(&Key::Named(NamedKey::End));
+        assert_eq!(
+            app.scroll.offset(),
+            0.0,
+            "the focused control captures the navigation keys"
+        );
+    }
+
+    #[test]
+    fn should_scroll_when_a_non_editable_control_is_focused() {
+        // The same page with a <button> instead of the input: a focused
+        // non-editable control does not capture — the navigation keys
+        // scroll the page (D37).
+        let html = "<style>body { margin: 0 } div { width: 640px; height: 100px }</style>\
+                    <button>AB</button>\
+                    <div></div><div></div><div></div><div></div><div></div>";
+        let mut app = app_over(html);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the button focuses");
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(app.scroll.offset(), 40.0, "the page scrolls (one step)");
+    }
+
+    #[test]
+    fn should_ignore_editing_keys_without_a_focused_editable_control() {
+        // No focus: characters and editing keys are not captured (the
+        // placeholder's zero-range scroll keeps them harmless).
+        let mut app = app_over(TYPING_HTML);
+        app.apply_key(&Key::Character("C".into()));
+        app.apply_key(&Key::Named(NamedKey::Backspace));
+        assert_eq!(app.framebuffer.pixel(C_INK.0, C_INK.1), Some(Color::WHITE));
+        // A focused non-editable run (a link) also does not capture.
+        let mut app = app_over("<body><a href=\"x\">AB</a></body>");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the link focuses");
+        app.apply_key(&Key::Character("C".into()));
+        assert_eq!(app.framebuffer.pixel(C_INK.0, C_INK.1), Some(Color::WHITE));
     }
 }

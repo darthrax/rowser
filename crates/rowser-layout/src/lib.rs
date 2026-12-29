@@ -30,10 +30,12 @@ mod layout;
 mod style;
 mod values;
 
-pub use box_tree::{BoxChild, InlineRun, InlineSegment, LayoutBox, RunIdentity, build};
+pub use box_tree::{
+    BoxChild, InlineRun, InlineSegment, LayoutBox, RunIdentity, build, set_run_text,
+};
 pub use layout::{
     LaidBox, LaidChild, LaidInline, LaidLine, LaidRun, LaidSegment, LayoutError, LayoutResult,
-    RectF, TextContext, layout,
+    RectF, TextContext, layout, layout_tree,
 };
 pub use style::{BoxStyle, Display, FontWeight, compute_style, default_display};
 pub use values::{

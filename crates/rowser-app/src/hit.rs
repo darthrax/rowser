@@ -50,6 +50,32 @@ pub(crate) fn hit_test(result: &LayoutResult, x: f32, y: f32) -> Option<Hit<'_>>
     walk(&result.root, &mut prefix, x, y)
 }
 
+/// Returns the run at the structural path `path` — the inverse of the path
+/// a [`Hit`] carries (leg 24: the focus/edit paths name runs the same way
+/// hit-testing finds them). `None` when the path does not name a run (an
+/// unknown child, a segment/run index out of range, or a path that does
+/// not end exactly `[segment, run]` at an inline group).
+#[must_use = "the named run is the point of the call"]
+pub(crate) fn run_at<'a>(result: &'a LayoutResult, path: &[usize]) -> Option<&'a LaidRun> {
+    let mut laid = &result.root;
+    let mut rest = path;
+    while let Some((&index, tail)) = rest.split_first() {
+        match laid.children.get(index)? {
+            LaidChild::Block(block) => {
+                laid = block;
+                rest = tail;
+            }
+            LaidChild::Inline(inline) => {
+                let [segment, run] = tail else {
+                    return None;
+                };
+                return inline.segments.get(*segment)?.runs.get(*run);
+            }
+        }
+    }
+    None // The path ran out at a box: a box is never a run.
+}
+
 /// Maps a window position (physical px, window top-left origin — winit's
 /// [`CursorMoved`] space) onto document coordinates: the page is rasterized
 /// at `canvas` px and stretched to `surface` px (D26 v0 semantics), and the
@@ -201,7 +227,8 @@ mod tests {
             hit.run.identity,
             Some(RunIdentity {
                 tag: "a".to_owned(),
-                href: Some("basic.html".to_owned())
+                href: Some("basic.html".to_owned()),
+                input_type: None,
             }),
             "the anchor carries its identity (D39)"
         );
@@ -221,6 +248,23 @@ mod tests {
         assert!(
             hit_test(&result, 8.0, -1.0).is_none(),
             "above the content area"
+        );
+    }
+
+    #[test]
+    fn should_name_the_run_at_a_path_and_refuse_invalid_ones() {
+        // div > p > inline > segment 0 > run 0 (the nested-block shape).
+        let result = layout("<body><div><p>AB</p></div></body>");
+        let run = run_at(&result, &[0, 0, 0, 0, 0]).expect("the path names the run");
+        assert_eq!(run.text, "AB");
+        assert!(run_at(&result, &[7]).is_none(), "no such child");
+        assert!(
+            run_at(&result, &[0, 0, 0]).is_none(),
+            "ends at the inline group, not a run"
+        );
+        assert!(
+            run_at(&result, &[]).is_none(),
+            "the root box is never a run"
         );
     }
 

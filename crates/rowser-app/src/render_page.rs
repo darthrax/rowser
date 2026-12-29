@@ -22,6 +22,7 @@ use rowser_layout::{LayoutError, TextContext};
 use rowser_render::{PngError, encode_png};
 
 use crate::content::{ContentError, render};
+use crate::hit::RunPath;
 use crate::page::PaintError;
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 
@@ -39,6 +40,11 @@ pub(crate) enum RenderPageError {
     Encode(PngError),
     /// Writing the PNG file failed (bad path, permissions, disk).
     Write(std::io::Error),
+    /// An internal inconsistency the content pipeline signalled (leg 24):
+    /// the `--render` path never re-layouts, so an edited control naming a
+    /// missing run can only mean the edit state and the page disagree (D35
+    /// precedent: signal it, never silently drop it).
+    Internal(RunPath),
 }
 
 impl fmt::Display for RenderPageError {
@@ -49,6 +55,11 @@ impl fmt::Display for RenderPageError {
             Self::Paint(err) => write!(f, "{err}"),
             Self::Encode(err) => write!(f, "PNG encoding failed: {err}"),
             Self::Write(err) => write!(f, "failed to write the screenshot file: {err}"),
+            Self::Internal(path) => write!(
+                f,
+                "internal inconsistency: the edited control at path {path:?} \
+                 no longer exists in the page"
+            ),
         }
     }
 }
@@ -74,6 +85,7 @@ pub(crate) fn run(html_path: &Path, png_path: &Path) -> Result<(), RenderPageErr
     let fb = render(&html, SAMPLE_WIDTH, SAMPLE_HEIGHT, &text).map_err(|err| match err {
         ContentError::Layout(err) => RenderPageError::Layout(err),
         ContentError::Paint(err) => RenderPageError::Paint(err),
+        ContentError::StaleOverride(path) => RenderPageError::Internal(path),
     })?;
     let png = encode_png(&fb).map_err(RenderPageError::Encode)?;
     fs::write(png_path, png).map_err(RenderPageError::Write)?;

@@ -92,6 +92,11 @@ pub struct RunIdentity {
     /// The link target of an `<a href>` run (None for other tags, and for
     /// an anchor without `href`).
     pub href: Option<String>,
+    /// The `type` of an `<input>` run, ASCII-lowercased and defaulting to
+    /// `"text"` when the attribute is missing (HTML semantics); `None` for
+    /// every other tag. Leg 24: the app reads the focused control's type
+    /// from the identity to decide editability without the DOM.
+    pub input_type: Option<String>,
 }
 
 /// Builds the layout tree for `document` under `sheet`: the root box is the
@@ -246,7 +251,7 @@ fn process_nodes(
 }
 
 /// The interaction identity of an inline element (D39): its tag, plus the
-/// `href` target for anchors.
+/// `href` target for anchors and the normalized `type` for inputs (leg 24).
 fn identity_for(element: &Element) -> RunIdentity {
     RunIdentity {
         tag: element.name.clone(),
@@ -254,6 +259,56 @@ fn identity_for(element: &Element) -> RunIdentity {
             element.attribute("href").map(str::to_owned)
         } else {
             None
+        },
+        input_type: if element.name == "input" {
+            // HTML semantics: a missing `type` defaults to "text".
+            Some(
+                element
+                    .attribute("type")
+                    .unwrap_or("text")
+                    .to_ascii_lowercase(),
+            )
+        } else {
+            None
+        },
+    }
+}
+
+/// Rewrites the run at `path` in place (leg 24): the form-edit seam — the
+/// app replaces a control run's value text with the edited value, then
+/// re-layouts ([`crate::layout::layout_tree`]) so the new text shapes with
+/// fresh hit geometry. `path` follows the run's structural path: child
+/// indices from this box down to the inline group, then the segment index
+/// within the group, then the run index within the segment — the same
+/// semantics hit-testing's run paths use. Returns whether the run was
+/// found and rewritten; an invalid or truncated path changes nothing and
+/// reports `false`.
+#[must_use = "a refused path leaves the tree unchanged"]
+pub fn set_run_text(tree: &mut LayoutBox, path: &[usize], text: &str) -> bool {
+    set_run_text_in(tree, path, text)
+}
+
+/// Recursive half of [`set_run_text`]: consumes one child index per block
+/// level; at the inline group the remaining path must be exactly
+/// `[segment, run]`.
+fn set_run_text_in(laid: &mut LayoutBox, path: &[usize], text: &str) -> bool {
+    let Some((&index, rest)) = path.split_first() else {
+        return false; // The root box is never a run.
+    };
+    let Some(child) = laid.children.get_mut(index) else {
+        return false;
+    };
+    match child {
+        BoxChild::Block(block) => set_run_text_in(block, rest, text),
+        BoxChild::Inline(segments) => match rest {
+            &[segment, run] => segments
+                .get_mut(segment)
+                .and_then(|seg| seg.runs.get_mut(run))
+                .is_some_and(|laid_run| {
+                    laid_run.text = text.to_owned();
+                    true
+                }),
+            _ => false,
         },
     }
 }
@@ -528,7 +583,8 @@ mod tests {
             segments[0].runs[1].identity,
             Some(RunIdentity {
                 tag: "span".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             }),
             "the <span> carries its tag identity"
         );
@@ -568,14 +624,16 @@ mod tests {
             identities[0],
             Some(&RunIdentity {
                 tag: "a".to_owned(),
-                href: Some("basic.html".to_owned())
+                href: Some("basic.html".to_owned()),
+                input_type: None
             })
         );
         assert_eq!(
             identities[1],
             Some(&RunIdentity {
                 tag: "a".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             }),
             "an <a> without href is not a link target"
         );
@@ -583,7 +641,8 @@ mod tests {
             identities[2],
             Some(&RunIdentity {
                 tag: "a".to_owned(),
-                href: Some("#top".to_owned())
+                href: Some("#top".to_owned()),
+                input_type: None
             })
         );
     }
@@ -616,7 +675,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "span".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             })
         );
     }
@@ -769,7 +829,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "foo".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             }),
             "unknown inline tags keep their identity"
         );
@@ -797,7 +858,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
-                href: None
+                href: None,
+                input_type: Some("text".to_owned()),
             }),
             "the input carries its tag identity"
         );
@@ -813,7 +875,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
-                href: None
+                href: None,
+                input_type: Some("checkbox".to_owned()),
             })
         );
         // An explicit value wins.
@@ -848,7 +911,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "select".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             })
         );
     }
@@ -870,7 +934,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "textarea".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             })
         );
     }
@@ -884,7 +949,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "button".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             })
         );
     }
@@ -909,7 +975,8 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
-                href: None
+                href: None,
+                input_type: Some("checkbox".to_owned()),
             }),
             "the control keeps its own identity inside the label"
         );
@@ -917,9 +984,99 @@ mod tests {
             runs[1].identity,
             Some(RunIdentity {
                 tag: "label".to_owned(),
-                href: None
+                href: None,
+                input_type: None
             }),
             "the label text carries the label identity"
         );
+    }
+
+    // Leg 24 (form editing): the control identity carries the input's
+    // `type` (normalized — no attribute defaults to "text"), so the app can
+    // tell an editable text input from a checkbox/radio from the focused
+    // run alone; and `set_run_text` rewrites a control run's value text in
+    // place — the edited-value seam the app's re-layout path applies.
+
+    /// The run identities' `input_type` field, panicking without identity.
+    fn input_types(runs: &[InlineRun]) -> Vec<Option<&str>> {
+        runs.iter()
+            .map(|run| {
+                run.identity
+                    .as_ref()
+                    .and_then(|id| id.input_type.as_deref())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_carry_the_input_type_in_the_control_identity() {
+        let root = build_html(
+            "<body><input type=\"text\" value=\"AB\"><input value=\"CD\">\
+             <input type=\"checkbox\"><input type=\"password\" value=\"pw\"></body>",
+        );
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            input_types(runs),
+            vec![
+                Some("text"),
+                Some("text"),
+                Some("checkbox"),
+                Some("password")
+            ],
+            "the type attribute rides the identity; a missing type defaults to text"
+        );
+    }
+
+    #[test]
+    fn should_not_carry_an_input_type_outside_inputs() {
+        let root = build_html(
+            "<body><textarea>hi</textarea><select><option>A</option></select>\
+             <button>B</button><span>C</span></body>",
+        );
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            input_types(runs),
+            vec![None, None, None, None],
+            "only <input> carries an input_type"
+        );
+    }
+
+    #[test]
+    fn should_set_run_text_at_a_run_path() {
+        // div wraps the input: the run's path is [0 (div), 0 (inline
+        // group), 0 (segment), 0 (run)] — the RunPath semantics hit-testing
+        // uses (child indices to the inline group, then segment, then run).
+        let mut root = build_html("<body><div><input type=\"text\" value=\"AB\"></div></body>");
+        assert!(set_run_text(&mut root, &[0, 0, 0, 0], "AC"));
+        let div = first_block(&root);
+        assert_eq!(run_texts(&block_inline(div)[0].runs), ["AC"]);
+        // A root-level inline group names the run with three indices.
+        let mut root = build_html("<body><input type=\"text\" value=\"AB\"></body>");
+        assert!(set_run_text(&mut root, &[0, 0, 0], "AC"));
+        assert_eq!(run_texts(&first_inline(&root)[0].runs), ["AC"]);
+    }
+
+    #[test]
+    fn should_refuse_an_invalid_run_path() {
+        let mut root = build_html("<body><div><input type=\"text\" value=\"AB\"></div></body>");
+        assert!(
+            !set_run_text(&mut root, &[7, 0, 0, 0], "X"),
+            "no such root child"
+        );
+        assert!(
+            !set_run_text(&mut root, &[0, 9, 0, 0], "X"),
+            "no such segment"
+        );
+        assert!(!set_run_text(&mut root, &[0, 0, 0, 9], "X"), "no such run");
+        assert!(
+            !set_run_text(&mut root, &[0, 0, 0], "X"),
+            "the path must end exactly at a run within the inline group"
+        );
+        assert!(
+            !set_run_text(&mut root, &[], "X"),
+            "the root box is never a run"
+        );
+        // A refused path changes nothing.
+        assert_eq!(run_texts(&block_inline(first_block(&root))[0].runs), ["AB"]);
     }
 }
