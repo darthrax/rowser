@@ -8,6 +8,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > decisions, the feature tiers, the roadmap, a benchmark harness, and a **drafted (not dispatched)**
 > Relay packet for fully-automated development on the local `5060TI/Qwen4-35B-A3B` model.
 
+**Repository:** <https://github.com/darthrax/rowser> (public). Developed test-first with atomic
+commits on feature branches; CI runs `./scripts/verify.sh` on `main` and PRs
+([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow rules: [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## TL;DR
 
 - **Direction (locked):** build a modern browser engine + browser from the ground up in Rust, running

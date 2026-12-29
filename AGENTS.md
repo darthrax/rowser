@@ -40,6 +40,13 @@ a Relay leg — the packet's `charter.md` and `status.md`.
 - **Docs follow code:** update `README.md`, `AGENTS.md`, and the relevant `docs/` file when commands,
   behavior, or architecture change. Remove stale instructions instead of piling on.
 
+## Git workflow
+
+Develop test-first with atomic commits on short-lived feature branches; land by fast-forward merge.
+Full rules in [CONTRIBUTING.md](CONTRIBUTING.md). In short: TDD red→green→refactor; one concern per
+commit (Conventional Commits); branch `feat/<slug>` or `leg/<n>-<slug>`; `./scripts/verify.sh` green
+before every commit/merge; CI re-runs the gate on `main` and PRs. No force-push to `main`.
+
 ## Build, test, benchmark
 
 - **Single gate:** `./scripts/verify.sh` must pass before every commit. Extend it as the workspace
