@@ -17,3 +17,7 @@ fontdb = "0.24.0"
 # the optional wasmi-backed wasm shaper stays off. Shares the locked
 # ttf-parser 0.25 tree (additive features).
 rustybuzz = "0.20.1"
+# Glyph outline scaling + scanline rasterization (D6/D29). Already in the
+# locked tree via winit -> sctk-adwaita (Apache-2.0; its non-optional
+# ab_glyph_rasterizer dep comes along — zero new crates in the graph).
+ab_glyph = "0.2.33"

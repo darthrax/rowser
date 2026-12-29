@@ -13,18 +13,23 @@
 //!   (HarfBuzz port): glyph mapping, advances, and clusters behind our own
 //!   seam types. Bidi reordering and line breaking remain our Tier-C code
 //!   (docs/decisions.md D6, D28).
+//! - [`raster`]: glyph rasterization on top of the Tier-A `ab_glyph` crate
+//!   (already in the locked tree via winit): em-size input, 8-bit coverage
+//!   bitmaps, and placement offsets from the pen origin (D29).
 //!
-//! Glyph rasterization, bidi, and line breaking land in later legs.
-//! This crate does **not** render text; the byte-compared screenshot
-//! reference (D24) is untouched.
+//! Bidi and line breaking land in later legs.
+//! This crate does **not** render text into the page; the byte-compared
+//! screenshot reference (D24) is untouched.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md
 //! (D2 tiers, D6 text, D27 font discovery/matching).
 
 mod matching;
+mod raster;
 mod shaping;
 mod system;
 
 pub use matching::{FaceDescriptor, FontRequest};
+pub use raster::{RasterError, RasterizedGlyph, rasterize_glyph};
 pub use shaping::{ShapeError, ShapedGlyph, TextDirection, shape};
 pub use system::{FaceId, FontMatch, FontSystem};
