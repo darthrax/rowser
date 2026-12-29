@@ -1,6 +1,7 @@
 # From-scratch Rust browser — master plan
 
-**Status:** planning only. Not dispatched. Awaiting explicit human "Approve and dispatch."  
+**Status:** Active. Human approved dispatch on 2026-12-29; the Relay chain runs unattended
+(packet: `.pi-web/relays/rowser-from-scratch/`, never committed).
 **Direction (locked):** a browser engine and browser written **from the ground up in Rust**. No
 Servo, no WebKit, no Chromium, no system WebView, no C++ engine. This supersedes the earlier
 Servo-embedding recommendation in [feasibility.md](feasibility.md); that document is retained as
@@ -177,15 +178,15 @@ Each phase ends only when `scripts/verify.sh` is green **and** the phase's accep
 
 ## 5. Pre-dispatch checklist (readiness)
 
-- [ ] Human replies **"Approve and dispatch"** to the drafted packet (this plan + decisions).
-- [ ] [decisions.md](decisions.md) locked (defaults for every ambiguity).
-- [ ] `scripts/verify.sh` exists and is the arbiter (fmt, clippy `-D warnings`, tests, build, smoke).
+- [x] Human replies **"Approve and dispatch"** to the drafted packet (this plan + decisions) — done 2026-12-29.
+- [x] [decisions.md](decisions.md) locked (defaults for every ambiguity).
+- [x] `scripts/verify.sh` exists and is the arbiter (fmt, clippy `-D warnings`, tests, build, smoke) — Rust steps wired in leg 1.
 - [ ] Site-smoke harness + pinned WPT-subset harness exist with local fixtures.
 - [ ] CI/matrix defined for tier-1 targets; headless screenshot diffing works.
-- [ ] Git repo initialized; `.gitignore` excludes `.pi-web/relays/`, `target/`, generated media.
-- [ ] Relay packet drafted (done) with status `Draft — awaiting approval; not dispatched`.
-- [ ] Stall/review/budget policy recorded in the packet.
-- [ ] Model override configured: `5060TI/Qwen4-35B-A3B`.
+- [x] Git repo initialized; `.gitignore` excludes `.pi-web/relays/`, `target/`, generated media.
+- [x] Relay packet drafted (done) with status `Draft — awaiting approval; not dispatched` — since dispatched and `Active`.
+- [x] Stall/review/budget policy recorded in the packet.
+- [x] Model override configured: `5060TI/Qwen4-35B-A3B`.
 
 ## 6. What "done" looks like
 

@@ -4,9 +4,11 @@ Working name for a **from-scratch, cross-platform browser written in Rust** — 
 no Chromium, no system WebView. The engine core (HTML/CSS/DOM/layout/style/events/script-glue/
 renderer/shell) is our code; only non-engine infrastructure may be crates.
 
-> **Status: planning phase.** No product code yet. This repository holds the plan, the locked
-> decisions, the feature tiers, the roadmap, a benchmark harness, and a **drafted (not dispatched)**
-> Relay packet for fully-automated development on the local `5060TI/Qwen4-35B-A3B` model.
+> **Status: development in progress.** The Relay chain is dispatched and active (approved
+> 2026-12-29); the Cargo workspace is bootstrapped with crate skeletons and a green
+> `scripts/verify.sh` Rust gate. This repository holds the plan, the locked decisions, the feature
+> tiers, the roadmap, a benchmark harness, and the Relay packet at
+> `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
 
 **Repository:** <https://github.com/darthrax/rowser> (public). Developed test-first with atomic
 commits on feature branches; `./scripts/verify.sh` is the single authoritative gate and must pass
@@ -49,6 +51,6 @@ automatically ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow r
 
 ## Next step
 
-The Relay packet is drafted at `.pi-web/relays/rowser-from-scratch/` with status
-`Draft — awaiting approval; not dispatched`. Nothing runs until a human replies **"Approve and
-dispatch."**
+The Relay chain is **Active** at `.pi-web/relays/rowser-from-scratch/` (human approval recorded
+2026-12-29). Legs run unattended on the local model; the packet's `status.md` is the baton and
+records the current position and remaining gaps.
