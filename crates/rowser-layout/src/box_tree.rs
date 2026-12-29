@@ -115,6 +115,18 @@ pub struct RunIdentity {
     /// live toggled state lives in the app (`FormState`, D42's hybrid);
     /// this is the attribute's seed.
     pub checked: bool,
+    /// The `<select>`'s option texts in document order, whitespace-
+    /// normalized like run text (leg 34): the list the app steps the
+    /// selection through without the DOM. Empty for every other tag and
+    /// for a select without options.
+    pub options: Vec<String>,
+    /// The seed index of the `<select>`'s chosen option (leg 34): the
+    /// position of the first option carrying `selected`, or the first
+    /// option when none carries it; `None` for every other tag and for a
+    /// select without options. The live selection lives in the app
+    /// (`FormState`, D42's hybrid); this is the attribute's seed — the
+    /// `checked` seed's select counterpart.
+    pub selected: Option<usize>,
 }
 
 /// Builds the layout tree for `document` under `sheet`: the root box is the
@@ -271,6 +283,14 @@ fn process_nodes(
 /// The interaction identity of an inline element (D39): its tag, plus the
 /// `href` target for anchors and the normalized `type` for inputs (leg 24).
 fn identity_for(element: &Element) -> RunIdentity {
+    // Leg 34: the option list and the chosen option's index ride the
+    // identity so the app can step the selection without the DOM (the
+    // `name`/`checked` precedent, D43). Fail closed: select-only.
+    let (options, selected) = if element.name == "select" {
+        select_options(element)
+    } else {
+        (Vec::new(), None)
+    };
     RunIdentity {
         tag: element.name.clone(),
         href: if element.name == "a" {
@@ -306,7 +326,40 @@ fn identity_for(element: &Element) -> RunIdentity {
                 "checkbox" | "radio"
             )
             && element.attribute("checked").is_some(),
+        options,
+        selected,
     }
+}
+
+/// A `<select>`'s options (leg 34): the option texts in document order,
+/// whitespace-normalized like run text (D39 — so a navigated selection's
+/// value matches the run the select first rendered), plus the seed index
+/// of the chosen option: the position of the first option carrying
+/// `selected`, or the first option when none carries it. An option-less
+/// select yields `("", None)`'s shape: `(Vec::new(), None)`.
+fn select_options(select: &Element) -> (Vec<String>, Option<usize>) {
+    let mut options: Vec<String> = Vec::new();
+    let mut seed: Option<usize> = None;
+    for node in &select.children {
+        if let Some(option) = node.as_element()
+            && option.name == "option"
+        {
+            if option.attribute("selected").is_some() && seed.is_none() {
+                seed = Some(options.len());
+            }
+            options.push(
+                option
+                    .text_content()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+    }
+    // HTML semantics: the first option is chosen when none carries
+    // `selected`.
+    let seed = seed.or_else(|| (!options.is_empty()).then_some(0));
+    (options, seed)
 }
 
 /// Rewrites the run at `path` in place (leg 24): the form-edit seam — the
@@ -381,24 +434,11 @@ fn control_value(element: &Element) -> Option<String> {
     }
 }
 
-/// The value a `<select>` shows (leg 23 v0): the selected option's text,
-/// or the first option's text when nothing is selected, or "" with no
-/// options.
+/// The value a `<select>` shows (leg 23 v0): the chosen option's text
+/// (leg 34: [`select_options`]'s seed), or "" with no options.
 fn selected_option_text(select: &Element) -> String {
-    let mut options: Vec<&Element> = Vec::new();
-    for node in &select.children {
-        if let Some(element) = node.as_element()
-            && element.name == "option"
-        {
-            options.push(element);
-        }
-    }
-    let chosen = options
-        .iter()
-        .find(|option| option.attribute("selected").is_some())
-        .or_else(|| options.first());
-    chosen
-        .map(|option| option.text_content())
+    let (options, seed) = select_options(select);
+    seed.and_then(|index| options.get(index).cloned())
         .unwrap_or_default()
 }
 
@@ -641,6 +681,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "the <span> carries its tag identity"
         );
@@ -684,6 +726,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
         assert_eq!(
@@ -694,6 +738,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "an <a> without href is not a link target"
         );
@@ -705,6 +751,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
     }
@@ -741,6 +789,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
     }
@@ -897,6 +947,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "unknown inline tags keep their identity"
         );
@@ -928,6 +980,8 @@ mod tests {
                 input_type: Some("text".to_owned()),
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "the input carries its tag identity"
         );
@@ -947,6 +1001,8 @@ mod tests {
                 input_type: Some("checkbox".to_owned()),
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
         // An explicit value wins.
@@ -970,6 +1026,8 @@ mod tests {
                 input_type: Some("checkbox".to_owned()),
                 name: Some("notify".to_owned()),
                 checked: true,
+                options: Vec::new(),
+                selected: None,
             }),
             "the checkbox carries its name and checked seed"
         );
@@ -984,6 +1042,8 @@ mod tests {
                 input_type: Some("radio".to_owned()),
                 name: Some("plan".to_owned()),
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
         // Checkedness is gated on the checkbox/radio types: a text input
@@ -999,6 +1059,8 @@ mod tests {
                 input_type: Some("text".to_owned()),
                 name: Some("q".to_owned()),
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "a text input's checked attribute carries no checkedness"
         );
@@ -1013,6 +1075,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "fail closed: only form controls carry toggle metadata"
         );
@@ -1048,6 +1112,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: vec!["Red".to_owned(), "Green".to_owned(), "Blue".to_owned()],
+                selected: Some(1),
             })
         );
     }
@@ -1058,6 +1124,90 @@ mod tests {
             build_html("<body><select><option>Red</option><option>Green</option></select></body>");
         let runs = &first_inline(&root)[0].runs;
         assert_eq!(run_texts(runs), ["Red"], "the first option is the default");
+    }
+
+    #[test]
+    fn should_carry_a_selects_options_and_seed_on_its_identity() {
+        // Leg 34 (D47): the option list and the chosen option's index
+        // ride the identity — the app steps the selection through them
+        // without the DOM (the `name`/`checked` precedent, D43).
+        let root = build_html(
+            "<body><select><option>A</option><option selected>B</option><option>C</option></select></body>",
+        );
+        let runs = &first_inline(&root)[0].runs;
+        let identity = runs[0]
+            .identity
+            .as_ref()
+            .expect("the select carries an identity");
+        assert_eq!(
+            identity.options,
+            ["A", "B", "C"],
+            "options in document order"
+        );
+        assert_eq!(
+            identity.selected,
+            Some(1),
+            "the `selected` attribute seeds the index"
+        );
+    }
+
+    #[test]
+    fn should_default_the_select_seed_to_the_first_option() {
+        // No option carries `selected`: the first option is chosen
+        // (the `selected_option_text` default — leg 34 shares the walk).
+        let root = build_html("<body><select><option>A</option><option>B</option></select></body>");
+        let runs = &first_inline(&root)[0].runs;
+        let identity = runs[0]
+            .identity
+            .as_ref()
+            .expect("the select carries an identity");
+        assert_eq!(identity.options, ["A", "B"]);
+        assert_eq!(
+            identity.selected,
+            Some(0),
+            "the first option seeds the index"
+        );
+    }
+
+    #[test]
+    fn should_carry_no_options_for_an_option_less_select() {
+        // Fail closed: an option-less select carries no options and no
+        // seed — its run is still the D45 intrinsic box, and the app
+        // lets the arrows fall through to scroll.
+        let root = build_html("<body><select></select></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            run_texts(runs),
+            [""],
+            "the empty select keeps its D45 box run"
+        );
+        let identity = runs[0]
+            .identity
+            .as_ref()
+            .expect("the select carries an identity");
+        assert!(identity.options.is_empty(), "no options to navigate");
+        assert_eq!(identity.selected, None, "no seed without options");
+    }
+
+    #[test]
+    fn should_carry_no_options_for_non_selects() {
+        // Fail closed: the option fields are select-only.
+        let root = build_html(
+            "<body><span>hi</span><input type=\"text\" value=\"x\"><button>B</button></body>",
+        );
+        let runs = &first_inline(&root)[0].runs;
+        for run in runs {
+            let identity = run
+                .identity
+                .as_ref()
+                .expect("controls and text carry identities");
+            assert!(
+                identity.options.is_empty(),
+                "{} carries no options",
+                identity.tag
+            );
+            assert_eq!(identity.selected, None, "{} carries no seed", identity.tag);
+        }
     }
 
     #[test]
@@ -1073,6 +1223,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
     }
@@ -1090,6 +1242,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
     }
@@ -1118,6 +1272,8 @@ mod tests {
                 input_type: Some("checkbox".to_owned()),
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "the control keeps its own identity inside the label"
         );
@@ -1129,6 +1285,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "the label text carries the label identity"
         );
@@ -1160,6 +1318,8 @@ mod tests {
                 input_type: Some("text".to_owned()),
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             "the empty input keeps its identity"
         );

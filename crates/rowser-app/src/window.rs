@@ -12,18 +12,19 @@
 //! degrades once: the window stays, rendering stops, the run still exits
 //! cleanly.
 //!
-//! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33): keyboard
-//! (arrow/page/home/end, form editing, Space), wheel, and left-click
-//! events drive the pure state machines —
-//! [`crate::scroll::ScrollState`] for scrolling, [`crate::hit`] for
-//! hit-testing and focus, and [`crate::form::FormState`] for form editing
-//! and checkbox/radio toggling. A real content page re-rasterizes its
-//! built display list on scroll (translate + raster, no re-layout),
-//! rebuilds it on a focus, caret, or toggle change (the ring, the caret
-//! glyph, and the control boxes paint in document coordinates and
-//! translate with the list), and re-layouts it on a form edit — a
-//! caret-only move re-presents without re-layout (leg 33). The
-//! placeholder page fits the canvas, so input is a no-op on it.
+//! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33; leg 34):
+//! keyboard (arrow/page/home/end, form editing, Space, select option
+//! navigation), wheel, and left-click events drive the pure state
+//! machines — [`crate::scroll::ScrollState`] for scrolling, [`crate::hit`]
+//! for hit-testing and focus, and [`crate::form::FormState`] for form
+//! editing, checkbox/radio toggling, and select option navigation. A real
+//! content page re-rasterizes its built display list on scroll
+//! (translate + raster, no re-layout), rebuilds it on a focus, caret, or
+//! toggle change (the ring, the caret glyph, and the control boxes paint
+//! in document coordinates and translate with the list), and re-layouts
+//! it on a form edit or a select navigation — a caret-only move
+//! re-presents without re-layout (leg 33). The placeholder page fits the
+//! canvas, so input is a no-op on it.
 //!
 //! v0 semantics: the page is rasterized once at
 //! [`SAMPLE_WIDTH`] x [`SAMPLE_HEIGHT`] and stretched (nearest-neighbor) to
@@ -223,6 +224,9 @@ impl WindowApp {
             {
                 self.repaint();
             }
+        } else if Self::is_select_move(key) && self.focused_is_select() {
+            // Leg 34: the arrows step a focused select's selection.
+            self.apply_select_key(key);
         } else if let Some(input) = Self::scroll_input(key) {
             self.apply_scroll(input);
         }
@@ -232,6 +236,17 @@ impl WindowApp {
     /// for `" "` — the checkbox/radio activation key.
     fn is_space(key: &Key) -> bool {
         matches!(key, Key::Character(text) if text == " ")
+    }
+
+    /// Whether the pressed key steps a select's selection (leg 34): the
+    /// up/down arrows. Clamped at the ends — no wrap (recorded
+    /// refinement); Home/End, PageUp/PageDown, and typeahead stay
+    /// recorded refinements too.
+    fn is_select_move(key: &Key) -> bool {
+        matches!(
+            key,
+            Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::ArrowDown)
+        )
     }
 
     /// Whether the focused run is a text-editable control (leg 24): a
@@ -256,6 +271,86 @@ impl WindowApp {
             return false;
         };
         hit::run_at(page.result(), path).is_some_and(crate::form::is_toggleable)
+    }
+
+    /// Whether the focused run is a select with options to navigate (leg
+    /// 34): [`crate::form::is_select`] plus a non-empty option list —
+    /// fail closed, an option-less select has nothing to step and its
+    /// arrows fall through to the scroll.
+    fn focused_is_select(&self) -> bool {
+        self.focused_select_facts().is_some()
+    }
+
+    /// The focused select's navigation facts (leg 34): its option texts
+    /// (cloned out of the identity before any mutation — the [`Self::
+    /// toggle_at`] precedent) and the seed index of its chosen option.
+    /// `None` when nothing is focused, the focused run is not a select,
+    /// or the select carries no options (fail closed).
+    fn focused_select_facts(&self) -> Option<(Vec<String>, usize)> {
+        let page = self.page.as_ref()?;
+        let path = self.focus.focused()?;
+        let run = hit::run_at(page.result(), path)?;
+        if !crate::form::is_select(run) {
+            return None;
+        }
+        let identity = run.identity.as_ref()?;
+        if identity.options.is_empty() {
+            return None;
+        }
+        // A non-empty option list always carries a seed (the `selected`
+        // attribute's position or the first option — the layout walk).
+        let seed = identity.selected.unwrap_or(0);
+        Some((identity.options.clone(), seed))
+    }
+
+    /// Applies one key to the focused select (leg 34): the event loop only
+    /// calls this while an option-carrying select is focused and the key
+    /// is an arrow. The step lives in [`FormState::step_select`] (clamped,
+    /// no wrap); on an index change the page re-layouts with the override
+    /// map ([`FormState::values`] — the selection's option text rides it,
+    /// so the selection survives later re-layouts) and re-presents. A
+    /// clamped step changes nothing (the D42 contract: no pixel change, no
+    /// re-present). A select carries no caret (not text-editable — leg
+    /// 33): the re-layout passes `None`. A relayout failure keeps the
+    /// last frame (the D26 degrade policy — the same content already
+    /// rasterized, so a failure signals an internal inconsistency, D35).
+    fn apply_select_key(&mut self, key: &Key) {
+        let Some(path) = self.focus.focused().cloned() else {
+            return;
+        };
+        let Some((options, seed)) = self.focused_select_facts() else {
+            return;
+        };
+        let delta = if matches!(key, Key::Named(NamedKey::ArrowDown)) {
+            1
+        } else {
+            -1
+        };
+        if !self.form.step_select(&path, seed, &options, delta) {
+            return; // Clamped at an end: no change, no re-present.
+        }
+        let overrides = self.form.values();
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        if let Err(err) = page.relayout(
+            &overrides,
+            self.form.checked(),
+            None,
+            SAMPLE_WIDTH,
+            self.focus.focused().map(Vec::as_slice),
+            &text,
+        ) {
+            eprintln!(
+                "rowser-app: select-navigation relayout failed ({err}); keeping the last frame"
+            );
+            return;
+        }
+        self.present();
     }
 
     /// Applies a checkbox/radio toggle at `path` (leg 25): a checkbox
@@ -807,6 +902,122 @@ mod tests {
         assert!(app.focus.focused().is_some(), "the link focuses");
         app.apply_key(&Key::Character("C".into()));
         assert_eq!(app.framebuffer.pixel(C_INK.0, C_INK.1), Some(Color::WHITE));
+    }
+
+    // --- Select option navigation (leg 34) ------------------------------------
+
+    /// The laid-out text of the run at `path` (the state-level
+    /// observation the select-navigation tests use — the D37/D40/D42
+    /// precedent: the state machine is unit-tested end-to-end).
+    fn run_text(app: &WindowApp, path: &[usize]) -> Option<String> {
+        hit::run_at(app.page.as_ref()?.result(), path).map(|run| run.text.clone())
+    }
+
+    #[test]
+    fn should_navigate_a_focused_select_with_the_arrow_keys() {
+        // A tall page (five 100 px bands below a select line) with a
+        // three-option select at the top: the focused select captures
+        // the arrows — they step the selection, not the viewport (leg
+        // 34). No option carries `selected`, so the first option ("A")
+        // seeds the selection.
+        let html = "<style>body { margin: 0 } div { width: 640px; height: 100px }</style>\
+                    <select><option>A</option><option>B</option><option>C</option></select>\
+                    <div></div><div></div><div></div><div></div><div></div>";
+        let mut app = app_over(html);
+        app.cursor = Some(PhysicalPosition::new(4.0, 8.0));
+        app.apply_click();
+        let path = app.focus.focused().cloned().expect("the select focuses");
+        assert_eq!(
+            run_text(&app, &path).as_deref(),
+            Some("A"),
+            "the seed option shows"
+        );
+        // Down steps to the next option; the arrows are captured, so
+        // the page does not scroll (the D37 scroll stays at 0).
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(
+            run_text(&app, &path).as_deref(),
+            Some("B"),
+            "Down steps down"
+        );
+        assert_eq!(app.scroll.offset(), 0.0, "the focused select captures");
+        // Up steps back.
+        app.apply_key(&Key::Named(NamedKey::ArrowUp));
+        assert_eq!(run_text(&app, &path).as_deref(), Some("A"), "Up steps up");
+        // Clamped at the ends: no wrap, no change (the D42 contract:
+        // a no-op re-presents nothing and scrolls nothing).
+        app.apply_key(&Key::Named(NamedKey::ArrowUp));
+        assert_eq!(
+            run_text(&app, &path).as_deref(),
+            Some("A"),
+            "clamped at the first"
+        );
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(
+            run_text(&app, &path).as_deref(),
+            Some("C"),
+            "clamped at the last"
+        );
+        assert_eq!(app.scroll.offset(), 0.0, "still captured");
+    }
+
+    #[test]
+    fn should_scroll_when_a_focused_select_has_no_options() {
+        // Fail closed: an option-less select has nothing to navigate —
+        // the arrows fall through to the scroll (D37). The select's
+        // empty value keeps its D45 intrinsic box, so it still clicks
+        // and focuses.
+        let html = "<style>body { margin: 0 } div { width: 640px; height: 100px }</style>\
+                    <select></select>\
+                    <div></div><div></div><div></div><div></div><div></div>";
+        let mut app = app_over(html);
+        app.cursor = Some(PhysicalPosition::new(4.0, 8.0));
+        app.apply_click();
+        assert!(
+            app.focus.focused().is_some(),
+            "the option-less select focuses"
+        );
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(app.scroll.offset(), 40.0, "the page scrolls (one step)");
+    }
+
+    #[test]
+    fn should_keep_a_navigated_select_across_an_edit_relayout() {
+        // A select beside a block-level text input: navigate the select,
+        // then type into the input — the re-layout carries both override
+        // maps ([`crate::form::FormState::values`]), so the select keeps
+        // its navigated option (the D43 toggles-survive-edits precedent).
+        let html = "<body><select><option>A</option><option>B</option></select>\
+                    <div><input type=\"text\" value=\"AB\"></div></body>";
+        let mut app = app_over(html);
+        // The select's "A" shapes at (0, 0, 8, 16): click inside it.
+        app.cursor = Some(PhysicalPosition::new(4.0, 8.0));
+        app.apply_click();
+        let select_path = app.focus.focused().cloned().expect("the select focuses");
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(
+            run_text(&app, &select_path).as_deref(),
+            Some("B"),
+            "navigated"
+        );
+        // The input's line sits below the select line: its "A" shapes at
+        // (0, 16, 8, 32) — click inside it and type.
+        app.cursor = Some(PhysicalPosition::new(4.0, 24.0));
+        app.apply_click();
+        let input_path = app.focus.focused().cloned().expect("the input focuses");
+        app.apply_key(&Key::Character("C".into()));
+        assert_eq!(
+            run_text(&app, &input_path).as_deref(),
+            Some("ABC"),
+            "the edit landed"
+        );
+        assert_eq!(
+            run_text(&app, &select_path).as_deref(),
+            Some("B"),
+            "the selection survived the re-layout"
+        );
     }
 
     // --- Checkbox/radio toggling (leg 25) --------------------------------------

@@ -854,6 +854,8 @@ mod tests {
                 input_type: None,
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             })
         );
         assert_eq!(run.fragments.len(), 1, "short text stays on one line");

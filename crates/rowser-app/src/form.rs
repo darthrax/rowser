@@ -23,7 +23,8 @@
 //! no caret; the editable input-type set is text/password.
 //! Checkbox/radio toggling landed with leg 25 (the control-box rendering
 //! lives in the paint layer — see [`crate::page`]); select option
-//! navigation and button activation wait for their own slices.
+//! navigation landed with leg 34 ([`FormState::step_select`], D47);
+//! button activation waits for its own slice.
 
 use std::collections::BTreeMap;
 
@@ -67,7 +68,9 @@ struct Edit {
 /// current text, survives focus moving away and back (the value persists,
 /// as in a browser), and feeds the re-layout override map ([`Self::values`]).
 /// Leg 25 adds the toggled controls' checked state ([`Self::toggles`]) —
-/// the same per-path liveness for checkbox/radio controls.
+/// the same per-path liveness for checkbox/radio controls. Leg 34 adds the
+/// navigated selects' selection ([`Self::selections`]) — the same per-path
+/// liveness for `<select>` controls.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct FormState {
     /// The edited controls' state, keyed by run path.
@@ -75,6 +78,9 @@ pub(crate) struct FormState {
     /// The toggled controls' checked state (leg 25), keyed by run path:
     /// an explicit override of the identity's `checked` seed.
     toggles: BTreeMap<RunPath, bool>,
+    /// The navigated selects' selection (leg 34), keyed by run path: an
+    /// explicit override of the identity's `selected` seed.
+    selections: BTreeMap<RunPath, Selection>,
 }
 
 impl FormState {
@@ -84,13 +90,21 @@ impl FormState {
     }
 
     /// The edited values keyed by run path — the re-layout override map
-    /// (the app rewrites each edited run's text and re-layouts).
+    /// (the app rewrites each edited run's text and re-layouts). Leg 34:
+    /// a navigated select's option text rides the same map, so the
+    /// selection survives every re-layout (the edits and the selections
+    /// are disjoint: a control is either text-editable or a select).
     #[must_use]
     pub(crate) fn values(&self) -> BTreeMap<RunPath, String> {
-        self.edits
+        let mut values: BTreeMap<RunPath, String> = self
+            .edits
             .iter()
             .map(|(path, edit)| (path.clone(), edit.value.clone()))
-            .collect()
+            .collect();
+        for (path, selection) in &self.selections {
+            values.insert(path.clone(), selection.text.clone());
+        }
+        values
     }
 
     /// The toggled controls' checked state keyed by run path — the display
@@ -127,6 +141,43 @@ impl FormState {
         let current = self.is_checked(path, base);
         self.toggles.insert(path.clone(), checked);
         current != checked
+    }
+
+    /// Steps the select at `path` by `delta` options (leg 34): the new
+    /// index clamps to the list's bounds — no wrap (recorded refinement).
+    /// `base` is the identity's seed the step starts from while no
+    /// override exists yet; `options` is the identity's option list.
+    /// Stores the selection's index plus its text (the re-layout override
+    /// text — the options live in the layout identity, not here). Returns
+    /// whether the effective index changed — the caller re-layouts only on
+    /// a change (the [`Self::set_checked`] precedent). Fails closed on an
+    /// empty option list: nothing to navigate.
+    pub(crate) fn step_select(
+        &mut self,
+        path: &RunPath,
+        base: usize,
+        options: &[String],
+        delta: isize,
+    ) -> bool {
+        if options.is_empty() {
+            return false; // Fail closed: nothing to navigate.
+        }
+        let current = self
+            .selections
+            .get(path)
+            .map_or(base, |selection| selection.index);
+        let next = (current as isize + delta).clamp(0, options.len() as isize - 1) as usize;
+        if next == current {
+            return false;
+        }
+        self.selections.insert(
+            path.clone(),
+            Selection {
+                index: next,
+                text: options[next].clone(),
+            },
+        );
+        true
     }
 
     /// Applies one form key to the control at `path`. `base` is the run's
@@ -192,8 +243,9 @@ impl FormState {
 /// `<textarea>`, or an `<input>` whose type is text-like. The v0 editable
 /// set is `"text"` (the HTML default) and `"password"`; widening it (email,
 /// search, …) and masking password input are recorded refinements.
-/// Select option navigation and button activation wait for their own
-/// slices. Fails closed: an input without a known type is not editable.
+/// Select option navigation landed with leg 34 ([`is_select`]); button
+/// activation waits for its own slice. Fails closed: an input without a
+/// known type is not editable.
 pub(crate) fn is_text_editable(run: &LaidRun) -> bool {
     match run.identity.as_ref() {
         Some(identity) if identity.tag == "textarea" => true,
@@ -239,6 +291,29 @@ pub(crate) fn is_toggleable(run: &LaidRun) -> bool {
     toggle_kind(run).is_some()
 }
 
+/// Whether the run is a `<select>` (leg 34): the option-navigation
+/// target. Fails closed like [`is_text_editable`]: only a select's run
+/// navigates; the window layer additionally requires a non-empty option
+/// list before the arrows step the selection.
+#[must_use = "the point of the call is the classification"]
+pub(crate) fn is_select(run: &LaidRun) -> bool {
+    run.identity
+        .as_ref()
+        .is_some_and(|identity| identity.tag == "select")
+}
+
+/// One select's navigated selection (leg 34): the chosen option's index
+/// plus the text it carries — the index is what stepping moves from, the
+/// text is the value the re-layout override map rewrites the run with
+/// (the options live in the layout identity, not here).
+#[derive(Debug, Clone, PartialEq)]
+struct Selection {
+    /// The chosen option's index.
+    index: usize,
+    /// The chosen option's text (the run's override value).
+    text: String,
+}
+
 /// The byte offset of the character at character index `caret` (the value
 /// length when the caret sits at the end).
 fn byte_offset(value: &str, caret: usize) -> usize {
@@ -273,6 +348,8 @@ mod tests {
                 input_type: input_type.map(str::to_owned),
                 name: None,
                 checked: false,
+                options: Vec::new(),
+                selected: None,
             }),
             fragments: Vec::new(),
             intrinsic_box: false,
@@ -497,6 +574,117 @@ mod tests {
         assert!(
             form.is_checked(&path(), false),
             "the edit left the toggle alone"
+        );
+    }
+
+    // --- Select option navigation (leg 34) --------------------------------
+
+    #[test]
+    fn should_classify_only_select_runs_as_selects() {
+        assert!(is_select(&identity("select", None)));
+        assert!(!is_select(&identity("input", Some("text"))));
+        assert!(!is_select(&identity("textarea", None)));
+        assert!(!is_select(&identity("button", None)));
+        assert!(!is_select(&identity("a", None)));
+        let bare = LaidRun {
+            text: String::new(),
+            style: Default::default(),
+            identity: None,
+            fragments: Vec::new(),
+            intrinsic_box: false,
+        };
+        assert!(!is_select(&bare), "plain text is not a select");
+    }
+
+    #[test]
+    fn should_step_the_select_selection_within_bounds() {
+        // Leg 34 (D47): the focused select steps its selection with the
+        // arrows, clamped at the ends — no wrap (recorded refinement).
+        // The override map's text is the observable step.
+        let mut form = FormState::new();
+        let options = ["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        assert!(
+            form.values().is_empty(),
+            "no selection yet — the seed stands"
+        );
+        // Down steps to the next option.
+        assert!(
+            form.step_select(&path(), 0, &options, 1),
+            "the index changed"
+        );
+        assert_eq!(
+            form.values().get(&path()),
+            Some(&"B".to_owned()),
+            "Down stepped"
+        );
+        // Down steps again.
+        assert!(form.step_select(&path(), 0, &options, 1));
+        assert_eq!(form.values().get(&path()), Some(&"C".to_owned()));
+        // Clamped at the last option: no change, no store.
+        assert!(
+            !form.step_select(&path(), 0, &options, 1),
+            "clamped at the end"
+        );
+        assert_eq!(
+            form.values().get(&path()),
+            Some(&"C".to_owned()),
+            "the clamp stands"
+        );
+        // Up steps back.
+        assert!(form.step_select(&path(), 0, &options, -1));
+        assert_eq!(form.values().get(&path()), Some(&"B".to_owned()));
+        // Up steps to the first option, then clamps there.
+        assert!(form.step_select(&path(), 0, &options, -1));
+        assert_eq!(form.values().get(&path()), Some(&"A".to_owned()));
+        assert!(
+            !form.step_select(&path(), 0, &options, -1),
+            "clamped at the first"
+        );
+        assert_eq!(
+            form.values().get(&path()),
+            Some(&"A".to_owned()),
+            "the seed stands"
+        );
+    }
+
+    #[test]
+    fn should_not_step_a_select_without_options() {
+        // Fail closed: an option-less select has nothing to navigate.
+        let mut form = FormState::new();
+        assert!(!form.step_select(&path(), 0, &[], 1));
+        assert!(form.values().is_empty(), "no text to override");
+    }
+
+    #[test]
+    fn should_carry_the_selection_text_in_the_override_map() {
+        // Leg 34: a navigated select's option text rides the same
+        // override map as the edits, so it survives every re-layout (the
+        // D43 toggles-survive-edits precedent). Edits and selections are
+        // disjoint: a control is either text-editable or a select.
+        let mut form = FormState::new();
+        let options = ["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        assert!(form.step_select(&path(), 0, &options, 1)); // index 1 -> "B"
+        // An edit on another control coexists in the same map.
+        form.apply_key(&other_path(), "x", &FormKey::Character("y".into()));
+        let values = form.values();
+        assert_eq!(
+            values.get(&path()),
+            Some(&"B".to_owned()),
+            "the selection's text rides the map"
+        );
+        assert_eq!(
+            values.get(&other_path()),
+            Some(&"xy".to_owned()),
+            "the edit rides the map"
+        );
+        // Step again: the override tracks the selection; the edit stands.
+        assert!(form.step_select(&path(), 0, &options, 1)); // index 2 -> "C"
+        let values = form.values();
+        assert_eq!(values.get(&path()), Some(&"C".to_owned()));
+        assert_eq!(
+            values.get(&other_path()),
+            Some(&"xy".to_owned()),
+            "the edit untouched"
         );
     }
 }
