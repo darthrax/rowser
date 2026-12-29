@@ -16,7 +16,7 @@ use std::fmt;
 
 use rowser_css::stylesheet_from_document;
 use rowser_dom::parse;
-use rowser_layout::{LayoutError, TextContext, layout};
+use rowser_layout::{LayoutError, LayoutResult, TextContext, layout};
 use rowser_render::{DisplayList, Framebuffer};
 
 use crate::page::{PaintError, display_list};
@@ -43,12 +43,16 @@ impl fmt::Display for ContentError {
 
 impl std::error::Error for ContentError {}
 
-/// A built page: the display list of the laid-out document plus its total
-/// height, the two pieces the scroll seam needs (leg 18, D37). The list is
-/// built once (glyph rasterization included); scrolling only translates and
-/// re-rasterizes it.
+/// A built page: the laid-out tree, its display list, and its total
+/// height — the pieces the scroll (D37) and focus (leg 21) seams need. The
+/// list is built once (glyph rasterization included); scrolling only
+/// translates and re-rasterizes it, and a focus change rebuilds it from
+/// the kept tree.
 pub(crate) struct Page {
-    /// The display list of the whole document, at the top of the content.
+    /// The laid-out tree: hit-testing consumes its D39 run fragments.
+    result: LayoutResult,
+    /// The display list of the whole document, at the top of the content,
+    /// built with the current focus.
     list: DisplayList,
     /// Total document height in px (the root margin-box bottom).
     content_height: f32,
@@ -59,6 +63,25 @@ impl Page {
     pub(crate) fn content_height(&self) -> f32 {
         self.content_height
     }
+
+    /// The laid-out tree (D39 hit fragments live on its runs).
+    pub(crate) fn result(&self) -> &LayoutResult {
+        &self.result
+    }
+
+    /// Rebuilds the display list with `focus` applied (the focus-change
+    /// seam, leg 21): the list is rebuilt from the kept tree. On failure
+    /// the previous list stays (atomic), so a broken focus never leaves a
+    /// half-built page.
+    pub(crate) fn rebuild(
+        &mut self,
+        focus: Option<&[usize]>,
+        text: &TextContext<'_>,
+    ) -> Result<(), ContentError> {
+        let list = display_list(&self.result, text, focus).map_err(ContentError::Paint)?;
+        self.list = list;
+        Ok(())
+    }
 }
 
 /// Runs the parse -> stylesheet -> layout -> display-list half of the
@@ -67,10 +90,12 @@ pub(crate) fn build(html: &str, width: u32, text: &TextContext<'_>) -> Result<Pa
     let document = parse(html);
     let sheet = stylesheet_from_document(&document);
     let result = layout(&document, &sheet, width as f32, text).map_err(ContentError::Layout)?;
-    let list = display_list(&result, text).map_err(ContentError::Paint)?;
+    let list = display_list(&result, text, None).map_err(ContentError::Paint)?;
+    let content_height = result.height_px;
     Ok(Page {
+        result,
         list,
-        content_height: result.height_px,
+        content_height,
     })
 }
 
@@ -223,5 +248,54 @@ mod tests {
                 assert_eq!(via_render.pixel(x, y), via_raster.pixel(x, y));
             }
         }
+    }
+
+    // --- The focus-change seam (leg 21) --------------------------------------
+
+    /// The ring fixture: div margin 20 wrapping an anchor "AB" (the same
+    /// shape the page.rs ring tests pin).
+    const RING_HTML: &str =
+        "<style>div { margin: 20px }</style><div><a href=\"basic.html\">AB</a></div>";
+    /// The anchor run's path in [`RING_HTML`]: div (child 0) > inline
+    /// (child 0) > segment 0 > run 0.
+    const RING_PATH: [usize; 4] = [0, 0, 0, 0];
+
+    #[test]
+    fn should_keep_the_laid_out_tree_for_hit_testing() {
+        let page = build(RING_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
+        let result = page.result();
+        assert!(
+            result.height_px > 0.0,
+            "the tree carries the document height"
+        );
+        // D39 fragments are reachable through the kept tree.
+        let rowser_layout::LaidChild::Block(div) = &result.root.children[0] else {
+            panic!("expected a block child");
+        };
+        let rowser_layout::LaidChild::Inline(inline) = &div.children[0] else {
+            panic!("expected inline content");
+        };
+        assert_eq!(
+            inline.segments[0].runs[0].fragments.len(),
+            1,
+            "the anchor run carries its hit fragment"
+        );
+    }
+
+    #[test]
+    fn should_rebuild_the_list_when_focus_changes() {
+        let mut page = build(RING_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
+        let unfocused: Vec<_> = page.list.ops().to_vec();
+        page.rebuild(Some(&RING_PATH), &fixture_text())
+            .expect("the rebuild must not fail");
+        assert_ne!(
+            page.list.ops(),
+            unfocused.as_slice(),
+            "the focus ring changes the list"
+        );
+        // Rebuilding without focus restores the original list exactly.
+        page.rebuild(None, &fixture_text())
+            .expect("the rebuild must not fail");
+        assert_eq!(page.list.ops(), unfocused.as_slice());
     }
 }

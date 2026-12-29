@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 mod content;
+mod hit;
 mod page;
 mod render_page;
 mod sample;

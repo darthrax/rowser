@@ -23,7 +23,8 @@
 use std::fmt;
 
 use rowser_layout::{
-    BorderStyle, BoxStyle, LaidBox, LaidChild, LayoutResult, Length, RectF, Side, TextContext,
+    BorderStyle, BoxStyle, LaidBox, LaidChild, LaidRun, LayoutResult, Length, RectF, Side,
+    TextContext,
 };
 use rowser_render::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
 use rowser_text::{PlacedGlyph, rasterize_glyph};
@@ -52,28 +53,38 @@ impl std::error::Error for PaintError {}
 /// not cover (the UA stylesheet's root background is a recorded refinement).
 const CANVAS_CLEAR: Color = Color::WHITE;
 
+/// The v0 focus ring color: a fixed blue 1 px outline around the focused
+/// run's fragments (leg 21). A constant, not a UA-stylesheet value — the
+/// ring is interaction chrome, not page content.
+const FOCUS_RING: Color = Color::new(0, 95, 204, 255);
+
 /// Builds the display list for a laid-out document: white clear, then the
 /// root box painted in tree order (backgrounds, solid borders, nested
-/// blocks, glyph blits).
+/// blocks, glyph blits), plus the focus ring for `focus` when it names a
+/// laid-out run (leg 21; `None` paints no ring — the default path is
+/// unchanged).
 pub(crate) fn display_list(
     result: &LayoutResult,
     text: &TextContext<'_>,
+    focus: Option<&[usize]>,
 ) -> Result<DisplayList, PaintError> {
     let mut list = DisplayList::new();
     list.push(PaintOp::Clear {
         color: CANVAS_CLEAR,
     });
-    paint_box(&mut list, &result.root, text)?;
+    paint_box(&mut list, &result.root, text, focus)?;
     Ok(list)
 }
 
 /// Paints one laid-out box in tree order: background, border strips, then
 /// children (blocks recurse, inline groups blit glyphs at the group's font
-/// size and ink color).
+/// size and ink color). `focus` routes through the box's children by index
+/// toward the focused run's ring (leg 21).
 fn paint_box(
     list: &mut DisplayList,
     laid: &LaidBox,
     text: &TextContext<'_>,
+    focus: Option<&[usize]>,
 ) -> Result<(), PaintError> {
     let style = &laid.style;
     // Background over the border box (the initial `background-clip` is
@@ -85,9 +96,12 @@ fn paint_box(
     if style.border_style == BorderStyle::Solid {
         push_borders(list, laid);
     }
-    for child in &laid.children {
+    for (index, child) in laid.children.iter().enumerate() {
+        // The focus path routes through this box's children by index; only
+        // the matching child carries the rest of the path.
+        let rest = focus.and_then(|path| (path.first() == Some(&index)).then(|| &path[1..]));
         match child {
-            LaidChild::Block(block) => paint_box(list, block, text)?,
+            LaidChild::Block(block) => paint_box(list, block, text, rest)?,
             LaidChild::Inline(inline) => {
                 for segment in &inline.segments {
                     for line in &segment.lines {
@@ -103,6 +117,15 @@ fn paint_box(
                             )?;
                         }
                     }
+                }
+                // The focus ring (leg 21): the path's remaining slice must
+                // be exactly [segment, run] to name a run in this group;
+                // anything else is an invalid path and paints nothing.
+                if let Some([segment, run]) = rest
+                    && let Some(laid_run) =
+                        inline.segments.get(*segment).and_then(|s| s.runs.get(*run))
+                {
+                    push_focus_ring(list, laid_run);
                 }
             }
         }
@@ -137,6 +160,57 @@ pub(crate) fn translated(list: &DisplayList, dy: i32) -> DisplayList {
         }
     }
     out
+}
+
+/// Tiles one run's focus ring (leg 21): a 1 px outline outside every hit
+/// fragment (D39), as four strips in the solid-border order (top, right,
+/// bottom, left). The ring sits outside the content area so the glyph ink
+/// stays visible; the strips pixel-snap like every rect (D23) and the
+/// rasterizer clips what leaves the canvas.
+fn push_focus_ring(list: &mut DisplayList, run: &LaidRun) {
+    for fragment in &run.fragments {
+        let (x, y, width, height) = (fragment.x, fragment.y, fragment.width, fragment.height);
+        push_snapped(
+            list,
+            RectF {
+                x: x - 1.0,
+                y: y - 1.0,
+                width: width + 2.0,
+                height: 1.0,
+            },
+            FOCUS_RING,
+        );
+        push_snapped(
+            list,
+            RectF {
+                x: x + width,
+                y,
+                width: 1.0,
+                height,
+            },
+            FOCUS_RING,
+        );
+        push_snapped(
+            list,
+            RectF {
+                x: x - 1.0,
+                y: y + height,
+                width: width + 2.0,
+                height: 1.0,
+            },
+            FOCUS_RING,
+        );
+        push_snapped(
+            list,
+            RectF {
+                x: x - 1.0,
+                y,
+                width: 1.0,
+                height,
+            },
+            FOCUS_RING,
+        );
+    }
 }
 
 /// Tiles the border ring with four [`PaintOp::FillRect`] strips (top,
@@ -288,10 +362,10 @@ mod tests {
             .expect("the fixture font is valid; layout must not fail")
     }
 
-    /// Builds the display list for `html` (panics on the impossible
-    /// raster-seam failure).
+    /// Builds the display list for `html` without focus (panics on the
+    /// impossible raster-seam failure).
     fn list_of(html: &str) -> DisplayList {
-        display_list(&layout(html), &TEXT).expect("the fixture font must rasterize")
+        display_list(&layout(html), &TEXT, None).expect("the fixture font must rasterize")
     }
 
     #[test]
@@ -514,5 +588,130 @@ mod tests {
     fn should_be_identity_at_a_zero_offset() {
         let list = list_of("<style>div { background: #eef; width: 10px; height: 10px }</style>");
         assert_eq!(translated(&list, 0).ops(), list.ops());
+    }
+
+    // --- Focus ring (leg 21) -------------------------------------------------
+    //
+    // Geometry: div margin 20 -> content origin (20, 20); inline left 20;
+    // 16 px em: baseline = 20 + 12.8 = 32.8; the "AB" run's fragment is
+    // (20, 20, 17.6, 16.0) (D39 content area). The ring is a 1 px outline
+    // outside every fragment, strips in the border order (top, right,
+    // bottom, left), pixel-snapped like every rect (D23).
+
+    /// The v0 focus ring color (must match the implementation constant).
+    fn ring_color() -> Color {
+        Color::new(0, 95, 204, 255)
+    }
+
+    /// The focused run's HTML: div margin 20 wrapping an anchor "AB".
+    const RING_HTML: &str =
+        "<style>div { margin: 20px }</style><div><a href=\"basic.html\">AB</a></div>";
+
+    /// Focus paths naming the anchor's run in [`RING_HTML`]'s tree.
+    fn ring_path() -> Vec<usize> {
+        vec![0, 0, 0, 0] // div (child 0) > inline (child 0) > segment 0 > run 0
+    }
+
+    /// Counts the ring-colored fill strips in a list.
+    fn ring_strips(list: &DisplayList) -> Vec<Rect> {
+        list.ops()
+            .iter()
+            .filter_map(|op| match op {
+                PaintOp::FillRect { rect, color } if *color == ring_color() => Some(*rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_paint_a_focus_ring_around_the_focused_run() {
+        let result = layout(RING_HTML);
+        let list = display_list(&result, &TEXT, Some(&ring_path()))
+            .expect("the fixture font must rasterize");
+        // Fragment (20, 20, 17.6, 16.0) -> ring strips, snapped:
+        // top (19, 19, 19, 1), right (37, 20, 1, 16),
+        // bottom (19, 36, 19, 1), left (19, 20, 1, 16).
+        assert_eq!(
+            ring_strips(&list),
+            vec![
+                Rect::new(19, 19, 19, 1),
+                Rect::new(37, 20, 1, 16),
+                Rect::new(19, 36, 19, 1),
+                Rect::new(19, 20, 1, 16),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_paint_no_ring_without_focus() {
+        // The default path is unchanged: no focus -> no ring strips (the
+        // byte-compared gate references cover the pixel side).
+        let result = layout(RING_HTML);
+        let list = display_list(&result, &TEXT, None).expect("the fixture font must rasterize");
+        assert!(ring_strips(&list).is_empty(), "no ring without focus");
+        // An invalid focus path (no such child) must not panic or paint.
+        let invalid = display_list(&result, &TEXT, Some(&[0, 9, 0]))
+            .expect("the fixture font must rasterize");
+        assert!(
+            ring_strips(&invalid).is_empty(),
+            "an invalid path paints no ring"
+        );
+        // A path ending at a block child (never a run) paints no ring.
+        let truncated =
+            display_list(&result, &TEXT, Some(&[0])).expect("the fixture font must rasterize");
+        assert!(
+            ring_strips(&truncated).is_empty(),
+            "a truncated path paints no ring"
+        );
+    }
+
+    #[test]
+    fn should_ring_every_fragment_of_a_wrapped_run() {
+        // Width 40: the span's run touches both lines (D39 layout test);
+        // each fragment gets its own ring (8 strips).
+        let result = layout(
+            "<body><style>div { width: 40px }</style>\
+             <div>AB <span>AB AB</span></div></body>",
+        );
+        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 1]))
+            .expect("the fixture font must rasterize");
+        assert_eq!(
+            ring_strips(&list).len(),
+            8,
+            "two fragments, four strips each"
+        );
+    }
+
+    #[test]
+    fn should_route_the_focus_path_through_nested_blocks() {
+        // body > div > p > inline > segment 0 > run 0: the path routes
+        // through both block levels.
+        let result = layout("<body><div><p><a href=\"x\">AB</a></p></div></body>");
+        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 0, 0]))
+            .expect("the fixture font must rasterize");
+        assert_eq!(ring_strips(&list).len(), 4, "one fragment, four strips");
+    }
+
+    #[test]
+    fn should_rasterize_the_focus_ring_pixels() {
+        let result = layout(RING_HTML);
+        let mut fb = Framebuffer::new(640, 360);
+        display_list(&result, &TEXT, Some(&ring_path()))
+            .expect("the fixture font must rasterize")
+            .rasterize(&mut fb);
+        let ring = ring_color();
+        // One pixel inside each strip (the strips sit outside the fragment).
+        assert_eq!(fb.pixel(19, 19), Some(ring), "top strip");
+        assert_eq!(fb.pixel(37, 28), Some(ring), "right strip");
+        assert_eq!(fb.pixel(25, 36), Some(ring), "bottom strip");
+        assert_eq!(fb.pixel(19, 28), Some(ring), "left strip");
+        // Just outside the ring: untouched canvas.
+        assert_eq!(fb.pixel(18, 19), Some(Color::WHITE));
+        // Without focus the same pixel is blank.
+        let mut blank = Framebuffer::new(640, 360);
+        display_list(&result, &TEXT, None)
+            .expect("the fixture font must rasterize")
+            .rasterize(&mut blank);
+        assert_eq!(blank.pixel(19, 19), Some(Color::WHITE));
     }
 }
