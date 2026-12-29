@@ -22,9 +22,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > flex/grid/position follow), and `rowser-app` renders real HTML files
 > headlessly through the full pipeline (`--render <html> <png>`: parse →
 > style → layout → display-list glue → rasterize, leg 16 D35), gated by a
-> second byte-compared reference over the box-model fixture,
-> the `scripts/verify.sh` Rust gate is green, and the `rowser-smoke`
-> site-smoke harness runs a local fixture suite through the gate. This repository holds the plan, the locked decisions, the
+> second byte-compared reference over the box-model fixture; `rowser-app`
+> also presents real HTML files in the winit window (positional `<html>`
+> argument, leg 17 D36 — content resolved fail-fast before the event loop,
+> D26 stretch semantics unchanged), and the `rowser-smoke` site-smoke
+> harness passes every fixture through that windowed path under Xvfb; the
+> `scripts/verify.sh` Rust gate is green, This repository holds the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
 
@@ -58,10 +61,12 @@ automatically ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow r
 ## Try it
 
 ```sh
-cargo run -p rowser-app             # empty window (needs a display; Xvfb is fine)
+cargo run -p rowser-app             # placeholder window (needs a display; Xvfb is fine)
 cargo run -p rowser-app -- --smoke  # headless smoke check
 cargo run -p rowser-app -- --exit-after 1000  # bounded window run (CI/headless)
+cargo run -p rowser-app -- fixtures/site-smoke/styles.html  # window showing a real page (leg 17, D36)
 cargo run -p rowser-app -- --screenshot /tmp/shot.png  # headless PNG of the placeholder page (D24)
+cargo run -p rowser-app -- --render fixtures/site-smoke/styles.html /tmp/styles.png  # headless PNG of real content (D35)
 cargo run -p rowser-smoke -- --list # list the site-smoke fixture suite
 cargo run -p rowser-smoke -- --exit-after 300 # run the site-smoke suite (needs a display)
 ```
