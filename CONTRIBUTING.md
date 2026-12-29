@@ -47,6 +47,7 @@ items; avoid `unwrap()` in production paths; strong typing over `any`-style esca
 ## Branch / commit hygiene for the automated chain
 
 - Each Relay leg: create its feature branch, do one TDD slice, commit atomically, run the gate,
-  fast-forward merge to `main`, delete the branch, then hand off. **No push by default** — legs
-  commit locally; remote/push only on explicit human instruction (docs/decisions.md D14).
+  fast-forward merge to `main`, delete the branch, then hand off. **Push every commit as it
+  happens** (human instruction 2026-12-29, revises the former no-push default;
+  docs/decisions.md D14).
 - Leave the working tree clean. Never delete `target/`. Never push secrets, tokens, or PII.

@@ -28,8 +28,9 @@ a Relay leg — the packet's `charter.md` and `status.md`.
   Linux loop is green. No mobile, DRM, extensions, or WebXR unless explicitly scoped.
 - **Small steps, always verified:** one concern per change, small commits. Never claim a check
   passed without running it; report failures and skips honestly.
-- **No secrets, tokens, API keys, or PII** in code, logs, commits, or error messages. Never push,
-  publish, force-push, or rewrite history unless the human explicitly asks (default: commit locally).
+- **No secrets, tokens, API keys, or PII** in code, logs, commits, or error messages.
+- **Push every commit as it happens** (human instruction 2026-12-29, revises the former
+  no-push default; docs/decisions.md D14). Never force-push or rewrite published history.
 - **Ask before:** installing system packages, adding heavy/unusual dependencies, using `unsafe`,
   changing CI/verification gates, changing architecture, or destroying data (`target/`, profiles,
   git history).

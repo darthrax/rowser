@@ -21,7 +21,7 @@ the charter, not here.
 | D11 | Networking | hyper/reqwest + rustls; HTTP/1.1 + HTTP/2; gzip/br/deflate; in-memory cache v1. HTTP/3/QUIC tier-2. | Standard stack; cache-to-disk later. |
 | D12 | Platforms | **Tier 1:** Linux/macOS/Windows × x86_64/aarch64. **Tier 2 experimental:** riscv64-linux, wasm32 (build-only). Mobile out. | "All OSes/architectures" is met for mainstream targets; exotic archs are best-effort. |
 | D13 | JS expectation | Interpreter-grade JS acceptable for the barebones floor; heavy SPAs best-effort; JIT is a later workstream. | Honest scope; matches D3. |
-| D14 | Automation | **Zero-human.** Legs decide via this register + default rule; commit locally; **no push** unless the human asks; stall policy = stop visibly after 2 failed attempts on the same gate or a hard blocker. | "Done without me," with an honest escape valve. |
+| D14 | Automation | **Zero-human.** Legs decide via this register + default rule; commit locally and **push every commit as it happens** (human instruction 2026-12-29, revising the original no-push default); stall policy = stop visibly after 2 failed attempts on the same gate or a hard blocker. | "Done without me," with an honest escape valve. |
 | D15 | Leg granularity | One gate-visible slice per leg (module + tests), TDD red→green, small context. Budget cap ~1,500 legs. | Small model + fresh contexts; verified slices, not micro-edits. |
 | D16 | Model | `5060TI/Qwen4-35B-A3B`, thinking level inherited (xhigh/max). Tokens free. | Human-mandated provider/model. |
 | D17 | Name | Working repo name `rowser`; final product name deferred to the human (trademark check before release). | Avoid trademark collisions now. |
