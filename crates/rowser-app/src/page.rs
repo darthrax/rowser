@@ -1,4 +1,4 @@
-//! Display-list production: laid-out geometry ([rowse-layout]) becomes paint
+//! Display-list production: laid-out geometry ([rowser-layout]) becomes paint
 //! ops ([rowse_render]) — the glue between Phase 2 layout and the Phase 1
 //! paint pipeline (leg 16, docs/decisions.md D35).
 //!
