@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Single verification gate for the rowser repository.
+# Extend this as the workspace grows; never weaken it just to make a change pass.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+echo "== repository sanity =="
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
+  echo "verify: not inside a git work tree" >&2
+  exit 1
+}
+
+python3 - <<'PY'
+"""Check relative Markdown links and Python syntax without leaving artifacts."""
+import ast
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(".")
+errors = []
+
+for path in sorted(root.rglob("*.md")):
+    if any(part in {".pi-web", "target", ".git"} for part in path.parts):
+        continue
+    text = path.read_text(encoding="utf-8")
+    for match in re.finditer(r"\]\(([^)]+)\)", text):
+        target = match.group(1).strip()
+        if target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        relative = target.split("#", 1)[0]
+        if not relative:
+            continue
+        if not (path.parent / relative).exists():
+            errors.append(f"{path}: broken link {target!r}")
+
+ast.parse(pathlib.Path("bench/measure_tree.py").read_text(encoding="utf-8"))
+
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+print("docs links and Python syntax OK")
+PY
+
+bash -n bench/make_video.sh
+echo "bench shell syntax OK"
+
+if [[ -f Cargo.toml ]]; then
+  echo "== cargo fmt =="
+  cargo fmt --all -- --check
+  echo "== cargo clippy =="
+  cargo clippy --workspace --all-targets -- -D warnings
+  echo "== cargo test =="
+  cargo test --workspace
+  echo "== cargo build =="
+  cargo build --workspace
+else
+  echo "SKIP: no Cargo.toml yet (Rust workspace not created)"
+fi
+
+echo "verify: OK"

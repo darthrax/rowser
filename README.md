@@ -1,44 +1,48 @@
 # rowser
 
-Working name for a fast, low-memory, Rust-based browser built around modern web standards.
+Working name for a **from-scratch, cross-platform browser written in Rust** — no Servo, no WebKit,
+no Chromium, no system WebView. The engine core (HTML/CSS/DOM/layout/style/events/script-glue/
+renderer/shell) is our code; only non-engine infrastructure may be crates.
 
-> **Status: feasibility phase (December 2026).** There is no product code yet. This repository
-> contains the feasibility study, feature plan, roadmap, and a reproducible benchmark harness used
-> to ground the recommendation.
+> **Status: planning phase.** No product code yet. This repository holds the plan, the locked
+> decisions, the feature tiers, the roadmap, a benchmark harness, and a **drafted (not dispatched)**
+> Relay packet for fully-automated development on the local `5060TI/Qwen4-35B-A3B` model.
 
 ## TL;DR
 
-- **Writing a new browser engine from scratch is not realistic** for a small team if the goal is
-  "all modern web standards". The Web Platform Tests suite alone has ~1.17M subtests; Chrome
-  passes 95.2%, Servo 76.7%, Blitz 11.1% (2026-12-29 snapshot).
-- **Building a real browser is feasible now by embedding Servo** (a mostly-Rust engine with
-  SpiderMonkey for JavaScript, Stylo for CSS, and WebRender for GPU rendering) and writing our own
-  lean shell, features, media packaging, and performance work on top.
-- **The 800 MB hello-world problem is real and fixable.** On the same machine and page:
-  - Google Chrome 158: ~459 MiB PSS, ~1.7 GiB summed RSS, ~18 processes (headed, software GL)
-  - Servo 0.9.0 nightly: 88 MiB PSS headless (1 process), 96 MiB with `--multiprocess`,
-    ~181 MiB headed under software GL
-  - Blitz browser (HTML/CSS only, no page JS): ~116 MiB PSS headed under software GL
-- **Media:** progressive `<audio>`/`<video>` works in Servo via GStreamer (verified playing a VP8 +
-  Opus WebM). Streaming sites that need **MSE**, **WebCodecs**, or **DRM/EME** (YouTube/Twitch
-  streams, Netflix, Spotify, etc.) are **not supported by Servo today** and are the biggest
-  product gaps to plan around.
+- **Direction (locked):** build a modern browser engine + browser from the ground up in Rust, running
+  on Linux/macOS/Windows × x86_64/aarch64. See [docs/from-scratch-plan.md](docs/from-scratch-plan.md).
+- **"Barebones Firefox/Chrome parity" is a testable floor**, not a slogan: the common web (search,
+  wiki, news, docs, e-commerce, light apps) renders and interacts correctly; HTML/CSS/DOM/events,
+  flex/grid/position, fonts, images, forms, selection, history/bookmarks/tabs/downloads/sessions,
+  cookies/storage, fetch/WebSocket, CORS/CSP, HTTP/2/TLS, basic WebM/MP3 media; gated by a pinned
+  **WPT subset ≥90%** and a **site-smoke suite ≥80%** plus `scripts/verify.sh`. Heavy SPAs, DRM,
+  extensions, mobile, and WebXR are explicitly out. See
+  [docs/from-scratch-plan.md §1](docs/from-scratch-plan.md).
+- **JavaScript:** vendored Rust JS engine (Boa by default) behind a `rowser-script` seam; we own all
+  bindings. A from-scratch JIT engine is a separate multi-year track. See
+  [docs/decisions.md](docs/decisions.md).
+- **Fully automated:** a Relay chain of small, gate-verified legs runs unattended on the local model;
+  the human is not in the loop except to approve the initial dispatch and to see any visible stop.
+  Expect ~300–1,000 legs, not 100,000. See [docs/from-scratch-plan.md §3](docs/from-scratch-plan.md).
+- **The 800 MB problem is the design goal:** lean by default, one renderer, tab discarding, and a
+  measured memory budget from day one. Baselines and harness live in [docs/benchmarks.md](docs/benchmarks.md)
+  and [bench/](bench/).
 
 ## Read next
 
 | Document | What it answers |
 |---|---|
-| [docs/feasibility.md](docs/feasibility.md) | Is it feasible? What are the options, recommendation, architecture, gaps, and risks? |
-| [docs/features.md](docs/features.md) | Which features should the browser have, in what priority order, and what is out of scope? |
-| [docs/roadmap.md](docs/roadmap.md) | What do we build first, with what exit criteria and a realistic timeline? |
-| [docs/benchmarks.md](docs/benchmarks.md) | How the memory numbers were measured, raw results, screenshots, and how to reproduce them. |
-| [bench/](bench/) | Benchmark pages, process-tree memory sampler, and media-test generator. |
+| [docs/from-scratch-plan.md](docs/from-scratch-plan.md) | The master plan: parity definition, architecture, phases, checklist, Relay ops. |
+| [docs/decisions.md](docs/decisions.md) | Locked choices (defaults) so the automated legs never ask a human. |
+| [docs/features.md](docs/features.md) | Feature tiers (P0/P1/P2/out-of-scope). |
+| [docs/roadmap.md](docs/roadmap.md) | Phased build order with exit gates. |
+| [docs/benchmarks.md](docs/benchmarks.md) | Measured baselines + how to reproduce. |
+| [docs/feasibility.md](docs/feasibility.md) | The earlier Servo-embedding study, kept as the why-not record. |
+| [bench/](bench/) | Benchmark pages, process-tree memory sampler, media-test generator. |
 
-## Recommendation in one paragraph
+## Next step
 
-Adopt **Servo as the engine** (tracking its LTS channel for stability, contributing fixes
-upstream) and build **our own browser shell and product features in Rust**: tabs, omnibox,
-history/bookmarks/downloads, session restore, profiles, ad/tracker blocking, memory dashboard,
-tab discarding, packaging/updates, and a lean UI. Target Linux (Wayland/X11) first, then macOS and
-Windows. Treat full streaming/DRM media support as a separate phase gated on upstream engine work
-and licensing decisions. See [docs/feasibility.md](docs/feasibility.md) for the full argument.
+The Relay packet is drafted at `.pi-web/relays/rowser-from-scratch/` with status
+`Draft — awaiting approval; not dispatched`. Nothing runs until a human replies **"Approve and
+dispatch."**

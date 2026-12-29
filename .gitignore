@@ -6,6 +6,8 @@ __pycache__/
 # generated media / screenshots from local bench runs
 bench/test.webm
 *.log
+# Relay packets are working state, never delivery commits
+.pi-web/relays/
 # editor/os noise
 .DS_Store
 .idea/
