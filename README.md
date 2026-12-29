@@ -40,8 +40,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > (leg 21 D40 — pure hit-testing + focus state, a painted focus ring on
 > the focused link, default pixels unchanged), and form controls become
 > focusable single runs over their value (leg 23 D41 — a windowed click
-> focuses `input`/`select`/`textarea`/`button`; the editable value/caret
-> state and keyboard input land next), while the
+> focuses `input`/`select`/`textarea`/`button`), and focused text controls
+> become editable (leg 24 D42 — typing, Backspace/Delete, and caret moves
+> into a focused text `input`/`textarea` re-layout the page over the edited
+> value; the caret is state-only for now and control-box rendering lands
+> next), while the
 > `scripts/verify.sh` Rust gate is green. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
