@@ -48,8 +48,8 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > itself and unchecks its same-name siblings; the box's border and checked
 > mark stand in for the control's placeholder value text), and the
 > `rowser-smoke` fixture suite grows toward the ~100-site parity target
-> (legs 26–27 D44 — batches 1–2 add sixteen common-web-shape fixtures,
-> each pinned by measured content checks), while the `scripts/verify.sh`
+> (legs 26–28 D44 — batches 1–3 add twenty-four common-web-shape
+> fixtures, each pinned by measured content checks), while the `scripts/verify.sh`
 > Rust gate is green. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
