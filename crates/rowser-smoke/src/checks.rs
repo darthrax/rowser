@@ -209,6 +209,52 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   4 px border, three 16 px lines); the name line's mapped-glyph
 ///   ink sits at (28, 44) and the two unmapped lines below pin the
 ///   interior's uniform band.
+///
+/// Batch 4 (leg 29) common-web shapes — the same discipline: geometry
+/// measured from the render (row-profile probe), painted regions carrying
+/// only unmapped text, and every pinned region verified pixel-exact
+/// before it was committed. New measurement notes join the record: an
+/// empty fixed-size band (`.dot`, `.ok`/`.warn`, the pagination pages)
+/// paints its background over exactly its width x height; the
+/// margin-bottom cursor lesson repeats twice more (timeline's note1
+/// lands at y 44 — dot1's 4 px bottom margin plus its own 4 px top
+/// margin; error-404's message line lands at y 64 after the code
+/// band's 12 px bottom margin, putting the home band at y 92, not the
+/// hand-derived 80); and the anti-alias fringe around mapped-glyph ink
+/// (grayscale 204/245 px) shares colors with some band fills
+/// (blog-index's #f5f5f5 h2 bands), so pinned regions stay clear of
+/// the ink lines.
+///
+/// - `blog-index`: the mapped-glyph h1 over two #e0e0e0-ring post cards
+///   (border box (8, 24/106, 624, 66)) each carrying a #f5f5f5 h2 band
+///   (602x28 at y 35/117) over a white excerpt line.
+/// - `cookie-banner`: the #263238 banner (640x80 — 14 px padding around
+///   a 16 px line, an 8 px gap, and a 28 px accept band) with the
+///   #4caf50 accept band (112x28 at (14, 38)) and the mapped-glyph
+///   note ink at y 80.
+/// - `error-404`: the #d32f2f code band (224x40 at (12, 12)) carrying
+///   the mapped-glyph "ABC" ink (its uniform bottom padding band is
+///   pinned), a white message line at y 64, then the #1a73e8 home band
+///   (156x32 at (12, 92)) — the code band's margin-bottom advances the
+///   cursor (measured).
+/// - `footer-nav`: the mapped-glyph line over the #212121 footer (640x96
+///   — 12 px padding around two 28 px rows with 4 px margins), each row
+///   a #424242 band (616x28 at (12, 32/68)); the footer's top/bottom
+///   padding strips pin the band color.
+/// - `hero-badge`: the #0d47a1 hero (640x84 — 18 px padding around a
+///   24 px badge, an 8 px gap, and a 16 px line) with the #ffab00 badge
+///   (128x24 at (18, 18)) and the mapped-glyph title ink at (18, 50) —
+///   the hero's padding shifts its children.
+/// - `pagination`: the mapped-glyph h1 over three 60x28 page bands at
+///   (4, 20/56/92) — #e3f2fd, #1a73e8 (the `.current` cascade
+///   override), #e3f2fd — with 8 px white gaps.
+/// - `status-board`: the mapped-glyph h1 over three #cfd8dc-ring rows
+///   (border box (6, 22/84/146, 628, 50)) each carrying a 60x16 status
+///   band at (15, 31/93/155) — #2e7d32 twice, #f9a825 once.
+/// - `timeline`: the mapped-glyph h1 over three #1a73e8 dot bands
+///   (16x16 at (4, 20/76/132)) alternating with #fafafa note bands
+///   (632x24 at (4, 44/100/156)) — the 8 px dot-to-note gaps are the
+///   dot's 4 px bottom margin plus the note's 4 px top margin.
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -1297,6 +1343,346 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: WHITE,
             },
         ],
+        "blog-index" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Pixel {
+                x: 8,
+                y: 24,
+                rgb: [0xe0, 0xe0, 0xe0],
+            }, // the first post ring's top-left corner
+            Check::Rect {
+                x: 19,
+                y: 35,
+                width: 602,
+                height: 28,
+                rgb: [0xf5, 0xf5, 0xf5],
+            },
+            Check::Rect {
+                x: 19,
+                y: 117,
+                width: 602,
+                height: 28,
+                rgb: [0xf5, 0xf5, 0xf5],
+            },
+            Check::Rect {
+                x: 0,
+                y: 90,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 172,
+                width: 640,
+                height: CANVAS_HEIGHT - 172,
+                rgb: WHITE,
+            },
+        ],
+        "cookie-banner" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 14,
+                rgb: [0x26, 0x32, 0x38],
+            },
+            Check::Rect {
+                x: 14,
+                y: 38,
+                width: 112,
+                height: 28,
+                rgb: [0x4c, 0xaf, 0x50],
+            },
+            Check::Rect {
+                x: 0,
+                y: 66,
+                width: 640,
+                height: 14,
+                rgb: [0x26, 0x32, 0x38],
+            },
+            Check::Ink {
+                x: 0,
+                y: 80,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 96,
+                width: 640,
+                height: CANVAS_HEIGHT - 96,
+                rgb: WHITE,
+            },
+        ],
+        "error-404" => &[
+            Check::Ink {
+                x: 24,
+                y: 24,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 12,
+                y: 40,
+                width: 224,
+                height: 12,
+                rgb: [0xd3, 0x2f, 0x2f],
+            },
+            Check::Rect {
+                x: 12,
+                y: 92,
+                width: 156,
+                height: 32,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 0,
+                y: 80,
+                width: 640,
+                height: 12,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 124,
+                width: 640,
+                height: CANVAS_HEIGHT - 124,
+                rgb: WHITE,
+            },
+        ],
+        "footer-nav" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 16,
+                rgb: [0x21, 0x21, 0x21],
+            },
+            Check::Rect {
+                x: 12,
+                y: 32,
+                width: 616,
+                height: 28,
+                rgb: [0x42, 0x42, 0x42],
+            },
+            Check::Rect {
+                x: 12,
+                y: 68,
+                width: 616,
+                height: 28,
+                rgb: [0x42, 0x42, 0x42],
+            },
+            Check::Rect {
+                x: 0,
+                y: 96,
+                width: 640,
+                height: 16,
+                rgb: [0x21, 0x21, 0x21],
+            },
+            Check::Rect {
+                x: 0,
+                y: 112,
+                width: 640,
+                height: CANVAS_HEIGHT - 112,
+                rgb: WHITE,
+            },
+        ],
+        "hero-badge" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 18,
+                rgb: [0x0d, 0x47, 0xa1],
+            },
+            Check::Rect {
+                x: 18,
+                y: 18,
+                width: 128,
+                height: 24,
+                rgb: [0xff, 0xab, 0x00],
+            },
+            Check::Ink {
+                x: 18,
+                y: 50,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 66,
+                width: 640,
+                height: 18,
+                rgb: [0x0d, 0x47, 0xa1],
+            },
+            Check::Rect {
+                x: 0,
+                y: 84,
+                width: 640,
+                height: CANVAS_HEIGHT - 84,
+                rgb: WHITE,
+            },
+        ],
+        "pagination" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 4,
+                y: 20,
+                width: 60,
+                height: 28,
+                rgb: [0xe3, 0xf2, 0xfd],
+            },
+            Check::Rect {
+                x: 4,
+                y: 56,
+                width: 60,
+                height: 28,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 4,
+                y: 92,
+                width: 60,
+                height: 28,
+                rgb: [0xe3, 0xf2, 0xfd],
+            },
+            Check::Rect {
+                x: 0,
+                y: 48,
+                width: 640,
+                height: 8,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 120,
+                width: 640,
+                height: CANVAS_HEIGHT - 120,
+                rgb: WHITE,
+            },
+        ],
+        "status-board" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Pixel {
+                x: 6,
+                y: 22,
+                rgb: [0xcf, 0xd8, 0xdc],
+            }, // the first row ring's top-left corner
+            Check::Rect {
+                x: 15,
+                y: 31,
+                width: 60,
+                height: 16,
+                rgb: [0x2e, 0x7d, 0x32],
+            },
+            Check::Rect {
+                x: 15,
+                y: 93,
+                width: 60,
+                height: 16,
+                rgb: [0x2e, 0x7d, 0x32],
+            },
+            Check::Rect {
+                x: 15,
+                y: 155,
+                width: 60,
+                height: 16,
+                rgb: [0xf9, 0xa8, 0x25],
+            },
+            Check::Rect {
+                x: 0,
+                y: 72,
+                width: 640,
+                height: 12,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 196,
+                width: 640,
+                height: CANVAS_HEIGHT - 196,
+                rgb: WHITE,
+            },
+        ],
+        "timeline" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 4,
+                y: 20,
+                width: 16,
+                height: 16,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 4,
+                y: 76,
+                width: 16,
+                height: 16,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 4,
+                y: 132,
+                width: 16,
+                height: 16,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 4,
+                y: 44,
+                width: 632,
+                height: 24,
+                rgb: [0xfa, 0xfa, 0xfa],
+            },
+            Check::Rect {
+                x: 4,
+                y: 100,
+                width: 632,
+                height: 24,
+                rgb: [0xfa, 0xfa, 0xfa],
+            },
+            Check::Rect {
+                x: 4,
+                y: 156,
+                width: 632,
+                height: 24,
+                rgb: [0xfa, 0xfa, 0xfa],
+            },
+            Check::Rect {
+                x: 0,
+                y: 180,
+                width: 640,
+                height: CANVAS_HEIGHT - 180,
+                rgb: WHITE,
+            },
+        ],
         _ => &[],
     }
 }
@@ -1686,17 +2072,22 @@ mod tests {
             "article",
             "banner",
             "basic",
+            "blog-index",
             "blockquote",
             "breadcrumbs",
             "cards",
             "code-block",
             "contact-block",
+            "cookie-banner",
             "divider",
             "empty",
+            "error-404",
             "faq",
             "footer",
+            "footer-nav",
             "form",
             "hero",
+            "hero-badge",
             "image",
             "layout-flex",
             "links",
@@ -1705,17 +2096,20 @@ mod tests {
             "nav-menu",
             "nested",
             "notice",
+            "pagination",
             "pricing-tiers",
             "profile-card",
             "progress",
             "search-results",
             "sidebar",
             "stats-row",
+            "status-board",
             "styles",
             "swatches",
             "table",
             "tabs",
             "text-rtl",
+            "timeline",
             "typography",
         ] {
             assert!(
