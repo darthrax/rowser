@@ -114,6 +114,28 @@ const WHITE: [u8; 3] = [255, 255, 255];
 /// - `empty`/`lists`/`table`: no paintable content in v0 (no UA list
 ///   markers or table layout, no mapped glyphs) — the uniform white
 ///   canvas pins that nothing stray paints.
+///
+/// Batch 1 (leg 26) common-web shapes. Every painted region carries only
+/// unmapped text, so each region is uniform and pinable as a `Rect`; the
+/// geometry was measured from the render (probe), not hand-derived:
+///
+/// - `banner`: the #3366cc header bar (640x36 — 10 px padding around a
+///   16 px line) over a white note line.
+/// - `cards`: three #ffeedd cards (224x40 — 200 px content + 24 px
+///   padding, one 16 px line) at y 10/70/130 (10 px margins, no
+///   collapsing so the gaps add).
+/// - `footer`: a 16 px white content line, then the #222222 footer bar
+///   (640x32 — 8 px padding around a 16 px line).
+/// - `hero`: the #1a73e8 hero (640x56 — 20 px padding around a 16 px
+///   line), then the #fbbc04 cta (160x36) at (10, 66).
+/// - `nested`: the #eeeeee outer (320x70) with the #cccccc inner
+///   (100x30) at (20, 20); the outer band above the inner is pinned.
+/// - `sidebar`: the #e8f0fe main (420x36) and #fce8e6 aside (220x36),
+///   stacked with 8 px margins (v0 has no float/flex side-by-side).
+/// - `swatches`: three 100x40 swatches (#ff0000/#00ff00/#0000ff) at
+///   (6, 6/58/110) with 6 px margins.
+/// - `typography`: the 32 px #ffffcc band (640x32 — the 32 px line
+///   height) over a 16 px white line.
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -342,6 +364,235 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 y: 32,
                 width: 64,
                 height: 16,
+            },
+        ],
+        // --- Batch 1 (leg 26): common-web shapes ---------------------------
+        // Geometry measured from the render (probe); painted regions carry
+        // only unmapped text, so each is a uniform rect. See the doc note.
+        "banner" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 36,
+                rgb: [0x33, 0x66, 0xcc],
+            },
+            Check::Rect {
+                x: 0,
+                y: 36,
+                width: 640,
+                height: CANVAS_HEIGHT - 36,
+                rgb: WHITE,
+            },
+        ],
+        "cards" => &[
+            Check::Rect {
+                x: 10,
+                y: 10,
+                width: 224,
+                height: 40,
+                rgb: [0xff, 0xee, 0xdd],
+            },
+            Check::Rect {
+                x: 10,
+                y: 70,
+                width: 224,
+                height: 40,
+                rgb: [0xff, 0xee, 0xdd],
+            },
+            Check::Rect {
+                x: 10,
+                y: 130,
+                width: 224,
+                height: 40,
+                rgb: [0xff, 0xee, 0xdd],
+            },
+            Check::Rect {
+                x: 234,
+                y: 0,
+                width: CANVAS_WIDTH - 234,
+                height: CANVAS_HEIGHT,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 170,
+                width: 640,
+                height: CANVAS_HEIGHT - 170,
+                rgb: WHITE,
+            },
+        ],
+        "footer" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 32,
+                rgb: [0x22, 0x22, 0x22],
+            },
+            Check::Rect {
+                x: 0,
+                y: 48,
+                width: 640,
+                height: CANVAS_HEIGHT - 48,
+                rgb: WHITE,
+            },
+        ],
+        "hero" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 56,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 10,
+                y: 66,
+                width: 160,
+                height: 36,
+                rgb: [0xfb, 0xbc, 0x04],
+            },
+            Check::Rect {
+                x: 170,
+                y: 66,
+                width: CANVAS_WIDTH - 170,
+                height: 36,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 102,
+                width: 640,
+                height: CANVAS_HEIGHT - 102,
+                rgb: WHITE,
+            },
+        ],
+        "nested" => &[
+            Check::Rect {
+                x: 20,
+                y: 20,
+                width: 100,
+                height: 30,
+                rgb: [0xcc, 0xcc, 0xcc],
+            },
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 20,
+                rgb: [0xee, 0xee, 0xee],
+            },
+            Check::Rect {
+                x: 320,
+                y: 0,
+                width: CANVAS_WIDTH - 320,
+                height: CANVAS_HEIGHT,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 70,
+                width: 320,
+                height: CANVAS_HEIGHT - 70,
+                rgb: WHITE,
+            },
+        ],
+        "sidebar" => &[
+            Check::Rect {
+                x: 8,
+                y: 8,
+                width: 420,
+                height: 36,
+                rgb: [0xe8, 0xf0, 0xfe],
+            },
+            Check::Rect {
+                x: 8,
+                y: 60,
+                width: 220,
+                height: 36,
+                rgb: [0xfc, 0xe8, 0xe6],
+            },
+            Check::Rect {
+                x: 428,
+                y: 8,
+                width: CANVAS_WIDTH - 428,
+                height: 88,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 96,
+                width: 640,
+                height: CANVAS_HEIGHT - 96,
+                rgb: WHITE,
+            },
+        ],
+        "swatches" => &[
+            Check::Rect {
+                x: 6,
+                y: 6,
+                width: 100,
+                height: 40,
+                rgb: [0xff, 0x00, 0x00],
+            },
+            Check::Rect {
+                x: 6,
+                y: 58,
+                width: 100,
+                height: 40,
+                rgb: [0x00, 0xff, 0x00],
+            },
+            Check::Rect {
+                x: 6,
+                y: 110,
+                width: 100,
+                height: 40,
+                rgb: [0x00, 0x00, 0xff],
+            },
+            Check::Rect {
+                x: 106,
+                y: 6,
+                width: CANVAS_WIDTH - 106,
+                height: 144,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 150,
+                width: 640,
+                height: CANVAS_HEIGHT - 150,
+                rgb: WHITE,
+            },
+        ],
+        "typography" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 32,
+                rgb: [0xff, 0xff, 0xcc],
+            },
+            Check::Rect {
+                x: 0,
+                y: 32,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 48,
+                width: 640,
+                height: CANVAS_HEIGHT - 48,
+                rgb: WHITE,
             },
         ],
         _ => &[],
@@ -730,16 +981,24 @@ mod tests {
         // table entry (the suite is fixture-aware; silent gaps hide
         // regressions). Keep in sync when fixtures are added.
         for id in [
+            "banner",
             "basic",
+            "cards",
             "empty",
+            "footer",
             "form",
+            "hero",
             "image",
             "layout-flex",
             "links",
             "lists",
+            "nested",
+            "sidebar",
             "styles",
+            "swatches",
             "table",
             "text-rtl",
+            "typography",
         ] {
             assert!(
                 !checks_for(id).is_empty(),
