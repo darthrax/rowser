@@ -1,0 +1,12 @@
+# build artifacts
+/target/
+**/target/
+__pycache__/
+*.pyc
+# generated media / screenshots from local bench runs
+bench/test.webm
+*.log
+# editor/os noise
+.DS_Store
+.idea/
+.vscode/
