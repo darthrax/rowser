@@ -44,6 +44,7 @@ automatically ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow r
 cargo run -p rowser-app             # empty window (needs a display; Xvfb is fine)
 cargo run -p rowser-app -- --smoke  # headless smoke check
 cargo run -p rowser-app -- --exit-after 1000  # bounded window run (CI/headless)
+cargo run -p rowser-app -- --screenshot /tmp/shot.png  # headless PNG of the placeholder page (D24)
 cargo run -p rowser-smoke -- --list # list the site-smoke fixture suite
 cargo run -p rowser-smoke -- --exit-after 300 # run the site-smoke suite (needs a display)
 ```

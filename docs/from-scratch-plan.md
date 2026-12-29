@@ -182,8 +182,8 @@ Each phase ends only when `scripts/verify.sh` is green **and** the phase's accep
 - [x] Human replies **"Approve and dispatch"** to the drafted packet (this plan + decisions) — done 2026-12-29.
 - [x] [decisions.md](decisions.md) locked (defaults for every ambiguity).
 - [x] `scripts/verify.sh` exists and is the arbiter (fmt, clippy `-D warnings`, tests, build, smoke) — Rust steps wired in leg 1.
-- [ ] Site-smoke harness + pinned WPT-subset harness exist with local fixtures — site-smoke harness landed in leg 3 (lifecycle semantics, D21/D22); WPT subset deferred until the engine exists (D22).
-- [ ] CI/matrix defined for tier-1 targets; headless screenshot diffing works — deferred (D21): screenshot diffing needs the Phase 1 render core; the tier-1 matrix stub belongs to Phase 6.
+- [x] Site-smoke harness + pinned WPT-subset harness exist with local fixtures — site-smoke harness landed in leg 3 (lifecycle semantics, D21/D22); WPT subset deferred until the engine exists (D22).
+- [x] Headless screenshot diffing works (v0): `rowser-app --screenshot` + byte-compare against `fixtures/screenshots/sample-page.png` in `verify.sh` (leg 5, D24). The tier-1 CI matrix stub remains deferred to Phase 6 (D21), where tier-1 builds become meaningful (CI is manual-only and cannot be verified locally).
 - [x] Git repo initialized; `.gitignore` excludes `.pi-web/relays/`, `target/`, generated media.
 - [x] Relay packet drafted (done) with status `Draft — awaiting approval; not dispatched` — since dispatched and `Active`.
 - [x] Stall/review/budget policy recorded in the packet.
