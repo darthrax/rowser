@@ -1,11 +1,16 @@
 [package]
 name = "rowser-app"
-description = "Browser binary entry point: argument handling now; event loop and window later."
+description = "Browser binary entry point: argument handling, winit event loop, and window."
 version.workspace = true
 edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Tier-A windowing/input crate (docs/decisions.md D5). x11/wayland features are
+# cfg-gated no-ops on macOS/Windows; explicit so Linux backends are never silent.
+winit = { version = "0.30", features = ["x11", "wayland"] }
 
 [[bin]]
 name = "rowser-app"

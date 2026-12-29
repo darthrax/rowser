@@ -1,10 +1,14 @@
 //! Browser binary entry point.
 //!
-//! Phase 0 scope: a headless-safe smoke entry (`--smoke`) that the repo gate
-//! can run without a display, plus `--version`. The winit event loop and
-//! window arrive with the render-core phases (docs/from-scratch-plan.md §4).
+//! Phase 0 scope: a headless-safe smoke entry (`--smoke`), `--version`, and the
+//! empty-window event loop (default mode, `--exit-after <ms>` for headless/CI
+//! runs). The winit loop lives in [`window`]; rendering arrives in Phase 1
+//! (docs/from-scratch-plan.md §4).
 
 use std::process::ExitCode;
+use std::time::Duration;
+
+mod window;
 
 /// Command-line mode selected by the arguments passed to the binary.
 #[derive(Debug, PartialEq, Eq)]
@@ -13,6 +17,9 @@ enum Mode {
     Smoke,
     /// Print the binary version and exit successfully.
     Version,
+    /// Open the empty window and run the event loop; `exit_after` optionally
+    /// bounds the run for headless/CI use (`None` = run until the window closes).
+    Window { exit_after: Option<Duration> },
     /// Print usage to stderr and exit with a usage error code.
     Usage,
 }
@@ -22,6 +29,13 @@ fn parse(args: &[String]) -> Mode {
     match args {
         [one] if one == "--smoke" => Mode::Smoke,
         [one] if one == "--version" => Mode::Version,
+        [] => Mode::Window { exit_after: None },
+        [flag, value] if flag == "--exit-after" => match value.parse::<u64>() {
+            Ok(ms) if ms > 0 => Mode::Window {
+                exit_after: Some(Duration::from_millis(ms)),
+            },
+            _ => Mode::Usage,
+        },
         _ => Mode::Usage,
     }
 }
@@ -37,8 +51,15 @@ fn main() -> ExitCode {
             println!("rowser-app v{}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Mode::Window { exit_after } => match window::run(exit_after) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("rowser-app: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Mode::Usage => {
-            eprintln!("usage: rowser-app [--smoke | --version]");
+            eprintln!("usage: rowser-app [--smoke | --version | --exit-after <ms>]");
             ExitCode::from(2)
         }
     }
@@ -47,6 +68,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{Mode, parse};
+    use std::time::Duration;
 
     #[test]
     fn should_accept_smoke_flag() {
@@ -59,8 +81,50 @@ mod tests {
     }
 
     #[test]
-    fn should_report_usage_when_no_arguments() {
-        assert_eq!(parse(&[]), Mode::Usage);
+    fn should_start_window_mode_when_no_arguments() {
+        assert_eq!(parse(&[]), Mode::Window { exit_after: None });
+    }
+
+    #[test]
+    fn should_accept_exit_after_milliseconds() {
+        assert_eq!(
+            parse(&["--exit-after".to_string(), "250".to_string()]),
+            Mode::Window {
+                exit_after: Some(Duration::from_millis(250))
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_zero_exit_after() {
+        assert_eq!(
+            parse(&["--exit-after".to_string(), "0".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_non_numeric_exit_after() {
+        assert_eq!(
+            parse(&["--exit-after".to_string(), "abc".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["--exit-after".to_string(), "-5".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_exit_after_with_extra_arguments() {
+        assert_eq!(
+            parse(&[
+                "--exit-after".to_string(),
+                "100".to_string(),
+                "extra".to_string()
+            ]),
+            Mode::Usage
+        );
     }
 
     #[test]
