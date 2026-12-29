@@ -12,9 +12,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > presentation, font discovery + CSS-like matching, text shaping, glyph rasterization, font
 > metrics, bidi run segmentation, and greedy line breaking in `rowser-text`; the screenshot reference
 > now renders a wrapped real fixture-font paragraph through the
-> bidi → shaping → metrics → line breaking → rasterization → blit pipeline), the
-> `scripts/verify.sh` Rust gate is green, and the `rowser-smoke` site-smoke
-> harness runs a local fixture suite through the gate. This repository holds the plan, the locked decisions, the
+> bidi → shaping → metrics → line breaking → rasterization → blit pipeline),
+> Phase 2 content work has started — `rowser-dom` parses HTML into a DOM tree
+> (tokenizer + tree builder v0, pinned by system tests over the site-smoke
+> fixtures), the `scripts/verify.sh` Rust gate is green, and the `rowser-smoke`
+> site-smoke harness runs a local fixture suite through the gate. This repository holds the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
 
