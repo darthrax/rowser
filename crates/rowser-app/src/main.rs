@@ -1,17 +1,19 @@
 //! Browser binary entry point.
 //!
 //! Modes: a headless-safe smoke entry (`--smoke`), `--version`, the windowed
-//! event loop (default mode, `--exit-after <ms>` for headless/CI runs) which
-//! presents the placeholder page through the wgpu backend when a usable GPU
-//! exists and falls back to the empty window otherwise (docs/decisions.md
-//! D4/D26), a headless screenshot of the placeholder page (`--screenshot
-//! <path>`, D24), and a headless real-content render of an HTML file
-//! (`--render <html> <png>`, D35).
+//! event loop (default mode) which presents the placeholder page — or the
+//! real content of an HTML file given as a positional argument (leg 17,
+//! D36) — through the wgpu backend when a usable GPU exists and falls back
+//! to the empty window otherwise (docs/decisions.md D4/D26); `--exit-after
+//! <ms>` bounds the run for headless/CI use, a headless screenshot of the
+//! placeholder page (`--screenshot <path>`, D24), and a headless real-content
+//! render of an HTML file (`--render <html> <png>`, D35).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+mod content;
 mod page;
 mod render_page;
 mod sample;
@@ -25,10 +27,15 @@ enum Mode {
     Smoke,
     /// Print the binary version and exit successfully.
     Version,
-    /// Open the window — presenting the placeholder page through wgpu when
-    /// possible — and run the event loop; `exit_after` optionally bounds the
-    /// run for headless/CI use (`None` = run until the window closes).
-    Window { exit_after: Option<Duration> },
+    /// Open the window — presenting the placeholder page, or the real
+    /// content of the HTML file at `html` when given (leg 17, D36), through
+    /// wgpu when possible — and run the event loop; `exit_after` optionally
+    /// bounds the run for headless/CI use (`None` = run until the window
+    /// closes).
+    Window {
+        html: Option<PathBuf>,
+        exit_after: Option<Duration>,
+    },
     /// Render the placeholder page headlessly to a PNG at `path` (no window,
     /// no display needed; docs/decisions.md D24).
     Screenshot { path: PathBuf },
@@ -45,13 +52,6 @@ fn parse(args: &[String]) -> Mode {
     match args {
         [one] if one == "--smoke" => Mode::Smoke,
         [one] if one == "--version" => Mode::Version,
-        [] => Mode::Window { exit_after: None },
-        [flag, value] if flag == "--exit-after" => match value.parse::<u64>() {
-            Ok(ms) if ms > 0 => Mode::Window {
-                exit_after: Some(Duration::from_millis(ms)),
-            },
-            _ => Mode::Usage,
-        },
         [flag, value] if flag == "--screenshot" && !value.is_empty() => Mode::Screenshot {
             path: PathBuf::from(value),
         },
@@ -61,8 +61,40 @@ fn parse(args: &[String]) -> Mode {
                 png: PathBuf::from(png),
             }
         }
-        _ => Mode::Usage,
+        _ => window_mode(args).unwrap_or(Mode::Usage),
     }
+}
+
+/// Parse the window-mode arguments: an optional HTML positional (the page
+/// to present) and an optional `--exit-after <ms>` bound, in either order.
+/// Anything else — unknown flags, duplicate options, extra positionals,
+/// empty or non-positive values — is a usage error.
+fn window_mode(args: &[String]) -> Option<Mode> {
+    let mut html: Option<PathBuf> = None;
+    let mut exit_after: Option<Duration> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--exit-after" => {
+                if exit_after.is_some() {
+                    return None;
+                }
+                let value = args.get(index + 1)?;
+                let ms: u64 = value.parse().ok().filter(|ms| *ms > 0)?;
+                exit_after = Some(Duration::from_millis(ms));
+                index += 2;
+            }
+            value if !value.is_empty() && !value.starts_with('-') => {
+                if html.is_some() {
+                    return None;
+                }
+                html = Some(PathBuf::from(value));
+                index += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(Mode::Window { html, exit_after })
 }
 
 fn main() -> ExitCode {
@@ -76,7 +108,7 @@ fn main() -> ExitCode {
             println!("rowser-app v{}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Mode::Window { exit_after } => match window::run(exit_after) {
+        Mode::Window { html, exit_after } => match window::run(exit_after, html.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("rowser-app: {err}");
@@ -99,7 +131,7 @@ fn main() -> ExitCode {
         },
         Mode::Usage => {
             eprintln!(
-                "usage: rowser-app [--smoke | --version | --exit-after <ms> \
+                "usage: rowser-app [--smoke | --version | [<html>] [--exit-after <ms>] \
                  | --screenshot <path> | --render <html> <png>]"
             );
             ExitCode::from(2)
@@ -125,7 +157,13 @@ mod tests {
 
     #[test]
     fn should_start_window_mode_when_no_arguments() {
-        assert_eq!(parse(&[]), Mode::Window { exit_after: None });
+        assert_eq!(
+            parse(&[]),
+            Mode::Window {
+                html: None,
+                exit_after: None
+            }
+        );
     }
 
     #[test]
@@ -133,6 +171,48 @@ mod tests {
         assert_eq!(
             parse(&["--exit-after".to_string(), "250".to_string()]),
             Mode::Window {
+                html: None,
+                exit_after: Some(Duration::from_millis(250))
+            }
+        );
+    }
+
+    #[test]
+    fn should_open_window_with_a_positional_html_page() {
+        assert_eq!(
+            parse(&["page.html".to_string()]),
+            Mode::Window {
+                html: Some(PathBuf::from("page.html")),
+                exit_after: None
+            }
+        );
+    }
+
+    #[test]
+    fn should_accept_exit_after_before_the_html_page() {
+        assert_eq!(
+            parse(&[
+                "--exit-after".to_string(),
+                "250".to_string(),
+                "page.html".to_string()
+            ]),
+            Mode::Window {
+                html: Some(PathBuf::from("page.html")),
+                exit_after: Some(Duration::from_millis(250))
+            }
+        );
+    }
+
+    #[test]
+    fn should_accept_exit_after_after_the_html_page() {
+        assert_eq!(
+            parse(&[
+                "page.html".to_string(),
+                "--exit-after".to_string(),
+                "250".to_string()
+            ]),
+            Mode::Window {
+                html: Some(PathBuf::from("page.html")),
                 exit_after: Some(Duration::from_millis(250))
             }
         );
@@ -159,15 +239,37 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_exit_after_with_extra_arguments() {
+    fn should_reject_two_positional_pages() {
+        assert_eq!(
+            parse(&["a.html".to_string(), "b.html".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_duplicate_exit_after() {
         assert_eq!(
             parse(&[
                 "--exit-after".to_string(),
-                "100".to_string(),
-                "extra".to_string()
+                "1".to_string(),
+                "--exit-after".to_string(),
+                "2".to_string()
             ]),
             Mode::Usage
         );
+    }
+
+    #[test]
+    fn should_reject_unknown_flag_in_window_mode() {
+        assert_eq!(
+            parse(&["page.html".to_string(), "--nope".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_empty_positional_page() {
+        assert_eq!(parse(&[String::new()]), Mode::Usage);
     }
 
     #[test]

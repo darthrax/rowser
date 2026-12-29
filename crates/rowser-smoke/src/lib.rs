@@ -2,10 +2,12 @@
 //! aggregation, and reporting. Process spawning lives in the binary
 //! ([`main`](../main.rs)); unit tests stay free of IO/FS per AGENTS.md.
 //!
-//! v0 semantics (docs/decisions.md D21/D22): every fixture slot runs the
-//! browser app through its bounded lifecycle (spawn, clean exit); content
-//! checks (render, navigation, input) attach in Phase 1/2 once the engine
-//! exists. The suite is local and network-free by construction.
+//! v0 semantics (docs/decisions.md D21/D22, leg 17/D36): every fixture
+//! slot runs the browser app through its bounded lifecycle (spawn, clean
+//! exit) with the fixture passed as the page to present, so the windowed
+//! pipeline exercises real content per fixture; content checks (render
+//! assertions, navigation, input) attach in later phases. The suite is
+//! local and network-free by construction.
 
 use std::path::{Path, PathBuf};
 

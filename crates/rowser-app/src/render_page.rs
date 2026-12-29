@@ -2,8 +2,9 @@
 //! full engine pipeline — parse ([rowse_dom]) -> stylesheet
 //! ([rowse_css]) -> layout ([rowse_layout]) -> display-list glue
 //! ([crate::page]) -> CPU rasterizer -> PNG (leg 16, docs/decisions.md
-//! D35). No window, event loop, or display is involved, so the mode runs
-//! anywhere.
+//! D35; the pipeline itself is shared with the windowed mode via
+//! [crate::content], leg 17/D36). No window, event loop, or display is
+//! involved, so the mode runs anywhere.
 //!
 //! The font is the committed fixture font via [`crate::sample::SAMPLE_FONT`]
 //! (D28's hermetic policy): shaping and rasterization of fixed bytes are
@@ -17,12 +18,11 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use rowser_css::stylesheet_from_document;
-use rowser_dom::parse;
-use rowser_layout::{LayoutError, TextContext, layout};
-use rowser_render::{Framebuffer, PngError, encode_png};
+use rowser_layout::{LayoutError, TextContext};
+use rowser_render::{PngError, encode_png};
 
-use crate::page::{PaintError, display_list};
+use crate::content::{ContentError, render};
+use crate::page::PaintError;
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 
 /// Why a real-content render run failed.
@@ -67,17 +67,14 @@ impl std::error::Error for RenderPageError {}
 /// [`RenderPageError::Write`] if the output cannot be written.
 pub(crate) fn run(html_path: &Path, png_path: &Path) -> Result<(), RenderPageError> {
     let html = fs::read_to_string(html_path).map_err(RenderPageError::Read)?;
-    let document = parse(&html);
-    let sheet = stylesheet_from_document(&document);
     let text = TextContext {
         font_data: SAMPLE_FONT,
         face_index: 0,
     };
-    let result =
-        layout(&document, &sheet, SAMPLE_WIDTH as f32, &text).map_err(RenderPageError::Layout)?;
-    let list = display_list(&result, &text).map_err(RenderPageError::Paint)?;
-    let mut fb = Framebuffer::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
-    list.rasterize(&mut fb);
+    let fb = render(&html, SAMPLE_WIDTH, SAMPLE_HEIGHT, &text).map_err(|err| match err {
+        ContentError::Layout(err) => RenderPageError::Layout(err),
+        ContentError::Paint(err) => RenderPageError::Paint(err),
+    })?;
     let png = encode_png(&fb).map_err(RenderPageError::Encode)?;
     fs::write(png_path, png).map_err(RenderPageError::Write)?;
     println!(
@@ -93,7 +90,7 @@ pub(crate) fn run(html_path: &Path, png_path: &Path) -> Result<(), RenderPageErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rowser_render::Color;
+    use rowser_render::{Color, Framebuffer};
 
     /// The box-model fixture site-smoke slot (compile-time embed, D28's
     /// hermetic policy: no runtime IO in tests).
@@ -103,20 +100,15 @@ mod tests {
     /// by the verify.sh gate and the test below.
     const REFERENCE: &[u8] = include_bytes!("../../../fixtures/screenshots/styles-page.png");
 
-    /// Renders `STYLES_HTML` through the full pipeline to a framebuffer.
+    /// Renders `STYLES_HTML` through the full pipeline to a framebuffer
+    /// (the shared content pipeline, leg 17/D36).
     fn render_styles() -> Framebuffer {
-        let document = parse(STYLES_HTML);
-        let sheet = stylesheet_from_document(&document);
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
         };
-        let result = layout(&document, &sheet, SAMPLE_WIDTH as f32, &text)
-            .expect("the fixture font is valid; layout must not fail");
-        let list = display_list(&result, &text).expect("the fixture font must rasterize");
-        let mut fb = Framebuffer::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
-        list.rasterize(&mut fb);
-        fb
+        render(STYLES_HTML, SAMPLE_WIDTH, SAMPLE_HEIGHT, &text)
+            .expect("the fixture font is valid; the pipeline must not fail")
     }
 
     #[test]

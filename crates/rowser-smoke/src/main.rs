@@ -1,10 +1,12 @@
 //! Site-smoke harness binary: runs each local fixture slot through the
-//! browser app's bounded lifecycle and reports the aggregate result.
-//!
-//! Pure logic (enumeration, aggregation, reporting, argument parsing) lives
-//! in [`rowser_smoke`] and this file's `parse_args`; the IO of spawning app
-//! processes stays in [`main`]. Exit codes: 0 = every fixture passed,
-//! 1 = harness misconfiguration or fixture failure, 2 = usage error.
+//! browser app's bounded lifecycle **with the fixture as the page to
+//! present** (leg 17, docs/decisions.md D36): the app receives the fixture
+//! path as a positional argument, so the windowed pipeline runs the real
+//! content per fixture. Pure logic (enumeration, aggregation, reporting,
+//! argument parsing) lives in [`rowser_smoke`] and this file's
+//! `parse_args`; the IO of spawning app processes stays in [`main`]. Exit
+//! codes: 0 = every fixture passed, 1 = harness misconfiguration or fixture
+//! failure, 2 = usage error.
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -140,6 +142,7 @@ fn run(settings: &Settings) -> ExitCode {
         let outcome = Command::new(&settings.app_bin)
             .arg("--exit-after")
             .arg(settings.exit_after_ms.to_string())
+            .arg(&fixture.path)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status();

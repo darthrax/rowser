@@ -72,9 +72,21 @@ else
   echo "windowed smoke: SKIPPED (xvfb-run not available)" >&2
 fi
 
+# Windowed real content (leg 17, D36): the windowed path must present a real
+# HTML file through the content pipeline (parse -> style -> layout ->
+# display list -> raster) when given one as a positional argument. The
+# site-smoke harness below passes every fixture this way as well.
+echo "== windowed real content =="
+if command -v xvfb-run >/dev/null 2>&1; then
+  xvfb-run -a cargo run --quiet -p rowser-app -- fixtures/site-smoke/styles.html --exit-after 500
+else
+  echo "windowed real content: SKIPPED (xvfb-run not available)" >&2
+fi
+
 # Site-smoke harness: every local fixture slot runs the app through its
-# bounded lifecycle; the harness must exit 0 (all fixtures passed).
-# Under Xvfb like the windowed smoke (the app opens a window per fixture).
+# bounded lifecycle with the fixture as the page to present (leg 17, D36);
+# the harness must exit 0 (all fixtures passed). Under Xvfb like the
+# windowed smoke (the app opens a window per fixture).
 echo "== site-smoke =="
 if command -v xvfb-run >/dev/null 2>&1; then
   xvfb-run -a cargo run --quiet -p rowser-smoke -- --exit-after 300

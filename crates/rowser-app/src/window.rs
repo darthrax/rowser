@@ -1,6 +1,7 @@
-//! Windowed mode: the winit event loop presenting the placeholder page
-//! through the wgpu backend (docs/decisions.md D4, D26), with the D4
-//! empty-window fallback when no usable GPU exists.
+//! Windowed mode: the winit event loop presenting a page — the placeholder,
+//! or the real content of an HTML file given as a positional argument (leg
+//! 17, docs/decisions.md D36) — through the wgpu backend (D4, D26), with
+//! the D4 empty-window fallback when no usable GPU exists.
 //!
 //! Lifecycle (D26): [`GpuBackend::probe`] runs first and never touches the
 //! window — its failure means "no usable GPU" and the window stays as the
@@ -11,12 +12,14 @@
 //! degrades once: the window stays, rendering stops, the run still exits
 //! cleanly.
 //!
-//! v0 semantics: the placeholder page is rasterized once at
+//! v0 semantics: the page is rasterized once at
 //! [`SAMPLE_WIDTH`] x [`SAMPLE_HEIGHT`] and stretched (nearest-neighbor) to
-//! the surface; the scale factor is ignored (the surface is sized in physical
-//! pixels). Real content arrives with Phase 2.
+//! the surface; the scale factor is ignored (the surface is sized in
+//! physical pixels). Relayout on resize and events/scroll are later slices.
 
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -25,9 +28,11 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use rowser_layout::TextContext;
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 
-use crate::sample::{SAMPLE_HEIGHT, SAMPLE_WIDTH, sample_page};
+use crate::content::{ContentError, render};
+use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH, sample_page};
 
 /// Title of the window.
 const WINDOW_TITLE: &str = "rowser";
@@ -39,6 +44,12 @@ pub(crate) enum WindowError {
     EventLoop(EventLoopError),
     /// The OS refused to create the window.
     Window(OsError),
+    /// Reading the window's HTML file failed (bad path, permissions, IO,
+    /// non-UTF-8). Resolved before the event loop starts, so it is fatal
+    /// without consuming the window (D36).
+    Read(std::io::Error),
+    /// The content pipeline failed over the window's HTML file (D36).
+    Content(ContentError),
     /// wgpu rendering failed after the window had been consumed by the
     /// renderer (fatal; nothing is left to show).
     Gpu(GpuError),
@@ -49,6 +60,8 @@ impl fmt::Display for WindowError {
         match self {
             Self::EventLoop(err) => write!(f, "failed to create the event loop: {err}"),
             Self::Window(err) => write!(f, "failed to create the window: {err}"),
+            Self::Read(err) => write!(f, "failed to read the HTML file: {err}"),
+            Self::Content(err) => write!(f, "{err}"),
             Self::Gpu(err) => write!(f, "windowed rendering failed: {err}"),
         }
     }
@@ -75,6 +88,10 @@ struct WindowApp {
     /// Set after a runtime swapchain failure: stop rendering, keep the
     /// window (D26 degrade-once policy).
     degraded: bool,
+    /// The page to present: the placeholder raster (no `html` argument) or
+    /// the real content raster (leg 17, D36), produced once before the
+    /// event loop starts and stretched to the surface (D26 v0 semantics).
+    framebuffer: Framebuffer,
 }
 
 impl WindowApp {
@@ -128,10 +145,8 @@ impl ApplicationHandler for WindowApp {
                             "rowser-app: wgpu rendering active (adapter: {})",
                             renderer.adapter_name()
                         );
-                        let mut framebuffer = Framebuffer::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
-                        sample_page(SAMPLE_WIDTH, SAMPLE_HEIGHT).rasterize(&mut framebuffer);
                         renderer.resize_surface(size.width, size.height);
-                        renderer.upload(&framebuffer);
+                        renderer.upload(&self.framebuffer);
                         self.renderer = Some(renderer);
                         self.render_frame();
                     }
@@ -182,16 +197,37 @@ impl ApplicationHandler for WindowApp {
 /// Run the windowed mode until the window closes, or until `exit_after`
 /// elapses (bounded exit for headless/CI runs).
 ///
-/// Presents the placeholder page through the wgpu backend when a usable GPU
-/// exists; otherwise keeps the plain empty window (D4 fallback).
+/// Presents the placeholder page, or the real content of the HTML file at
+/// `html` when given (leg 17, D36), through the wgpu backend when a usable
+/// GPU exists; otherwise keeps the plain empty window (D4 fallback).
 ///
 /// # Errors
 ///
-/// Returns [`WindowError::EventLoop`] if the event loop cannot be created or
-/// run, [`WindowError::Window`] if window creation fails, and
-/// [`WindowError::Gpu`] if wgpu rendering fails after the window was
-/// consumed (the window cannot be shown afterwards).
-pub(crate) fn run(exit_after: Option<Duration>) -> Result<(), WindowError> {
+/// Returns [`WindowError::Read`] or [`WindowError::Content`] if `html` is
+/// given but cannot be read or rendered — resolved before the event loop
+/// starts, so no window is created — [`WindowError::EventLoop`] if the
+/// event loop cannot be created or run, [`WindowError::Window`] if window
+/// creation fails, and [`WindowError::Gpu`] if wgpu rendering fails after
+/// the window was consumed (the window cannot be shown afterwards).
+pub(crate) fn run(exit_after: Option<Duration>, html: Option<&Path>) -> Result<(), WindowError> {
+    // Resolve the page before the event loop starts (D36): a missing or
+    // invalid file fails fast with a clear error instead of opening a
+    // window that cannot show the requested content.
+    let framebuffer = match html {
+        Some(path) => {
+            let html_text = fs::read_to_string(path).map_err(WindowError::Read)?;
+            let text = TextContext {
+                font_data: SAMPLE_FONT,
+                face_index: 0,
+            };
+            render(&html_text, SAMPLE_WIDTH, SAMPLE_HEIGHT, &text).map_err(WindowError::Content)?
+        }
+        None => {
+            let mut fb = Framebuffer::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
+            sample_page(SAMPLE_WIDTH, SAMPLE_HEIGHT).rasterize(&mut fb);
+            fb
+        }
+    };
     let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
     let mut app = WindowApp {
         deadline: exit_after.map(|duration| Instant::now() + duration),
@@ -200,6 +236,7 @@ pub(crate) fn run(exit_after: Option<Duration>) -> Result<(), WindowError> {
         window_id: None,
         renderer: None,
         degraded: false,
+        framebuffer,
     };
     if let Some(deadline) = app.deadline {
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -213,5 +250,19 @@ pub(crate) fn run(exit_after: Option<Duration>) -> Result<(), WindowError> {
             println!("rowser-app window closed (v{})", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_fail_fast_when_the_html_file_cannot_be_read() {
+        // The page is resolved before the event loop starts (D36), so a
+        // missing file fails deterministically without a display.
+        let err = run(None, Some(Path::new("/nonexistent/rowser-page.html")))
+            .expect_err("a missing HTML file must fail the run");
+        assert!(matches!(err, WindowError::Read(_)), "got {err:?}");
     }
 }
