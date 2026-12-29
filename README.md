@@ -33,7 +33,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > per fixture, decoded and evaluated against committed pixel expectations:
 > exact pixels, uniform regions, ink presence, plus the canvas-size
 > baseline), so the suite's ≥80% parity metric measures content, not just
-> lifecycle; the `scripts/verify.sh` Rust gate is green. This repository holds
+> lifecycle; `rowser-layout` carries inline content as styled runs with
+> interaction identity and per-run hit geometry (leg 20 D39 — the recorded
+> prerequisite for link hit-testing, pixels unchanged), and the
+> `scripts/verify.sh` Rust gate is green. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
