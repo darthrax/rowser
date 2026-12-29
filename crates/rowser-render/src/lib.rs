@@ -8,10 +8,12 @@
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 1).
 
+pub mod gpu;
 pub mod paint;
 pub mod raster;
 pub mod screenshot;
 
+pub use gpu::{GpuBackend, GpuError, GpuRenderer, TextureDims};
 pub use paint::{Color, DisplayList, PaintOp, Rect};
 pub use raster::Framebuffer;
 pub use screenshot::{PngError, encode_png};

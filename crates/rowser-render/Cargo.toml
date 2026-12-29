@@ -15,3 +15,11 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # Tier-A infrastructure: CRC-32 (IEEE) for PNG chunk checksums; already in the
 # dependency tree via flate2, declared directly to pin the version we use.
 crc32fast = "1.5"
+# Tier-A infrastructure (docs/decisions.md D2/D4): the windowed GPU backend.
+# Default features cover every tier-1 backend (dx12/metal/gles/vulkan); the
+# version is pinned in Cargo.lock.
+wgpu = "25.0"
+# Tier-B helper: blocks once on the async device request during window init
+# (the wgpu-recommended pattern). Runtime-dependency-free; version pinned in
+# Cargo.lock.
+pollster = "0.4"
