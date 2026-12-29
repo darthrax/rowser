@@ -96,8 +96,59 @@ impl Rect {
     }
 }
 
+/// A rasterized glyph coverage bitmap ready to blit.
+///
+/// The coverage bytes are 8-bit alpha in the D23 straight-alpha model
+/// (`0` = uncovered, `255` = fully covered), row-major, `width * height`
+/// bytes. Construct via [`GlyphBitmap::new`], which validates the length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlyphBitmap {
+    coverage: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+impl GlyphBitmap {
+    /// Creates a glyph bitmap from row-major 8-bit coverage.
+    ///
+    /// Returns `None` when `coverage.len() != width * height` (the length
+    /// must match exactly; an empty bitmap is valid and paints nothing).
+    #[must_use]
+    pub fn new(coverage: Vec<u8>, width: u32, height: u32) -> Option<Self> {
+        // u32 -> usize casts never truncate on the tier-1/tier-2 targets
+        // (all >= 32-bit); checked_mul guards the pathological product.
+        let expected = (width as usize).checked_mul(height as usize)?;
+        if coverage.len() != expected {
+            return None;
+        }
+        Some(Self {
+            coverage,
+            width,
+            height,
+        })
+    }
+
+    /// Bitmap width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Bitmap height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The row-major 8-bit coverage (`width * height` bytes).
+    #[must_use]
+    pub fn coverage(&self) -> &[u8] {
+        &self.coverage
+    }
+}
+
 /// One paint operation in a [`DisplayList`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaintOp {
     /// Replace every pixel of the target with `color`.
     Clear {
@@ -109,6 +160,24 @@ pub enum PaintOp {
         /// The rectangle to fill (clipped to the canvas by the rasterizer).
         rect: Rect,
         /// The color to fill with.
+        color: Color,
+    },
+    /// Blit a glyph coverage bitmap at `(x, y)`: each pixel's source color
+    /// is `color`'s RGB with the coverage byte as straight alpha (D23),
+    /// blended source-over what is already there and clipped to the canvas.
+    ///
+    /// `color`'s alpha channel is ignored — the coverage supplies the alpha
+    /// (D30). Zero-coverage pixels paint nothing (identity under source-over).
+    DrawGlyph {
+        /// The coverage bitmap to blit.
+        bitmap: GlyphBitmap,
+        /// Screen x of the bitmap's top-left corner (may be negative; the
+        /// rasterizer clips).
+        x: i32,
+        /// Screen y of the bitmap's top-left corner (may be negative; the
+        /// rasterizer clips).
+        y: i32,
+        /// The glyph ink color (RGB; alpha ignored, coverage is the alpha).
         color: Color,
     },
 }
@@ -223,5 +292,40 @@ mod tests {
                 color: Color::BLACK
             }
         );
+    }
+
+    #[test]
+    fn should_reject_glyph_bitmap_with_mismatched_coverage_length() {
+        // 2x2 needs exactly 4 coverage bytes.
+        assert!(GlyphBitmap::new(vec![0u8; 3], 2, 2).is_none());
+        assert!(GlyphBitmap::new(vec![0u8; 5], 2, 2).is_none());
+    }
+
+    #[test]
+    fn should_accept_glyph_bitmap_with_matching_length() {
+        let bitmap = GlyphBitmap::new(vec![10u8, 20, 30, 40], 2, 2).expect("4 bytes for 2x2");
+        assert_eq!((bitmap.width(), bitmap.height()), (2, 2));
+        assert_eq!(bitmap.coverage(), &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn should_accept_empty_glyph_bitmap() {
+        let bitmap = GlyphBitmap::new(Vec::new(), 0, 0).expect("empty bitmap is valid");
+        assert_eq!((bitmap.width(), bitmap.height()), (0, 0));
+        assert!(bitmap.coverage().is_empty());
+    }
+
+    #[test]
+    fn should_round_trip_draw_glyph_through_display_list() {
+        let mut list = DisplayList::new();
+        let bitmap = GlyphBitmap::new(vec![255u8; 4], 2, 2).expect("valid bitmap");
+        let op = PaintOp::DrawGlyph {
+            bitmap,
+            x: 3,
+            y: -1,
+            color: Color::BLACK,
+        };
+        list.push(op.clone());
+        assert_eq!(list.ops()[0], op);
     }
 }

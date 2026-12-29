@@ -3,7 +3,7 @@
 //! deterministic rendering path used for headless/CI work and as the fallback
 //! backend; the wgpu backend must produce identical pixels.
 
-use crate::paint::{Color, PaintOp, Rect};
+use crate::paint::{Color, GlyphBitmap, PaintOp, Rect};
 
 /// A row-major RGBA8 pixel buffer with a top-left origin.
 ///
@@ -107,6 +107,61 @@ impl Framebuffer {
         }
     }
 
+    /// Blits a glyph coverage bitmap with its top-left at `(x, y)`.
+    ///
+    /// Each bitmap pixel's source color is `color`'s RGB with the coverage
+    /// byte as straight alpha (D23), blended source-over the current
+    /// contents; `color`'s alpha channel is ignored (D30). Pixels outside
+    /// the buffer are clipped; zero-coverage pixels paint nothing (they are
+    /// the identity under source-over); an empty bitmap is a no-op.
+    pub fn draw_glyph(&mut self, bitmap: &GlyphBitmap, x: i32, y: i32, color: Color) {
+        let width = bitmap.width();
+        let height = bitmap.height();
+        if width == 0 || height == 0 {
+            return;
+        }
+        // Clip in i64 so extreme coordinates cannot overflow i32 arithmetic
+        // (same pattern as `fill_rect`).
+        let x0 = x.max(0) as u32;
+        let y0 = y.max(0) as u32;
+        let x1 = (i64::from(x) + i64::from(width))
+            .min(i64::from(self.width))
+            .max(0) as u32;
+        let y1 = (i64::from(y) + i64::from(height))
+            .min(i64::from(self.height))
+            .max(0) as u32;
+        let coverage = bitmap.coverage();
+        for sy in y0..y1 {
+            // Bitmap row/column for this screen pixel: non-negative and in
+            // range by the clip bounds above.
+            let bitmap_row = (i64::from(sy) - i64::from(y)) as usize;
+            let row_start = bitmap_row * (width as usize);
+            for sx in x0..x1 {
+                let bitmap_col = (i64::from(sx) - i64::from(x)) as usize;
+                let cov = coverage[row_start + bitmap_col];
+                if cov == 0 {
+                    // Zero coverage is the identity under source-over: the
+                    // destination is unchanged whether we skip or blend.
+                    continue;
+                }
+                let src = Color::new(color.r, color.g, color.b, cov);
+                let idx = ((sy as usize) * (self.width as usize) + (sx as usize)) * 4;
+                debug_assert!(idx + 4 <= self.pixels.len());
+                let dst = Color::new(
+                    self.pixels[idx],
+                    self.pixels[idx + 1],
+                    self.pixels[idx + 2],
+                    self.pixels[idx + 3],
+                );
+                let out = src.blend_over(dst);
+                self.pixels[idx] = out.r;
+                self.pixels[idx + 1] = out.g;
+                self.pixels[idx + 2] = out.b;
+                self.pixels[idx + 3] = out.a;
+            }
+        }
+    }
+
     /// The raw RGBA8 pixels (row-major, `width * height * 4` bytes).
     #[must_use]
     pub fn as_raw(&self) -> &[u8] {
@@ -127,12 +182,19 @@ impl Framebuffer {
 
 /// Replays `ops` into `fb` in order.
 ///
-/// `Clear` resets the buffer, `FillRect` blends source-over with clipping.
+/// `Clear` resets the buffer, `FillRect` blends source-over with clipping,
+/// `DrawGlyph` blits a coverage bitmap with clipping.
 pub fn rasterize(ops: &[PaintOp], fb: &mut Framebuffer) {
     for op in ops {
-        match *op {
-            PaintOp::Clear { color } => fb.clear(color),
-            PaintOp::FillRect { rect, color } => fb.fill_rect(rect, color),
+        match op {
+            PaintOp::Clear { color } => fb.clear(*color),
+            PaintOp::FillRect { rect, color } => fb.fill_rect(*rect, *color),
+            PaintOp::DrawGlyph {
+                bitmap,
+                x,
+                y,
+                color,
+            } => fb.draw_glyph(bitmap, *x, *y, *color),
         }
     }
 }
@@ -252,5 +314,102 @@ mod tests {
         fb.fill_rect(Rect::new(-8, -8, 4, 4), Color::BLACK);
         assert_eq!(fb.pixel(0, 0), Some(Color::TRANSPARENT));
         assert_eq!(fb.pixel(3, 3), Some(Color::TRANSPARENT));
+    }
+
+    /// Helper: an all-`cov` 2x2 glyph bitmap.
+    fn solid_bitmap(cov: u8) -> GlyphBitmap {
+        GlyphBitmap::new(vec![cov; 4], 2, 2).expect("valid 2x2 bitmap")
+    }
+
+    const INK: Color = Color::new(90, 90, 90, 255);
+
+    #[test]
+    fn should_blit_full_coverage_glyph_as_opaque_ink() {
+        let mut fb = Framebuffer::new(4, 4);
+        fb.clear(Color::WHITE);
+        fb.draw_glyph(&solid_bitmap(255), 1, 1, INK);
+        for (x, y) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+            assert_eq!(fb.pixel(x, y), Some(INK), "pixel ({x},{y})");
+        }
+        // Outside the bitmap: untouched.
+        assert_eq!(fb.pixel(0, 0), Some(Color::WHITE));
+        assert_eq!(fb.pixel(3, 3), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn should_blend_partial_coverage_as_straight_alpha() {
+        // src (90,90,90) alpha 128 over opaque white, D23 truncating math:
+        // out_a = 128 + 255*127/255 = 255; c = (90*128 + 255*255*127/255)/255
+        // = 43905/255 = 172.
+        let mut fb = Framebuffer::new(2, 2);
+        fb.clear(Color::WHITE);
+        fb.draw_glyph(&solid_bitmap(128), 0, 0, INK);
+        assert_eq!(fb.pixel(0, 0), Some(Color::new(172, 172, 172, 255)));
+        assert_eq!(fb.pixel(1, 0), Some(Color::new(172, 172, 172, 255)));
+    }
+
+    #[test]
+    fn should_leave_pixels_untouched_for_zero_coverage() {
+        // Zero coverage is the identity under source-over, so blitting it
+        // (skipped or blended) must not change the destination.
+        let mut fb = Framebuffer::new(2, 1);
+        fb.clear(Color::WHITE);
+        let bitmap = GlyphBitmap::new(vec![0, 255], 2, 1).expect("valid");
+        fb.draw_glyph(&bitmap, 0, 0, INK);
+        assert_eq!(fb.pixel(0, 0), Some(Color::WHITE));
+        assert_eq!(fb.pixel(1, 0), Some(INK));
+    }
+
+    #[test]
+    fn should_clip_glyph_partially_and_fully_off_canvas() {
+        let mut fb = Framebuffer::new(4, 4);
+        fb.clear(Color::WHITE);
+        // 4x4 ink at (-2,-2): only the (0,0)..(1,1) quadrant is on-canvas.
+        let big = GlyphBitmap::new(vec![255u8; 16], 4, 4).expect("valid");
+        fb.draw_glyph(&big, -2, -2, INK);
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(fb.pixel(x, y), Some(INK), "pixel ({x},{y})");
+        }
+        assert_eq!(fb.pixel(2, 2), Some(Color::WHITE));
+        // Fully off-canvas: nothing painted, no panic.
+        fb.draw_glyph(&big, 10, 10, INK);
+        assert_eq!(fb.pixel(3, 3), Some(Color::WHITE));
+        fb.draw_glyph(&big, -10, -10, INK);
+        assert_eq!(fb.pixel(0, 0), Some(INK)); // still the earlier blit
+    }
+
+    #[test]
+    fn should_ignore_empty_glyph_bitmap() {
+        let mut fb = Framebuffer::new(2, 2);
+        fb.clear(Color::WHITE);
+        let empty = GlyphBitmap::new(Vec::new(), 0, 0).expect("empty is valid");
+        fb.draw_glyph(&empty, 0, 0, INK);
+        assert_eq!(fb.pixel(0, 0), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn should_rasterize_draw_glyph_in_paint_order() {
+        let mut list = DisplayList::new();
+        list.push(PaintOp::Clear {
+            color: Color::WHITE,
+        });
+        list.push(PaintOp::DrawGlyph {
+            bitmap: solid_bitmap(255),
+            x: 0,
+            y: 0,
+            color: INK,
+        });
+        // A later semi-transparent blue rect over the ink's top-left pixel:
+        // src (0,0,255,128) over (90,90,90,255) => out (44,44,172,255)
+        // by the D23 truncating math.
+        list.push(PaintOp::FillRect {
+            rect: Rect::new(0, 0, 1, 1),
+            color: Color::new(0, 0, 255, 128),
+        });
+        let mut fb = Framebuffer::new(4, 4);
+        list.rasterize(&mut fb);
+        assert_eq!(fb.pixel(0, 0), Some(Color::new(44, 44, 172, 255)));
+        assert_eq!(fb.pixel(1, 0), Some(INK)); // glyph pixel the rect missed
+        assert_eq!(fb.pixel(2, 0), Some(Color::WHITE));
     }
 }

@@ -110,10 +110,10 @@ mod tests {
         let list = sample_page(640, 360);
         assert_eq!(list.len(), 6);
         // The header bar must actually cover the top of the canvas.
-        let header = list.ops()[1];
+        let header = &list.ops()[1];
         match header {
             PaintOp::FillRect { rect, color } => {
-                assert_eq!(color, Color::new(31, 111, 235, 255));
+                assert_eq!(color, &Color::new(31, 111, 235, 255));
                 assert_eq!((rect.x, rect.y, rect.width), (0, 0, 640));
             }
             other => panic!("expected a FillRect header, got {other:?}"),
