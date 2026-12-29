@@ -53,7 +53,8 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > `rowser-smoke` fixture suite grows toward the ~100-site parity target
 > (legs 26–29 D44 — batches 1–4 add thirty-two common-web-shape
 > fixtures, each pinned by measured content checks; leg 30 adds the
-> `empty-controls` box pin — forty-three fixtures), while the
+> `empty-controls` box pin; leg 31 adds batch 5 — eight form-surface
+> shapes the D45 intrinsic boxes unblocked — fifty-one fixtures), while the
 > `scripts/verify.sh`
 > Rust gate is green. This repository holds
 > the plan, the locked decisions, the
