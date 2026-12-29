@@ -1,13 +1,15 @@
-//! Site-smoke harness core: pure logic for fixture enumeration, result
-//! aggregation, and reporting. Process spawning lives in the binary
-//! ([`main`](../main.rs)); unit tests stay free of IO/FS per AGENTS.md.
+//! Site-smoke harness core: pure logic for fixture enumeration, content
+//! checks, result aggregation, and reporting. Process spawning lives in
+//! the binary ([`main`](../main.rs)); unit tests stay free of IO/FS per
+//! AGENTS.md.
 //!
-//! v0 semantics (docs/decisions.md D21/D22, leg 17/D36): every fixture
-//! slot runs the browser app through its bounded lifecycle (spawn, clean
-//! exit) with the fixture passed as the page to present, so the windowed
-//! pipeline exercises real content per fixture; content checks (render
-//! assertions, navigation, input) attach in later phases. The suite is
-//! local and network-free by construction.
+//! Two dimensions per fixture (docs/decisions.md D22, leg 19/D38):
+//! the **lifecycle** (bounded spawn, clean exit — D22 v0) and the
+//! **content** check (headless render to the D24 canvas, decode, and
+//! evaluate the fixture's committed pixel expectations — [`checks`]).
+//! The suite is local and network-free by construction.
+
+pub mod checks;
 
 use std::path::{Path, PathBuf};
 
@@ -20,12 +22,15 @@ pub struct Fixture {
     pub path: PathBuf,
 }
 
-/// Outcome of running one fixture through the app lifecycle.
+/// Outcome of running one fixture through both harness dimensions
+/// (lifecycle D22 + content D38): `ok` is true only when every dimension
+/// passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureResult {
     /// Identifier of the fixture the result belongs to.
     pub id: String,
-    /// Whether the app lifecycle completed cleanly (exit status 0).
+    /// Whether the fixture passed every dimension (bounded clean exit
+    /// plus all content checks).
     pub ok: bool,
     /// Wall-clock milliseconds the app run took.
     pub elapsed_ms: u128,

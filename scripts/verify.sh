@@ -105,10 +105,13 @@ else
   echo "windowed real content: SKIPPED (xvfb-run not available)" >&2
 fi
 
-# Site-smoke harness: every local fixture slot runs the app through its
-# bounded lifecycle with the fixture as the page to present (leg 17, D36);
-# the harness must exit 0 (all fixtures passed). Under Xvfb like the
-# windowed smoke (the app opens a window per fixture).
+# Site-smoke harness: every local fixture slot runs two dimensions (leg 19,
+# D38): the bounded windowed lifecycle with the fixture as the page to
+# present (leg 17, D36), and a headless content check — `--render` to the
+# D24 gate canvas, decoded and evaluated against the fixture's committed
+# pixel expectations plus the canvas-size baseline. The harness must exit 0
+# (all fixtures passed both dimensions). Under Xvfb like the windowed smoke
+# (the app opens a window per fixture; the content dimension is headless).
 echo "== site-smoke =="
 if command -v xvfb-run >/dev/null 2>&1; then
   xvfb-run -a cargo run --quiet -p rowser-smoke -- --exit-after 300

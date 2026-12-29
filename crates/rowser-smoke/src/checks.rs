@@ -1,0 +1,707 @@
+//! Site-smoke content checks: per-fixture pixel assertions evaluated
+//! against the headless `--render` output (leg 19, docs/decisions.md D38).
+//!
+//! The suite's lifecycle dimension (bounded spawn, clean exit) proves the
+//! app survives each fixture; the content dimension proves the fixture's
+//! *rendering* is sane: every fixture renders through the deterministic
+//! pipeline to the D24 gate canvas and decodes to that canvas size, and
+//! fixtures with a committed expectation table additionally pin exact
+//! pixels, uniform regions, and ink presence.
+//!
+//! Expectations live in code ([`checks_for`]) keyed by fixture id, so they
+//! are reviewed with the harness and type-checked; a fixture without an
+//! entry still gets the baseline canvas checks. The fixture font maps only
+//! A/B/C/ä (D28), so ink checks target the mapped glyphs and box-model
+//! paint — wider glyph coverage is a recorded refinement.
+//!
+//! All evaluation is pure: [`evaluate`] reads an already-decoded
+//! [`rowse_image::Image`] and returns human-readable failure messages
+//! (empty = pass); IO and process spawning stay in the binary.
+
+use rowser_image::Image;
+
+/// The D24 gate canvas width the app renders at (`rowser-app`'s
+/// `SAMPLE_WIDTH`). The harness fails loudly if the app's canvas changes:
+/// a conscious update lands here with the change.
+pub const CANVAS_WIDTH: u32 = 640;
+
+/// The D24 gate canvas height the app renders at (`rowser-app`'s
+/// `SAMPLE_HEIGHT`).
+pub const CANVAS_HEIGHT: u32 = 360;
+
+/// One committed pixel assertion against a rendered fixture.
+///
+/// Color expectations are opaque RGB triples: the pipeline rasterizes
+/// every op over the opaque white canvas with source-over (D23/D30), so
+/// rendered pixels always carry alpha 255; a non-opaque pixel is a
+/// failure, not a tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// The pixel at `(x, y)` must equal `rgb`.
+    Pixel {
+        /// X coordinate in canvas px.
+        x: u32,
+        /// Y coordinate in canvas px.
+        y: u32,
+        /// Expected opaque RGB.
+        rgb: [u8; 3],
+    },
+    /// Every pixel of the rect `(x, y, width, height)` must equal `rgb`
+    /// (uniform region: no ink, no seams, no stray paint inside).
+    Rect {
+        /// Left edge in canvas px.
+        x: u32,
+        /// Top edge in canvas px.
+        y: u32,
+        /// Width in px.
+        width: u32,
+        /// Height in px.
+        height: u32,
+        /// Expected opaque RGB for every pixel.
+        rgb: [u8; 3],
+    },
+    /// The rect `(x, y, width, height)` must contain at least one
+    /// non-white pixel — ink (glyph or paint) is present in the region.
+    Ink {
+        /// Left edge in canvas px.
+        x: u32,
+        /// Top edge in canvas px.
+        y: u32,
+        /// Width in px.
+        width: u32,
+        /// Height in px.
+        height: u32,
+    },
+}
+
+/// The white canvas clear color (D35's `CANVAS_CLEAR`): the absence
+/// signal for [`Check::Ink`] and uniform-region expectations.
+const WHITE: [u8; 3] = [255, 255, 255];
+
+/// Committed content expectations for fixture `id`: the assertions the
+/// engine must satisfy for that fixture's render. Fixtures without an
+/// entry get the baseline canvas checks only (empty slice).
+///
+/// Geometry derivations (v0 layout facts: body margin 0, no UA margins,
+/// 16 px font lines at the fixture's line height, fixture font maps only
+/// A/B/C/ä — unmapped glyphs are `.notdef` with empty bitmaps, D28/D34):
+///
+/// - `basic`: h1 "Basic page" starts with mapped 'B' at pen 0 (line
+///   y 0..16); the paragraph starts with mapped 'A' (line y 16..32).
+/// - `styles`: the box-model fixture — the paragraph text wraps to two
+///   lines (~206 px in the 200 px content width), so the border box is
+///   (20, 36, 224, 56): 2 px solid #333 strips, #eef interior; h1
+///   "Styles" carries no mapped glyph.
+/// - `links`: h1 (y 0..16) has no mapped glyph; li lines at y 16/32/48
+///   — "Basic page" ('B') and "Back to top" ('B') carry ink, "Form"
+///   does not; the trailing paragraph starts with 'A' (y 64..80).
+/// - `layout-flex`: three #ddf divs (padding 12 + one 16 px text line =
+///   40 px tall, full 640 width, stacked as blocks — flex lays out as
+///   block in v0, D34) at y 16/56/96; h1 "Flex layout" has no ink.
+/// - `image`: the first paragraph starts with mapped 'A' (y 16..32);
+///   h1 "Image" has none. `<img>`/`<svg>` paint nothing in v0.
+/// - `text-rtl`: the Arabic paragraph carries no ink (unmapped);
+///   the "Accents…" paragraph starts with mapped 'A' (y 32..48).
+/// - `form`: the only mapped glyph is 'C' of the "Color" label — the
+///   second inline segment's first line (y 32..48); every other label
+///   is unmapped.
+/// - `empty`/`lists`/`table`: no paintable content in v0 (no UA list
+///   markers or table layout, no mapped glyphs) — the uniform white
+///   canvas pins that nothing stray paints.
+#[must_use]
+pub fn checks_for(id: &str) -> &'static [Check] {
+    match id {
+        "basic" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Ink {
+                x: 0,
+                y: 16,
+                width: 64,
+                height: 16,
+            },
+        ],
+        "empty" | "lists" | "table" => &[Check::Rect {
+            x: 0,
+            y: 0,
+            width: CANVAS_WIDTH,
+            height: CANVAS_HEIGHT,
+            rgb: WHITE,
+        }],
+        "form" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Ink {
+                x: 0,
+                y: 32,
+                width: 64,
+                height: 16,
+            },
+        ],
+        "image" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Ink {
+                x: 0,
+                y: 16,
+                width: 64,
+                height: 16,
+            },
+        ],
+        "layout-flex" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 40,
+                rgb: [221, 221, 255],
+            },
+            Check::Rect {
+                x: 0,
+                y: 56,
+                width: 640,
+                height: 40,
+                rgb: [221, 221, 255],
+            },
+            Check::Rect {
+                x: 0,
+                y: 96,
+                width: 640,
+                height: 40,
+                rgb: [221, 221, 255],
+            },
+            Check::Rect {
+                x: 0,
+                y: 136,
+                width: 640,
+                height: CANVAS_HEIGHT - 136,
+                rgb: WHITE,
+            },
+        ],
+        "links" => &[
+            Check::Ink {
+                x: 0,
+                y: 16,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 32,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Ink {
+                x: 0,
+                y: 48,
+                width: 64,
+                height: 16,
+            },
+            Check::Ink {
+                x: 0,
+                y: 64,
+                width: 64,
+                height: 16,
+            },
+        ],
+        "styles" => &[
+            Check::Pixel {
+                x: 100,
+                y: 50,
+                rgb: [238, 238, 255],
+            },
+            Check::Pixel {
+                x: 20,
+                y: 36,
+                rgb: [51, 51, 51],
+            },
+            Check::Pixel {
+                x: 242,
+                y: 50,
+                rgb: [51, 51, 51],
+            },
+            Check::Pixel {
+                x: 300,
+                y: 300,
+                rgb: WHITE,
+            },
+            Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 20,
+                y: 36,
+                width: 224,
+                height: 2,
+                rgb: [51, 51, 51],
+            },
+            Check::Rect {
+                x: 242,
+                y: 38,
+                width: 2,
+                height: 52,
+                rgb: [51, 51, 51],
+            },
+            Check::Rect {
+                x: 20,
+                y: 90,
+                width: 224,
+                height: 2,
+                rgb: [51, 51, 51],
+            },
+            Check::Rect {
+                x: 20,
+                y: 38,
+                width: 2,
+                height: 52,
+                rgb: [51, 51, 51],
+            },
+        ],
+        "text-rtl" => &[
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Ink {
+                x: 0,
+                y: 32,
+                width: 64,
+                height: 16,
+            },
+        ],
+        _ => &[],
+    }
+}
+
+/// The baseline canvas check: the decoded render must be the D24 gate
+/// canvas ([`CANVAS_WIDTH`] x [`CANVAS_HEIGHT`]). Returns `Some(message)`
+/// on mismatch, `None` when the size is right.
+#[must_use]
+pub fn canvas_error(image: &Image) -> Option<String> {
+    if image.width() == CANVAS_WIDTH && image.height() == CANVAS_HEIGHT {
+        None
+    } else {
+        Some(format!(
+            "render is {}x{}, expected the {}x{} gate canvas",
+            image.width(),
+            image.height(),
+            CANVAS_WIDTH,
+            CANVAS_HEIGHT
+        ))
+    }
+}
+
+/// Evaluates `checks` against `image`, returning one human-readable
+/// failure message per failed check (empty = every check passed).
+/// Coordinates outside the image fail closed with a message rather than
+/// being skipped.
+#[must_use]
+pub fn evaluate(image: &Image, checks: &[Check]) -> Vec<String> {
+    checks
+        .iter()
+        .filter_map(|check| evaluate_one(image, check))
+        .collect()
+}
+
+/// Evaluates one check: `None` on pass, `Some(message)` on failure.
+fn evaluate_one(image: &Image, check: &Check) -> Option<String> {
+    match *check {
+        Check::Pixel { x, y, rgb } => match image.pixel(x, y) {
+            None => Some(format!("pixel check out of bounds: ({x}, {y})")),
+            Some(rgba) => mismatch(&rgba, rgb)
+                .map(|got| format!("pixel ({x}, {y}): expected {}, got {got}", hex(rgb))),
+        },
+        Check::Rect {
+            x,
+            y,
+            width,
+            height,
+            rgb,
+        } => {
+            let bounds = format!("({x}, {y}, {width}, {height})");
+            let Some((right, bottom)) = in_bounds(image, x, y, width, height) else {
+                return Some(format!("rect check out of bounds: {bounds}"));
+            };
+            for py in y..bottom {
+                for px in x..right {
+                    let rgba = image.pixel(px, py).expect("rect bounds were checked");
+                    if let Some(got) = mismatch(&rgba, rgb) {
+                        return Some(format!(
+                            "rect {bounds}: pixel ({px}, {py}): expected {}, got {got}",
+                            hex(rgb)
+                        ));
+                    }
+                }
+            }
+            None
+        }
+        Check::Ink {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let bounds = format!("({x}, {y}, {width}, {height})");
+            let Some((right, bottom)) = in_bounds(image, x, y, width, height) else {
+                return Some(format!("ink check out of bounds: {bounds}"));
+            };
+            for py in y..bottom {
+                for px in x..right {
+                    let rgba = image.pixel(px, py).expect("rect bounds were checked");
+                    if rgba != white_quad() {
+                        return None;
+                    }
+                }
+            }
+            Some(format!("ink check: no non-white pixel in rect {bounds}"))
+        }
+    }
+}
+
+/// The (right, bottom) exclusive edges when `(x, y, width, height)` fits
+/// inside `image` (checked arithmetic — overflow fails closed), else
+/// `None`.
+fn in_bounds(image: &Image, x: u32, y: u32, width: u32, height: u32) -> Option<(u32, u32)> {
+    let right = x.checked_add(width)?;
+    let bottom = y.checked_add(height)?;
+    if right > image.width() || bottom > image.height() {
+        None
+    } else {
+        Some((right, bottom))
+    }
+}
+
+/// Compares one rendered pixel against an expected opaque RGB: `None`
+/// when it matches, `Some(human-readable mismatch)` when it does not
+/// (different color or non-opaque alpha).
+fn mismatch(rgba: &[u8; 4], expected: [u8; 3]) -> Option<String> {
+    if rgba[3] != 255 {
+        return Some(format!("not opaque (alpha {})", rgba[3]));
+    }
+    if rgba[0] == expected[0] && rgba[1] == expected[1] && rgba[2] == expected[2] {
+        return None;
+    }
+    Some(hex([rgba[0], rgba[1], rgba[2]]))
+}
+
+/// The white canvas quad ([`WHITE`] with opaque alpha).
+fn white_quad() -> [u8; 4] {
+    [WHITE[0], WHITE[1], WHITE[2], 255]
+}
+
+/// Formats an RGB triple as `#rrggbb` for failure messages.
+fn hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opaque red pixel quad.
+    fn red() -> [u8; 4] {
+        [255, 0, 0, 255]
+    }
+
+    /// Opaque white pixel quad.
+    fn white() -> [u8; 4] {
+        [255, 255, 255, 255]
+    }
+
+    /// `count` copies of `pixel` as flat RGBA8 bytes.
+    fn tile(pixel: &[u8; 4], count: usize) -> Vec<u8> {
+        pixel.iter().copied().cycle().take(count * 4).collect()
+    }
+
+    /// A 4x2 image: row 0 is all red, row 1 is all white.
+    fn two_row() -> Image {
+        let mut rgba = Vec::new();
+        for _ in 0..4 {
+            rgba.extend_from_slice(&red());
+        }
+        for _ in 0..4 {
+            rgba.extend_from_slice(&white());
+        }
+        Image::from_raw(4, 2, rgba).expect("test image must be valid")
+    }
+
+    /// An all-white 4x2 image.
+    fn blank() -> Image {
+        let rgba = tile(&white(), 8);
+        Image::from_raw(4, 2, rgba).expect("test image must be valid")
+    }
+
+    #[test]
+    fn should_pass_the_pixel_check_when_the_color_matches() {
+        let failures = evaluate(
+            &two_row(),
+            &[Check::Pixel {
+                x: 2,
+                y: 0,
+                rgb: [255, 0, 0],
+            }],
+        );
+        assert!(failures.is_empty(), "got {failures:?}");
+    }
+
+    #[test]
+    fn should_fail_the_pixel_check_when_the_color_differs() {
+        let failures = evaluate(
+            &two_row(),
+            &[Check::Pixel {
+                x: 2,
+                y: 1,
+                rgb: [255, 0, 0],
+            }],
+        );
+        assert_eq!(failures.len(), 1, "got {failures:?}");
+        assert!(failures[0].contains("(2, 1)"), "got {:?}", failures[0]);
+    }
+
+    #[test]
+    fn should_fail_the_pixel_check_when_the_pixel_is_not_opaque() {
+        // Alpha below 255 fails the opaque-RGB contract even when RGB matches.
+        let rgba = tile(&[255, 0, 0, 128], 8);
+        let image = Image::from_raw(4, 2, rgba).expect("test image must be valid");
+        let failures = evaluate(
+            &image,
+            &[Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: [255, 0, 0],
+            }],
+        );
+        assert_eq!(failures.len(), 1, "got {failures:?}");
+    }
+
+    #[test]
+    fn should_fail_the_pixel_check_out_of_bounds() {
+        let failures = evaluate(
+            &two_row(),
+            &[Check::Pixel {
+                x: 9,
+                y: 0,
+                rgb: [255, 0, 0],
+            }],
+        );
+        assert_eq!(failures.len(), 1, "got {failures:?}");
+        assert!(
+            failures[0].contains("out of bounds"),
+            "got {:?}",
+            failures[0]
+        );
+    }
+
+    #[test]
+    fn should_pass_the_rect_check_when_the_region_is_uniform() {
+        let failures = evaluate(
+            &two_row(),
+            &[Check::Rect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 1,
+                rgb: [255, 0, 0],
+            }],
+        );
+        assert!(failures.is_empty(), "got {failures:?}");
+    }
+
+    #[test]
+    fn should_fail_the_rect_check_when_one_pixel_differs() {
+        // Row 0 is red except the last pixel, which is white.
+        let mut rgba = Vec::new();
+        for _ in 0..3 {
+            rgba.extend_from_slice(&red());
+        }
+        rgba.extend_from_slice(&white());
+        for _ in 0..4 {
+            rgba.extend_from_slice(&white());
+        }
+        let image = Image::from_raw(4, 2, rgba).expect("test image must be valid");
+        let failures = evaluate(
+            &image,
+            &[Check::Rect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 1,
+                rgb: [255, 0, 0],
+            }],
+        );
+        assert_eq!(failures.len(), 1, "got {failures:?}");
+        // The first mismatching pixel is named with its coordinates.
+        assert!(failures[0].contains("(3, 0)"), "got {:?}", failures[0]);
+    }
+
+    #[test]
+    fn should_fail_the_rect_check_out_of_bounds() {
+        let failures = evaluate(
+            &two_row(),
+            &[Check::Rect {
+                x: 2,
+                y: 0,
+                width: 4,
+                height: 1,
+                rgb: [255, 0, 0],
+            }],
+        );
+        assert_eq!(failures.len(), 1, "got {failures:?}");
+        assert!(
+            failures[0].contains("out of bounds"),
+            "got {:?}",
+            failures[0]
+        );
+    }
+
+    #[test]
+    fn should_pass_the_ink_check_when_any_pixel_is_non_white() {
+        let failures = evaluate(
+            &two_row(),
+            &[Check::Ink {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 1,
+            }],
+        );
+        assert!(failures.is_empty(), "got {failures:?}");
+    }
+
+    #[test]
+    fn should_fail_the_ink_check_when_the_region_is_blank() {
+        let failures = evaluate(
+            &blank(),
+            &[Check::Ink {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 2,
+            }],
+        );
+        assert_eq!(failures.len(), 1, "got {failures:?}");
+        assert!(
+            failures[0].contains("no non-white"),
+            "got {:?}",
+            failures[0]
+        );
+    }
+
+    #[test]
+    fn should_fail_the_ink_check_out_of_bounds() {
+        let failures = evaluate(
+            &two_row(),
+            &[Check::Ink {
+                x: 0,
+                y: 1,
+                width: 2,
+                height: 2,
+            }],
+        );
+        assert_eq!(failures.len(), 1, "got {failures:?}");
+        assert!(
+            failures[0].contains("out of bounds"),
+            "got {:?}",
+            failures[0]
+        );
+    }
+
+    #[test]
+    fn should_report_every_failure_not_only_the_first() {
+        let failures = evaluate(
+            &two_row(),
+            &[
+                Check::Pixel {
+                    x: 0,
+                    y: 1,
+                    rgb: [255, 0, 0],
+                },
+                Check::Ink {
+                    x: 0,
+                    y: 1,
+                    width: 1,
+                    height: 1,
+                },
+            ],
+        );
+        assert_eq!(failures.len(), 2, "got {failures:?}");
+    }
+
+    #[test]
+    fn should_pass_an_empty_check_list() {
+        assert!(evaluate(&two_row(), &[]).is_empty());
+    }
+
+    #[test]
+    fn should_accept_the_d24_canvas_size() {
+        let rgba = tile(&white(), (CANVAS_WIDTH * CANVAS_HEIGHT) as usize);
+        let image = Image::from_raw(CANVAS_WIDTH, CANVAS_HEIGHT, rgba).expect("valid");
+        assert_eq!(canvas_error(&image), None);
+    }
+
+    #[test]
+    fn should_reject_a_wrong_canvas_size() {
+        let rgba = tile(&white(), 4 * 4);
+        let image = Image::from_raw(4, 4, rgba).expect("valid");
+        assert!(
+            canvas_error(&image).is_some(),
+            "a 4x4 render is not the gate canvas"
+        );
+    }
+
+    #[test]
+    fn should_commit_expectations_for_every_fixture() {
+        // Every fixture in fixtures/site-smoke carries an expectation
+        // table entry (the suite is fixture-aware; silent gaps hide
+        // regressions). Keep in sync when fixtures are added.
+        for id in [
+            "basic",
+            "empty",
+            "form",
+            "image",
+            "layout-flex",
+            "links",
+            "lists",
+            "styles",
+            "table",
+            "text-rtl",
+        ] {
+            assert!(
+                !checks_for(id).is_empty(),
+                "fixture {id} has no content checks"
+            );
+        }
+    }
+
+    #[test]
+    fn should_return_no_checks_for_an_unknown_fixture() {
+        assert!(checks_for("does-not-exist").is_empty());
+    }
+}

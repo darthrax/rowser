@@ -125,9 +125,11 @@ mod tests {
     fn should_paint_the_box_model_fixture_pixels() {
         // Geometry derived by hand from the fixture's cascade: body margin
         // 0; h1 (16 px, no UA margins in v0) occupies y [0, 16); div.box:
-        // margin 20, 2 px solid border, 10 px padding, 200 px content ->
-        // border box (20, 36, 224, 40) with background #eef and border
-        // #333. Text is unmapped (.notdef) in the fixture font, so no ink.
+        // margin 20, 2 px solid border, 10 px padding, 200 px content, and
+        // text that wraps to two lines (~206 px in 200 px) -> 32 px content
+        // height -> border box (20, 36, 224, 56) with background #eef and
+        // border #333. Mapped-glyph ink ('A', 'C') lands on the first line
+        // only; the second line ("…box model.") is unmapped.
         let fb = render_styles();
         // Inside the box (content area): the #eef background.
         assert_eq!(fb.pixel(100, 50), Some(Color::new(238, 238, 255, 255)));

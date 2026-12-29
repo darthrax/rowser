@@ -7,6 +7,12 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+# Workspace path dep: the PNG decode stack (D7/D25) the content checks
+# (leg 19, D38) evaluate rendered fixtures with. Zero new external
+# packages — `image` is already pinned via rowser-image.
+rowser-image = { path = "../rowser-image" }
+
 [lib]
 name = "rowser_smoke"
 path = "src/lib.rs"

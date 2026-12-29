@@ -1564,6 +1564,9 @@ version = "0.1.0"
 [[package]]
 name = "rowser-smoke"
 version = "0.1.0"
+dependencies = [
+ "rowser-image",
+]
 
 [[package]]
 name = "rowser-storage"

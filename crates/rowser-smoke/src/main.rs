@@ -1,18 +1,28 @@
-//! Site-smoke harness binary: runs each local fixture slot through the
-//! browser app's bounded lifecycle **with the fixture as the page to
-//! present** (leg 17, docs/decisions.md D36): the app receives the fixture
-//! path as a positional argument, so the windowed pipeline runs the real
-//! content per fixture. Pure logic (enumeration, aggregation, reporting,
-//! argument parsing) lives in [`rowser_smoke`] and this file's
-//! `parse_args`; the IO of spawning app processes stays in [`main`]. Exit
-//! codes: 0 = every fixture passed, 1 = harness misconfiguration or fixture
-//! failure, 2 = usage error.
+//! Site-smoke harness binary: runs each local fixture slot through two
+//! dimensions (leg 19, docs/decisions.md D38):
+//!
+//! 1. **Lifecycle** (D22): the app's bounded windowed run with the fixture
+//!    as the page to present (leg 17/D36) — spawn, clean exit.
+//! 2. **Content** (D38): a headless `--render` of the fixture to the D24
+//!    gate canvas, decoded with the [`rowse_image`] stack and evaluated
+//!    against the fixture's committed pixel expectations
+//!    ([`rowse_smoke::checks`]) plus the baseline canvas-size check.
+//!
+//! A fixture passes only when both dimensions pass. Pure logic
+//! (enumeration, checks, aggregation, reporting, argument parsing) lives
+//! in [`rowser_smoke`] and this file's `parse_args`; the IO of spawning
+//! app processes stays in [`main`]. Exit codes: 0 = every fixture
+//! passed, 1 = harness misconfiguration or fixture failure, 2 = usage
+//! error.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use rowser_smoke::{FixtureResult, enumerate, render_summary, summarize};
+use rowser_smoke::{
+    Fixture, FixtureResult, checks::canvas_error, checks::checks_for, checks::evaluate, enumerate,
+    render_summary, summarize,
+};
 
 /// Harness run configuration after argument parsing.
 #[derive(Debug, PartialEq, Eq)]
@@ -137,34 +147,33 @@ fn run(settings: &Settings) -> ExitCode {
     }
 
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixtures.len());
+    // Transient render target for the content dimension: one pid-unique
+    // file, overwritten per fixture, removed after the loop (best effort).
+    let png_path =
+        std::env::temp_dir().join(format!("rowser-smoke-content-{}.png", std::process::id()));
     for fixture in &fixtures {
         let started = Instant::now();
-        let outcome = Command::new(&settings.app_bin)
-            .arg("--exit-after")
-            .arg(settings.exit_after_ms.to_string())
-            .arg(&fixture.path)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status();
+        // Both dimensions run even when the other fails: they are
+        // independent observations of the same fixture.
+        let lifecycle = run_lifecycle(&settings.app_bin, fixture, settings.exit_after_ms);
+        let content = run_content_check(&settings.app_bin, fixture, &png_path);
         let elapsed_ms = started.elapsed().as_millis();
-        let (ok, detail) = match outcome {
-            Ok(status) if status.success() => (true, None),
-            Ok(status) => (
-                false,
-                Some(match status.code() {
-                    Some(code) => format!("exit status: {code}"),
-                    None => "terminated by signal (no exit code)".to_string(),
-                }),
-            ),
-            Err(err) => (false, Some(format!("spawn failed: {err}"))),
-        };
+        let mut details: Vec<String> = Vec::new();
+        details.extend(lifecycle.1);
+        details.extend(content.1);
         results.push(FixtureResult {
             id: fixture.id.clone(),
-            ok,
+            ok: lifecycle.0 && content.0,
             elapsed_ms,
-            detail,
+            detail: if details.is_empty() {
+                None
+            } else {
+                Some(details.join("; "))
+            },
         });
     }
+    // Best effort: a stale temp file is harmless, but keep the machine clean.
+    let _ = std::fs::remove_file(&png_path);
 
     let summary = summarize(&results);
     println!("{}", render_summary(&summary, &results));
@@ -172,6 +181,78 @@ fn run(settings: &Settings) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// One fixture's lifecycle dimension (D22): the bounded windowed run of
+/// the app with the fixture as the page. Returns `(passed, detail)`.
+fn run_lifecycle(app_bin: &Path, fixture: &Fixture, exit_after_ms: u64) -> (bool, Option<String>) {
+    let outcome = Command::new(app_bin)
+        .arg("--exit-after")
+        .arg(exit_after_ms.to_string())
+        .arg(&fixture.path)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match outcome {
+        Ok(status) if status.success() => (true, None),
+        Ok(status) => (
+            false,
+            Some(match status.code() {
+                Some(code) => format!("exit status: {code}"),
+                None => "terminated by signal (no exit code)".to_string(),
+            }),
+        ),
+        Err(err) => (false, Some(format!("spawn failed: {err}"))),
+    }
+}
+
+/// One fixture's content dimension (D38): headless `--render` to
+/// `png_path`, decode, baseline canvas check, then the fixture's
+/// committed pixel expectations. The render's success chatter goes to
+/// null (the report carries the verdict); its stderr stays inherited so
+/// engine errors surface. Returns `(passed, detail)`.
+fn run_content_check(app_bin: &Path, fixture: &Fixture, png_path: &Path) -> (bool, Option<String>) {
+    let outcome = Command::new(app_bin)
+        .arg("--render")
+        .arg(&fixture.path)
+        .arg(png_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .status();
+    match outcome {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            let code = match status.code() {
+                Some(code) => code.to_string(),
+                None => "signal".to_string(),
+            };
+            return (false, Some(format!("content: render exit status: {code}")));
+        }
+        Err(err) => return (false, Some(format!("content: render spawn failed: {err}"))),
+    }
+    let bytes = match std::fs::read(png_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                false,
+                Some(format!("content: cannot read render output: {err}")),
+            );
+        }
+    };
+    let image = match rowser_image::decode(&bytes) {
+        Ok(image) => image,
+        Err(err) => return (false, Some(format!("content: PNG decode failed: {err}"))),
+    };
+    let mut failures: Vec<String> = Vec::new();
+    if let Some(message) = canvas_error(&image) {
+        failures.push(message);
+    }
+    failures.extend(evaluate(&image, checks_for(&fixture.id)));
+    if failures.is_empty() {
+        (true, None)
+    } else {
+        (false, Some(format!("content: {}", failures.join("; "))))
     }
 }
 
