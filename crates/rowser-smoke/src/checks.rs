@@ -168,6 +168,47 @@ const WHITE: [u8; 3] = [255, 255, 255];
 /// - `list-group`: three #f5f5f5 item bands (640x36 — 10 px padding
 ///   around a 16 px line) at y 4/48/92 with 8 px white gaps (4 px
 ///   margins each side, no collapsing).
+///
+/// Batch 3 (leg 28) common-web shapes — the same discipline: geometry
+/// measured from the render (probe), painted regions carrying only
+/// unmapped text, and every pinned region verified pixel-exact before
+/// it was committed. Two measurement notes join the record: a block's
+/// margin-bottom advances the next block's cursor (pricing-tiers' note
+/// lands at y 258, not the hand-derived 248), and a parent's padding
+/// shifts its inline children (search-results' titles ink at x 8, not
+/// 0). The stats tiles' "42 " prefix advances the pen 9.6 px, not the
+/// hand-derived 14.4 — the probe settled all three.
+///
+/// - `nav-menu`: the #263238 nav bar (640x40 — 12 px padding around a
+///   16 px line) over the mapped-glyph h1 ink line and white content.
+/// - `tabs`: the #37474f tab bar (640x36) over a 1 px #90a4ae ring
+///   around a #fafafa panel interior (614x40 — border box (12, 48,
+///   616, 42): auto width minus 24 px margins, 12 px padding, 1 px
+///   border, one 16 px line).
+/// - `breadcrumbs`: the #f5f5f5 trail band (640x32), a 2 px #cfd8dc
+///   rule (the `hr` band convention), then the mapped-glyph note ink
+///   line at y 34.
+/// - `stats-row`: three #f8f9fa tiles (border box (8, y, 222, 38) —
+///   200 px content + 20 px padding + 2 px border, one 16 px line) at
+///   y 8/62/116 with 16 px white gaps; each tile's stat ink starts at
+///   x 28 (the "42 " prefix's measured pen advance).
+/// - `pricing-tiers`: three 1 px #b0bec5 tier cards (border box
+///   (10, y, 302, 66)) at y 10/96/182 with 20 px white gaps, each
+///   carrying a 300x28 #1a73e8 head band; the mapped-glyph note lands
+///   at y 258 — the last tier's 10 px margin-bottom advances the
+///   cursor (measured, not the hand-derived 248).
+/// - `search-results`: the mapped-glyph h1 over three #f1f3f4 result
+///   bands (640x48 — 8 px padding around two 16 px lines) at
+///   y 22/82/142 with 12 px gaps; each band's title ink starts at
+///   x 8 (the band's padding shifts its children — measured).
+/// - `contact-block`: the 1 px #90a4ae ring around a #fafafa interior
+///   (324x56 — border box (10, 26, 326, 58): 300 px content + 24 px
+///   padding + 2 px border, two 16 px lines) under a mapped-glyph h1.
+/// - `profile-card`: the 2 px #37474f ring around a #eceff1 interior
+///   (border box (12, 28, 272, 80): 240 px content + 28 px padding +
+///   4 px border, three 16 px lines); the name line's mapped-glyph
+///   ink sits at (28, 44) and the two unmapped lines below pin the
+///   interior's uniform band.
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -974,6 +1015,288 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: WHITE,
             },
         ],
+        "breadcrumbs" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 32,
+                rgb: [0xf5, 0xf5, 0xf5],
+            },
+            Check::Rect {
+                x: 0,
+                y: 32,
+                width: 640,
+                height: 2,
+                rgb: [0xcf, 0xd8, 0xdc],
+            },
+            Check::Ink {
+                x: 0,
+                y: 34,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 50,
+                width: 640,
+                height: CANVAS_HEIGHT - 50,
+                rgb: WHITE,
+            },
+        ],
+        "contact-block" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Pixel {
+                x: 10,
+                y: 26,
+                rgb: [0x90, 0xa4, 0xae],
+            }, // the card ring's top-left corner
+            Check::Rect {
+                x: 11,
+                y: 27,
+                width: 324,
+                height: 56,
+                rgb: [0xfa, 0xfa, 0xfa],
+            },
+            Check::Rect {
+                x: 0,
+                y: 84,
+                width: 640,
+                height: CANVAS_HEIGHT - 84,
+                rgb: WHITE,
+            },
+        ],
+        "nav-menu" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 40,
+                rgb: [0x26, 0x32, 0x38],
+            },
+            Check::Ink {
+                x: 0,
+                y: 40,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 56,
+                width: 640,
+                height: CANVAS_HEIGHT - 56,
+                rgb: WHITE,
+            },
+        ],
+        "pricing-tiers" => &[
+            Check::Rect {
+                x: 11,
+                y: 11,
+                width: 300,
+                height: 28,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 11,
+                y: 97,
+                width: 300,
+                height: 28,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Rect {
+                x: 11,
+                y: 183,
+                width: 300,
+                height: 28,
+                rgb: [0x1a, 0x73, 0xe8],
+            },
+            Check::Pixel {
+                x: 10,
+                y: 10,
+                rgb: [0xb0, 0xbe, 0xc5],
+            }, // the first tier's border top-left corner
+            Check::Ink {
+                x: 0,
+                y: 258,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 76,
+                width: 640,
+                height: 20,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 274,
+                width: 640,
+                height: CANVAS_HEIGHT - 274,
+                rgb: WHITE,
+            },
+        ],
+        "profile-card" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Pixel {
+                x: 12,
+                y: 28,
+                rgb: [0x37, 0x47, 0x4f],
+            }, // the card ring's top-left corner
+            Check::Ink {
+                x: 28,
+                y: 44,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 14,
+                y: 56,
+                width: 268,
+                height: 50,
+                rgb: [0xec, 0xef, 0xf1],
+            },
+            Check::Rect {
+                x: 0,
+                y: 108,
+                width: 640,
+                height: CANVAS_HEIGHT - 108,
+                rgb: WHITE,
+            },
+        ],
+        "search-results" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Ink {
+                x: 8,
+                y: 30,
+                width: 64,
+                height: 16,
+            },
+            Check::Ink {
+                x: 8,
+                y: 90,
+                width: 64,
+                height: 16,
+            },
+            Check::Ink {
+                x: 8,
+                y: 150,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 8,
+                y: 46,
+                width: 624,
+                height: 16,
+                rgb: [0xf1, 0xf3, 0xf4],
+            },
+            Check::Rect {
+                x: 0,
+                y: 70,
+                width: 640,
+                height: 12,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 190,
+                width: 640,
+                height: CANVAS_HEIGHT - 190,
+                rgb: WHITE,
+            },
+        ],
+        "stats-row" => &[
+            Check::Ink {
+                x: 19,
+                y: 19,
+                width: 64,
+                height: 16,
+            },
+            Check::Ink {
+                x: 19,
+                y: 73,
+                width: 64,
+                height: 16,
+            },
+            Check::Ink {
+                x: 19,
+                y: 127,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 9,
+                y: 9,
+                width: 220,
+                height: 10,
+                rgb: [0xf8, 0xf9, 0xfa],
+            },
+            Check::Rect {
+                x: 0,
+                y: 46,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 154,
+                width: 640,
+                height: CANVAS_HEIGHT - 154,
+                rgb: WHITE,
+            },
+        ],
+        "tabs" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 36,
+                rgb: [0x37, 0x47, 0x4f],
+            },
+            Check::Rect {
+                x: 0,
+                y: 36,
+                width: 640,
+                height: 12,
+                rgb: WHITE,
+            },
+            Check::Pixel {
+                x: 12,
+                y: 48,
+                rgb: [0x90, 0xa4, 0xae],
+            }, // the panel ring's top-left corner
+            Check::Rect {
+                x: 13,
+                y: 49,
+                width: 614,
+                height: 40,
+                rgb: [0xfa, 0xfa, 0xfa],
+            },
+            Check::Rect {
+                x: 0,
+                y: 90,
+                width: 640,
+                height: CANVAS_HEIGHT - 90,
+                rgb: WHITE,
+            },
+        ],
         _ => &[],
     }
 }
@@ -1364,8 +1687,10 @@ mod tests {
             "banner",
             "basic",
             "blockquote",
+            "breadcrumbs",
             "cards",
             "code-block",
+            "contact-block",
             "divider",
             "empty",
             "faq",
@@ -1377,13 +1702,19 @@ mod tests {
             "links",
             "list-group",
             "lists",
+            "nav-menu",
             "nested",
             "notice",
+            "pricing-tiers",
+            "profile-card",
             "progress",
+            "search-results",
             "sidebar",
+            "stats-row",
             "styles",
             "swatches",
             "table",
+            "tabs",
             "text-rtl",
             "typography",
         ] {
