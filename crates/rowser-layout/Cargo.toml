@@ -1,0 +1,8 @@
+[package]
+name = "rowser-layout"
+description = "Box, inline, flex, grid, and table layout with fragmentation (Tier C: our code)."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

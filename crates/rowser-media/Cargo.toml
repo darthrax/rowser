@@ -1,0 +1,8 @@
+[package]
+name = "rowser-media"
+description = "Audio/video elements, decoders, and captions."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

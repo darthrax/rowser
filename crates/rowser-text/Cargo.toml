@@ -1,0 +1,8 @@
+[package]
+name = "rowser-text"
+description = "Text shaping, font matching, bidi, and line breaking."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

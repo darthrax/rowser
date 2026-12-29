@@ -1,0 +1,8 @@
+[package]
+name = "rowser-css"
+description = "CSS parser, selector matching, cascade, and computed style (Tier C: our code)."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

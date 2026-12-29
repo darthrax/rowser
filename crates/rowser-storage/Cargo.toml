@@ -1,0 +1,8 @@
+[package]
+name = "rowser-storage"
+description = "SQLite-backed history, bookmarks, downloads, settings, and prefs."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

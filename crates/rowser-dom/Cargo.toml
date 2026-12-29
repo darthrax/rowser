@@ -1,0 +1,8 @@
+[package]
+name = "rowser-dom"
+description = "HTML parser, DOM tree, mutations, and observers (Tier C: our code)."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

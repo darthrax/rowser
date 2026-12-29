@@ -1,0 +1,8 @@
+[package]
+name = "rowser-net"
+description = "HTTP client stack: HTTP/1.1, HTTP/2, TLS, cache, cookies, redirects, compression."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

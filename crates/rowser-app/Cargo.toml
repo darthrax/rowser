@@ -1,0 +1,12 @@
+[package]
+name = "rowser-app"
+description = "Browser binary entry point: argument handling now; event loop and window later."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rowser-app"
+path = "src/main.rs"

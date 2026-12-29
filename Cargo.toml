@@ -1,0 +1,31 @@
+# Workspace root for the from-scratch rowser browser.
+# Crate responsibilities and dependency tiers: docs/from-scratch-plan.md §2.
+# Locked defaults: docs/decisions.md (D2 tiers, D18 licensing, D12 platforms).
+[workspace]
+resolver = "3"
+members = [
+    "crates/rowser-app",
+    "crates/rowser-render",
+    "crates/rowser-text",
+    "crates/rowser-image",
+    "crates/rowser-dom",
+    "crates/rowser-css",
+    "crates/rowser-layout",
+    "crates/rowser-script",
+    "crates/rowser-net",
+    "crates/rowser-storage",
+    "crates/rowser-media",
+    "crates/rowser-ui",
+    "crates/rowser-shell",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# License is intentionally unset: the human picks Apache-2.0 or MIT at first
+# release (docs/decisions.md D18). Add `license.workspace = true` here then.
+
+[workspace.lints.rust]
+# Engine-quality bar from AGENTS.md: no unsafe, documented public API.
+unsafe_code = "deny"
+missing_docs = "deny"

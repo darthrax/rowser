@@ -1,0 +1,8 @@
+[package]
+name = "rowser-ui"
+description = "Browser UI surfaces: tabs, omnibox, panels, context menus, settings."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

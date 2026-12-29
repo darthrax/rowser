@@ -1,0 +1,8 @@
+[package]
+name = "rowser-image"
+description = "Image decode, resize, and cache for browser image elements."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

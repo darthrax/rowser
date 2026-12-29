@@ -1,0 +1,8 @@
+[package]
+name = "rowser-shell"
+description = "Browser behavior: navigation, history, downloads, sessions, permissions."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

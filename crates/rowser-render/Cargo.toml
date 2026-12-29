@@ -1,0 +1,8 @@
+[package]
+name = "rowser-render"
+description = "wgpu renderer, paint display-list, CPU rasterizer fallback, HiDPI support."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

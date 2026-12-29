@@ -1,0 +1,8 @@
+[package]
+name = "rowser-script"
+description = "JS glue over the vendored engine: Web IDL bindings, timers, DOM bridging."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
