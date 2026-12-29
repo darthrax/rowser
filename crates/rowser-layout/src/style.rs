@@ -1,0 +1,534 @@
+//! Computed box style: the per-element style the box tree and layout consume
+//! (leg 15, D34).
+//!
+//! [`compute_style`] resolves one element's style: CSS initial values, then
+//! the tag's default `display` (a small v0 block/inline table — no UA
+//! stylesheet), then the v0 inherited properties from the parent's computed
+//! style (color, font size/weight/family), then the element's cascade-
+//! resolved declarations ([`rowser_css::resolved_declarations`], D33) via
+//! [`BoxStyle::apply`]. Values are typed here (see [`crate::values`]);
+//! unsupported declarations drop leniently.
+
+use rowser_css::{Stylesheet, resolved_declarations};
+use rowser_dom::Element;
+use rowser_render::Color;
+
+use crate::values::{
+    BorderStyle, Length, Sides, parse_border_shorthand, parse_color, parse_length, parse_side_list,
+};
+
+/// The CSS `display` values v0 recognizes (D34). `Flex`/`Grid` are parsed
+/// and stored; their layout algorithms land in later slices (v0 lays them
+/// out as block containers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display {
+    /// Block-level box (the v0 default for most HTML tags).
+    Block,
+    /// Inline-level box (flattened into its block's inline content in v0).
+    Inline,
+    /// `none`: the element and its subtree leave the box tree.
+    None,
+    /// `flex`: flex container (algorithm pending; laid out as block in v0).
+    Flex,
+    /// `grid`: grid container (algorithm pending; laid out as block in v0).
+    Grid,
+}
+
+/// The CSS `font-weight` values v0 distinguishes (D34: keywords only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FontWeight {
+    /// `normal` (the initial value).
+    #[default]
+    Normal,
+    /// `bold`.
+    Bold,
+}
+
+/// One element's computed style: the input both the box tree ([`crate::
+/// box_tree`]) and layout ([`crate::layout`]) consume.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxStyle {
+    /// The element's display (tag default, overridable by CSS).
+    pub display: Display,
+    /// The `width` declaration (content-box width; `Auto` fills).
+    pub width: Length,
+    /// The `height` declaration (content-box height; `Auto` fits content).
+    pub height: Length,
+    /// The margin box (outside the border box).
+    pub margin: Sides,
+    /// The padding box (inside the border, outside the content).
+    pub padding: Sides,
+    /// The border width per side (painted only when [`Self::border_style`]
+    /// is [`BorderStyle::Solid`]).
+    pub border_width: Sides,
+    /// The border style (v0: `Solid` paints, everything else does not).
+    pub border_style: BorderStyle,
+    /// The border color (`border` shorthand).
+    pub border_color: Color,
+    /// The background color (`background` shorthand, color tokens only).
+    pub background: Color,
+    /// The text color (inherited in v0).
+    pub color: Color,
+    /// The font size in px (inherited in v0; `font-size` resolution).
+    pub font_size_px: f32,
+    /// The font weight (inherited in v0).
+    pub font_weight: FontWeight,
+    /// The raw `font-family` value, if declared (inherited in v0; family
+    /// matching against real faces happens at display-list glue time).
+    pub font_family: Option<String>,
+}
+
+impl Default for BoxStyle {
+    /// CSS initial values (D34): `display: inline` (the tag-default table
+    /// overrides it per element), auto box dimensions, zero margins/
+    /// paddings/borders, transparent background, black text, 16 px normal
+    /// font, no family.
+    fn default() -> Self {
+        Self {
+            display: Display::Inline,
+            width: Length::Auto,
+            height: Length::Auto,
+            margin: Sides::all(Length::Px(0.0)),
+            padding: Sides::all(Length::Px(0.0)),
+            border_width: Sides::all(Length::Px(0.0)),
+            border_style: BorderStyle::None,
+            border_color: Color::BLACK,
+            background: Color::TRANSPARENT,
+            color: Color::BLACK,
+            font_size_px: 16.0,
+            font_weight: FontWeight::Normal,
+            font_family: None,
+        }
+    }
+}
+
+impl BoxStyle {
+    /// Applies one cascade-resolved declaration (`name: value`) to this
+    /// style. `parent` supplies the containing context for `font-size`
+    /// percentages. Unknown properties and unparsable values drop leniently
+    /// (the engine's recovery posture, D32/D33/D34).
+    pub fn apply(&mut self, name: &str, value: &str, parent: &BoxStyle) {
+        match name {
+            "display" => match value.trim().to_ascii_lowercase().as_str() {
+                "block" => self.display = Display::Block,
+                "inline" => self.display = Display::Inline,
+                "none" => self.display = Display::None,
+                "flex" => self.display = Display::Flex,
+                "grid" => self.display = Display::Grid,
+                _ => {}
+            },
+            "width" => apply_length(value, |length| self.width = length),
+            "height" => apply_length(value, |length| self.height = length),
+            "margin" => apply_side_list(value, |sides| self.margin = sides),
+            "padding" => apply_side_list(value, |sides| self.padding = sides),
+            "margin-top" => apply_length(value, |length| self.margin.top = length),
+            "margin-right" => apply_length(value, |length| self.margin.right = length),
+            "margin-bottom" => apply_length(value, |length| self.margin.bottom = length),
+            "margin-left" => apply_length(value, |length| self.margin.left = length),
+            "padding-top" => apply_length(value, |length| self.padding.top = length),
+            "padding-right" => apply_length(value, |length| self.padding.right = length),
+            "padding-bottom" => apply_length(value, |length| self.padding.bottom = length),
+            "padding-left" => apply_length(value, |length| self.padding.left = length),
+            "border" => {
+                if let Some((width, style, color)) = parse_border_shorthand(value) {
+                    self.border_width = width;
+                    self.border_style = style;
+                    self.border_color = color;
+                }
+            }
+            "background" => apply_color(value, |color| self.background = color),
+            "color" => apply_color(value, |color| self.color = color),
+            "font-size" => {
+                if let Some(Length::Px(size)) = parse_length(value) {
+                    if size.is_finite() && size > 0.0 {
+                        self.font_size_px = size;
+                    }
+                } else if let Some(Length::Percent(percent)) = parse_length(value) {
+                    let size = parent.font_size_px * percent / 100.0;
+                    if size.is_finite() && size > 0.0 {
+                        self.font_size_px = size;
+                    }
+                }
+            }
+            "font-weight" => match value.trim().to_ascii_lowercase().as_str() {
+                "bold" => self.font_weight = FontWeight::Bold,
+                "normal" => self.font_weight = FontWeight::Normal,
+                _ => {}
+            },
+            "font-family" => {
+                let family = value.trim();
+                if !family.is_empty() {
+                    self.font_family = Some(family.to_owned());
+                }
+            }
+            _ => {} // Unknown property: v0 applies nothing (D34).
+        }
+    }
+}
+
+/// Applies a parsed length through `set` when the value parses.
+fn apply_length(value: &str, set: impl FnOnce(Length)) {
+    if let Some(length) = parse_length(value) {
+        set(length);
+    }
+}
+
+/// Applies a parsed side list when the value parses.
+fn apply_side_list(value: &str, set: impl FnOnce(Sides)) {
+    if let Some(sides) = parse_side_list(value) {
+        set(sides);
+    }
+}
+
+/// Applies a parsed color when the value parses.
+fn apply_color(value: &str, set: impl FnOnce(Color)) {
+    if let Some(color) = parse_color(value) {
+        set(color);
+    }
+}
+
+/// The v0 default display for an HTML tag: block for the common block-level
+/// tags, inline for everything else (the CSS initial value; D34).
+#[must_use]
+pub fn default_display(tag: &str) -> Display {
+    const BLOCK_TAGS: &[&str] = &[
+        "body",
+        "div",
+        "p",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "ul",
+        "ol",
+        "li",
+        "dl",
+        "dt",
+        "dd",
+        "blockquote",
+        "pre",
+        "hr",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "nav",
+        "main",
+        "aside",
+        "figure",
+        "figcaption",
+        "form",
+        "fieldset",
+        "address",
+        "hgroup",
+        "details",
+        "summary",
+        "dialog",
+        // Table-ish tags are block containers in v0; the table layout
+        // algorithm lands in a later slice (D34).
+        "table",
+        "thead",
+        "tbody",
+        "tfoot",
+        "tr",
+        "td",
+        "th",
+        "caption",
+        "colgroup",
+        "col",
+    ];
+    if BLOCK_TAGS.contains(&tag) {
+        Display::Block
+    } else {
+        Display::Inline
+    }
+}
+
+/// Computes one element's style: initial values + tag-default display +
+/// v0 inherited properties from `parent` + cascade-resolved declarations
+/// (D33/D34).
+#[must_use]
+pub fn compute_style(
+    element: &Element,
+    ancestors: &[&Element],
+    sheet: &Stylesheet,
+    parent: &BoxStyle,
+) -> BoxStyle {
+    // v0 inherited properties (color, font size/weight/family) come from
+    // the parent; declared values below override them.
+    let mut style = BoxStyle {
+        display: default_display(&element.name),
+        color: parent.color,
+        font_size_px: parent.font_size_px,
+        font_weight: parent.font_weight,
+        font_family: parent.font_family.clone(),
+        ..BoxStyle::default()
+    };
+    for declaration in resolved_declarations(element, ancestors, sheet) {
+        style.apply(&declaration.name, &declaration.value, parent);
+    }
+    style
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(name: &str, class: Option<&str>) -> Element {
+        let attributes = match class {
+            Some(class) => vec![rowser_dom::Attribute {
+                name: "class".to_owned(),
+                value: class.to_owned(),
+            }],
+            None => vec![],
+        };
+        Element {
+            name: name.to_owned(),
+            attributes,
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn should_default_to_css_initial_values() {
+        let style = BoxStyle::default();
+        assert_eq!(style.display, Display::Inline);
+        assert_eq!(style.width, Length::Auto);
+        assert_eq!(style.height, Length::Auto);
+        assert_eq!(style.margin, Sides::all(Length::Px(0.0)));
+        assert_eq!(style.padding, Sides::all(Length::Px(0.0)));
+        assert_eq!(style.border_width, Sides::all(Length::Px(0.0)));
+        assert_eq!(style.border_style, BorderStyle::None);
+        assert_eq!(style.background, Color::TRANSPARENT);
+        assert_eq!(style.color, Color::BLACK);
+        assert_eq!(style.font_size_px, 16.0);
+        assert_eq!(style.font_weight, FontWeight::Normal);
+        assert_eq!(style.font_family, None);
+    }
+
+    #[test]
+    fn should_use_the_v0_tag_default_display_table() {
+        assert_eq!(default_display("div"), Display::Block);
+        assert_eq!(default_display("p"), Display::Block);
+        assert_eq!(default_display("body"), Display::Block);
+        assert_eq!(default_display("h1"), Display::Block);
+        assert_eq!(default_display("li"), Display::Block);
+        assert_eq!(default_display("ul"), Display::Block);
+        assert_eq!(default_display("span"), Display::Inline);
+        assert_eq!(default_display("a"), Display::Inline);
+        assert_eq!(default_display("em"), Display::Inline);
+        assert_eq!(default_display("strong"), Display::Inline);
+        assert_eq!(default_display("label"), Display::Inline);
+        assert_eq!(default_display("input"), Display::Inline);
+        assert_eq!(default_display("br"), Display::Inline);
+        assert_eq!(default_display("custom-tag"), Display::Inline);
+    }
+
+    #[test]
+    fn should_apply_box_model_shorthands() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("margin", "20px", &parent);
+        assert_eq!(style.margin, Sides::all(Length::Px(20.0)));
+        style.apply("padding", "10px", &parent);
+        assert_eq!(style.padding, Sides::all(Length::Px(10.0)));
+        style.apply("margin", "1px 2px", &parent);
+        assert_eq!(
+            style.margin,
+            Sides {
+                top: Length::Px(1.0),
+                right: Length::Px(2.0),
+                bottom: Length::Px(1.0),
+                left: Length::Px(2.0),
+            },
+            "a later shorthand replaces the whole side set"
+        );
+    }
+
+    #[test]
+    fn should_apply_box_model_longhands() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("margin-top", "5px", &parent);
+        style.apply("margin-left", "6px", &parent);
+        assert_eq!(style.margin.top, Length::Px(5.0));
+        assert_eq!(style.margin.left, Length::Px(6.0));
+        assert_eq!(style.margin.right, Length::Px(0.0));
+        style.apply("padding-bottom", "7px", &parent);
+        assert_eq!(style.padding.bottom, Length::Px(7.0));
+    }
+
+    #[test]
+    fn should_apply_width_and_height() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("width", "200px", &parent);
+        assert_eq!(style.width, Length::Px(200.0));
+        style.apply("width", "50%", &parent);
+        assert_eq!(style.width, Length::Percent(50.0));
+        style.apply("width", "auto", &parent);
+        assert_eq!(style.width, Length::Auto);
+        style.apply("height", "30px", &parent);
+        assert_eq!(style.height, Length::Px(30.0));
+    }
+
+    #[test]
+    fn should_apply_display_keywords_and_ignore_unknown_ones() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        for (keyword, expected) in [
+            ("block", Display::Block),
+            ("inline", Display::Inline),
+            ("none", Display::None),
+            ("flex", Display::Flex),
+            ("grid", Display::Grid),
+        ] {
+            style.apply("display", keyword, &parent);
+            assert_eq!(style.display, expected, "display: {keyword}");
+        }
+        style.apply("display", "table-row", &parent);
+        assert_eq!(style.display, Display::Grid, "unknown keyword ignored");
+    }
+
+    #[test]
+    fn should_apply_border_shorthand() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("border", "2px solid #333", &parent);
+        assert_eq!(style.border_width, Sides::all(Length::Px(2.0)));
+        assert_eq!(style.border_style, BorderStyle::Solid);
+        assert_eq!(
+            style.border_color,
+            Color::new(0x33, 0x33, 0x33, 255),
+            "styles.html's border"
+        );
+    }
+
+    #[test]
+    fn should_apply_background_and_color() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("background", "#eef", &parent);
+        assert_eq!(
+            style.background,
+            Color::new(0xee, 0xee, 0xff, 255),
+            "styles.html's background"
+        );
+        style.apply("color", "#a00", &parent);
+        assert_eq!(style.color, Color::new(0xaa, 0x00, 0x00, 255));
+        style.apply("background", "linear-gradient(red, blue)", &parent);
+        assert_eq!(
+            style.background,
+            Color::new(0xee, 0xee, 0xff, 255),
+            "unsupported background value keeps the previous one (drops)"
+        );
+    }
+
+    #[test]
+    fn should_apply_font_size_px_and_percent_of_parent() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle {
+            font_size_px: 20.0,
+            ..BoxStyle::default()
+        };
+        style.apply("font-size", "24px", &parent);
+        assert_eq!(style.font_size_px, 24.0);
+        style.apply("font-size", "50%", &parent);
+        assert_eq!(style.font_size_px, 10.0, "percent of the parent's size");
+        style.apply("font-size", "auto", &parent);
+        assert_eq!(style.font_size_px, 10.0, "auto is not a font-size");
+    }
+
+    #[test]
+    fn should_apply_font_weight_keywords_and_ignore_unknowns() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("font-weight", "bold", &parent);
+        assert_eq!(style.font_weight, FontWeight::Bold);
+        style.apply("font-weight", "normal", &parent);
+        assert_eq!(style.font_weight, FontWeight::Normal);
+        style.apply("font-weight", "bolder", &parent);
+        assert_eq!(style.font_weight, FontWeight::Normal, "v0: keywords only");
+    }
+
+    #[test]
+    fn should_store_font_family_raw() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("font-family", "  sans-serif ", &parent);
+        assert_eq!(style.font_family.as_deref(), Some("sans-serif"));
+        style.apply("font-family", "", &parent);
+        assert_eq!(
+            style.font_family.as_deref(),
+            Some("sans-serif"),
+            "empty family is an invalid declaration: it drops, keeping the previous value"
+        );
+    }
+
+    #[test]
+    fn should_ignore_unknown_properties() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("position", "absolute", &parent);
+        style.apply("text-align", "center", &parent);
+        assert_eq!(
+            style,
+            BoxStyle::default(),
+            "v0 applies only known properties"
+        );
+    }
+
+    #[test]
+    fn should_resolve_cascade_over_tag_defaults() {
+        let sheet = rowser_css::parse("p { color: red; margin: 1px } .x { color: blue }");
+        let element = element("p", Some("x"));
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.display, Display::Block, "tag default survives");
+        assert_eq!(
+            style.color,
+            Color::new(0, 0, 255, 255),
+            "class specificity beats type"
+        );
+        assert_eq!(style.margin, Sides::all(Length::Px(1.0)));
+    }
+
+    #[test]
+    fn should_inherit_v0_inherited_properties_from_parent() {
+        let sheet = rowser_css::parse("p { margin: 1px }");
+        let element = element("p", None);
+        let ancestors: Vec<&Element> = Vec::new();
+        let parent = BoxStyle {
+            color: Color::new(1, 2, 3, 255),
+            font_size_px: 24.0,
+            font_weight: FontWeight::Bold,
+            font_family: Some("serif".to_owned()),
+            ..BoxStyle::default()
+        };
+        let style = compute_style(&element, &ancestors, &sheet, &parent);
+        assert_eq!(style.color, parent.color);
+        assert_eq!(style.font_size_px, 24.0);
+        assert_eq!(style.font_weight, FontWeight::Bold);
+        assert_eq!(style.font_family.as_deref(), Some("serif"));
+        assert_eq!(
+            style.margin,
+            Sides::all(Length::Px(1.0)),
+            "declared margin still applies"
+        );
+    }
+
+    #[test]
+    fn should_let_declarations_beat_inherited_values() {
+        let sheet = rowser_css::parse("p { color: red }");
+        let element = element("p", None);
+        let ancestors: Vec<&Element> = Vec::new();
+        let parent = BoxStyle {
+            color: Color::BLACK,
+            ..BoxStyle::default()
+        };
+        let style = compute_style(&element, &ancestors, &sheet, &parent);
+        assert_eq!(style.color, Color::new(255, 0, 0, 255));
+    }
+}

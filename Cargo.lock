@@ -1525,6 +1525,12 @@ dependencies = [
 [[package]]
 name = "rowser-layout"
 version = "0.1.0"
+dependencies = [
+ "rowser-css",
+ "rowser-dom",
+ "rowser-render",
+ "rowser-text",
+]
 
 [[package]]
 name = "rowser-media"

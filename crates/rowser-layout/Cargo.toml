@@ -6,3 +6,13 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Engine-internal path deps only (docs/decisions.md D2/D33): the DOM the box
+# tree is built over, the stylesheet/cascade its styles come from, the text
+# seam its inline flow rides on (D31), and the shared pixel-model `Color`
+# (D23). Zero new external packages.
+rowser-dom = { path = "../rowser-dom" }
+rowser-css = { path = "../rowser-css" }
+rowser-text = { path = "../rowser-text" }
+rowser-render = { path = "../rowser-render" }
