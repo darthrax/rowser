@@ -6,3 +6,10 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Tier-A infrastructure (docs/decisions.md D2/D6/D27): font discovery and
+# parsing. Default features (std/fs/memmap/fontconfig) are kept: on Linux the
+# fontconfig path is the correct system-font discovery. Version pinned in
+# Cargo.lock.
+fontdb = "0.24.0"
