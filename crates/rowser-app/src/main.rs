@@ -1,10 +1,10 @@
 //! Browser binary entry point.
 //!
-//! Modes: a headless-safe smoke entry (`--smoke`), `--version`, the
-//! empty-window event loop (default mode, `--exit-after <ms>` for headless/CI
-//! runs), and a headless screenshot (`--screenshot <path>`, docs/decisions.md
-//! D24). The winit loop lives in [`window`]; rendering arrives in Phase 1
-//! (docs/from-scratch-plan.md §4).
+//! Modes: a headless-safe smoke entry (`--smoke`), `--version`, the windowed
+//! event loop (default mode, `--exit-after <ms>` for headless/CI runs) which
+//! presents the placeholder page through the wgpu backend when a usable GPU
+//! exists and falls back to the empty window otherwise (docs/decisions.md
+//! D4/D26), and a headless screenshot (`--screenshot <path>`, D24).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,8 +21,9 @@ enum Mode {
     Smoke,
     /// Print the binary version and exit successfully.
     Version,
-    /// Open the empty window and run the event loop; `exit_after` optionally
-    /// bounds the run for headless/CI use (`None` = run until the window closes).
+    /// Open the window — presenting the placeholder page through wgpu when
+    /// possible — and run the event loop; `exit_after` optionally bounds the
+    /// run for headless/CI use (`None` = run until the window closes).
     Window { exit_after: Option<Duration> },
     /// Render the placeholder page headlessly to a PNG at `path` (no window,
     /// no display needed; docs/decisions.md D24).

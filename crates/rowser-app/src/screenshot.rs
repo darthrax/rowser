@@ -9,12 +9,7 @@ use std::path::Path;
 
 use rowser_render::{Framebuffer, PngError, encode_png};
 
-use crate::sample::sample_page;
-
-/// Fixed canvas width for screenshot runs (docs/decisions.md D24).
-pub(crate) const SCREENSHOT_WIDTH: u32 = 640;
-/// Fixed canvas height for screenshot runs (docs/decisions.md D24).
-pub(crate) const SCREENSHOT_HEIGHT: u32 = 360;
+use crate::sample::{SAMPLE_HEIGHT, SAMPLE_WIDTH, sample_page};
 
 /// Why a screenshot run failed.
 #[derive(Debug)]
@@ -44,15 +39,15 @@ impl std::error::Error for ScreenshotError {}
 /// Returns [`ScreenshotError::Encode`] if encoding fails and
 /// [`ScreenshotError::Write`] if the file cannot be written.
 pub(crate) fn run(path: &Path) -> Result<(), ScreenshotError> {
-    let mut fb = Framebuffer::new(SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT);
-    sample_page(SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT).rasterize(&mut fb);
+    let mut fb = Framebuffer::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
+    sample_page(SAMPLE_WIDTH, SAMPLE_HEIGHT).rasterize(&mut fb);
     let png = encode_png(&fb).map_err(ScreenshotError::Encode)?;
     fs::write(path, png).map_err(ScreenshotError::Write)?;
     println!(
         "rowser-app screenshot written to {} ({}x{})",
         path.display(),
-        SCREENSHOT_WIDTH,
-        SCREENSHOT_HEIGHT
+        SAMPLE_WIDTH,
+        SAMPLE_HEIGHT
     );
     Ok(())
 }

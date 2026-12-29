@@ -6,6 +6,12 @@
 
 use rowser_render::{Color, DisplayList, PaintOp, Rect};
 
+/// Fixed canvas width of the placeholder page (headless screenshot gate,
+/// docs/decisions.md D24, and the windowed mode, D26).
+pub(crate) const SAMPLE_WIDTH: u32 = 640;
+/// Fixed canvas height of the placeholder page (D24, D26).
+pub(crate) const SAMPLE_HEIGHT: u32 = 360;
+
 /// Builds the placeholder page at `width` x `height`.
 ///
 /// Layout: white background, a blue header bar across the top, a light-gray
