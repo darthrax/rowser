@@ -25,9 +25,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > second byte-compared reference over the box-model fixture; `rowser-app`
 > also presents real HTML files in the winit window (positional `<html>`
 > argument, leg 17 D36 — content resolved fail-fast before the event loop,
-> D26 stretch semantics unchanged), and the `rowser-smoke` site-smoke
-> harness passes every fixture through that windowed path under Xvfb; the
-> `scripts/verify.sh` Rust gate is green, This repository holds the plan, the locked decisions, the
+> D26 stretch semantics unchanged), and the windowed page scrolls with
+> keyboard and wheel input (leg 18 D37 — pure scroll state + scroll-offset
+> seam: translate-and-re-rasterize, no relayout), while the `rowser-smoke`
+> site-smoke harness passes every fixture through that windowed path under
+> Xvfb; the `scripts/verify.sh` Rust gate is green. This repository holds
+> the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
 
@@ -65,6 +68,7 @@ cargo run -p rowser-app             # placeholder window (needs a display; Xvfb 
 cargo run -p rowser-app -- --smoke  # headless smoke check
 cargo run -p rowser-app -- --exit-after 1000  # bounded window run (CI/headless)
 cargo run -p rowser-app -- fixtures/site-smoke/styles.html  # window showing a real page (leg 17, D36)
+cargo run -p rowser-app -- fixtures/site-smoke/styles.html --scroll 200  # window with an initial scroll offset, clamped to the page (leg 18, D37)
 cargo run -p rowser-app -- --screenshot /tmp/shot.png  # headless PNG of the placeholder page (D24)
 cargo run -p rowser-app -- --render fixtures/site-smoke/styles.html /tmp/styles.png  # headless PNG of real content (D35)
 cargo run -p rowser-smoke -- --list # list the site-smoke fixture suite
