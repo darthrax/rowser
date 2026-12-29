@@ -29,7 +29,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > keyboard and wheel input (leg 18 D37 — pure scroll state + scroll-offset
 > seam: translate-and-re-rasterize, no relayout), while the `rowser-smoke`
 > site-smoke harness passes every fixture through that windowed path under
-> Xvfb; the `scripts/verify.sh` Rust gate is green. This repository holds
+> Xvfb **and checks its rendered content** (leg 19 D38 — headless render
+> per fixture, decoded and evaluated against committed pixel expectations:
+> exact pixels, uniform regions, ink presence, plus the canvas-size
+> baseline), so the suite's ≥80% parity metric measures content, not just
+> lifecycle; the `scripts/verify.sh` Rust gate is green. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
