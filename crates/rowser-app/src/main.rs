@@ -4,12 +4,16 @@
 //! event loop (default mode, `--exit-after <ms>` for headless/CI runs) which
 //! presents the placeholder page through the wgpu backend when a usable GPU
 //! exists and falls back to the empty window otherwise (docs/decisions.md
-//! D4/D26), and a headless screenshot (`--screenshot <path>`, D24).
+//! D4/D26), a headless screenshot of the placeholder page (`--screenshot
+//! <path>`, D24), and a headless real-content render of an HTML file
+//! (`--render <html> <png>`, D35).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+mod page;
+mod render_page;
 mod sample;
 mod screenshot;
 mod window;
@@ -28,6 +32,10 @@ enum Mode {
     /// Render the placeholder page headlessly to a PNG at `path` (no window,
     /// no display needed; docs/decisions.md D24).
     Screenshot { path: PathBuf },
+    /// Render the HTML file at `html` headlessly to a PNG at `png` through
+    /// the real content pipeline (parse -> style -> layout -> display list ->
+    /// rasterizer; docs/decisions.md D35).
+    Render { html: PathBuf, png: PathBuf },
     /// Print usage to stderr and exit with a usage error code.
     Usage,
 }
@@ -47,6 +55,12 @@ fn parse(args: &[String]) -> Mode {
         [flag, value] if flag == "--screenshot" && !value.is_empty() => Mode::Screenshot {
             path: PathBuf::from(value),
         },
+        [flag, html, png] if flag == "--render" && !html.is_empty() && !png.is_empty() => {
+            Mode::Render {
+                html: PathBuf::from(html),
+                png: PathBuf::from(png),
+            }
+        }
         _ => Mode::Usage,
     }
 }
@@ -76,9 +90,17 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Mode::Render { html, png } => match render_page::run(&html, &png) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("rowser-app: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Mode::Usage => {
             eprintln!(
-                "usage: rowser-app [--smoke | --version | --exit-after <ms> | --screenshot <path>]"
+                "usage: rowser-app [--smoke | --version | --exit-after <ms> \
+                 | --screenshot <path> | --render <html> <png>]"
             );
             ExitCode::from(2)
         }
@@ -181,6 +203,62 @@ mod tests {
             parse(&[
                 "--screenshot".to_string(),
                 "/tmp/shot.png".to_string(),
+                "extra".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_render_with_html_and_png_paths() {
+        assert_eq!(
+            parse(&[
+                "--render".to_string(),
+                "fixtures/site-smoke/styles.html".to_string(),
+                "/tmp/styles.png".to_string()
+            ]),
+            Mode::Render {
+                html: PathBuf::from("fixtures/site-smoke/styles.html"),
+                png: PathBuf::from("/tmp/styles.png"),
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_render_without_png_path() {
+        assert_eq!(
+            parse(&["--render".to_string(), "page.html".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_render_with_empty_paths() {
+        assert_eq!(
+            parse(&[
+                "--render".to_string(),
+                String::new(),
+                "/tmp/out.png".to_string()
+            ]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--render".to_string(),
+                "page.html".to_string(),
+                String::new()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_render_with_extra_arguments() {
+        assert_eq!(
+            parse(&[
+                "--render".to_string(),
+                "page.html".to_string(),
+                "out.png".to_string(),
                 "extra".to_string()
             ]),
             Mode::Usage

@@ -17,6 +17,11 @@ rowser-render = { path = "../rowser-render" }
 # the sample page's real text line runs shaping -> metrics -> rasterization
 # (docs/decisions.md D28/D29/D30).
 rowser-text = { path = "../rowser-text" }
+# Our own Phase 2 content crates: the display-list glue (leg 16, D35) turns
+# parsed documents + cascaded stylesheets + laid-out boxes into paint ops.
+rowser-dom = { path = "../rowser-dom" }
+rowser-css = { path = "../rowser-css" }
+rowser-layout = { path = "../rowser-layout" }
 
 [[bin]]
 name = "rowser-app"

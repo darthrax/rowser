@@ -92,4 +92,12 @@ trap 'rm -rf "$screenshot_dir"' EXIT
 cargo run --quiet -p rowser-app -- --screenshot "$screenshot_dir/shot.png"
 cmp "$screenshot_dir/shot.png" fixtures/screenshots/sample-page.png
 
+# Real-content render (leg 16, D35): the same deterministic pipeline over the
+# site-smoke box-model fixture (parse -> style -> layout -> display-list glue
+# -> rasterize), byte-compared against its committed reference. This is the
+# first gate check that real content reaches pixels end to end.
+echo "== real-content render =="
+cargo run --quiet -p rowser-app -- --render fixtures/site-smoke/styles.html "$screenshot_dir/styles.png"
+cmp "$screenshot_dir/styles.png" fixtures/screenshots/styles-page.png
+
 echo "verify: OK"

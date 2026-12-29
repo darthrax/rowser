@@ -1,0 +1,451 @@
+//! Display-list production: laid-out geometry ([rowse-layout]) becomes paint
+//! ops ([rowse_render]) — the glue between Phase 2 layout and the Phase 1
+//! paint pipeline (leg 16, docs/decisions.md D35).
+//!
+//! Paint order is document order, back-to-front: a white [`PaintOp::Clear`]
+//! (the v0 canvas default — the UA stylesheet is a recorded refinement),
+//! then per [`LaidBox`] in tree order its background fill over the border
+//! box, its solid-border strips, then its children (blocks recurse; inline
+//! groups blit glyphs). Glyph blits follow the D29/D30 contract: the
+//! destination is `floor(group_left + pen + raster_offset)` on x and
+//! `floor(baseline + raster_offset)` on y; empty bitmaps (spaces, `.notdef`)
+//! paint nothing and are skipped.
+//!
+//! Rectangles pixel-snap by flooring each edge against the layout's float
+//! geometry (D23's integer paint model): a rect covers every pixel its
+//! float edges touch, so backgrounds never leave sub-pixel seams.
+//!
+//! The font is whatever [`TextContext`] carries — the app supplies the
+//! committed fixture font (D28's hermetic policy) so rendering stays
+//! machine-independent (D24/D30); real-face matching via
+//! [`rowse_text::FontSystem`] is a recorded refinement.
+
+use std::fmt;
+
+use rowser_layout::{
+    BorderStyle, BoxStyle, LaidBox, LaidChild, LayoutResult, Length, RectF, Side, TextContext,
+};
+use rowser_render::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
+use rowser_text::{PlacedGlyph, rasterize_glyph};
+
+/// Errors from [`display_list`]: only the glyph raster seam can fail, and
+/// layout already validated the font data, face, and font size, so a
+/// failure here signals an internal inconsistency rather than bad input.
+#[derive(Debug)]
+pub(crate) enum PaintError {
+    /// Glyph rasterization rejected the font data, face index, size, or
+    /// glyph id.
+    Raster(rowser_text::RasterError),
+}
+
+impl fmt::Display for PaintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raster(err) => write!(f, "glyph rasterization failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for PaintError {}
+
+/// The v0 canvas clear color: white, filling every pixel the content does
+/// not cover (the UA stylesheet's root background is a recorded refinement).
+const CANVAS_CLEAR: Color = Color::WHITE;
+
+/// Builds the display list for a laid-out document: white clear, then the
+/// root box painted in tree order (backgrounds, solid borders, nested
+/// blocks, glyph blits).
+pub(crate) fn display_list(
+    result: &LayoutResult,
+    text: &TextContext<'_>,
+) -> Result<DisplayList, PaintError> {
+    let mut list = DisplayList::new();
+    list.push(PaintOp::Clear {
+        color: CANVAS_CLEAR,
+    });
+    paint_box(&mut list, &result.root, text)?;
+    Ok(list)
+}
+
+/// Paints one laid-out box in tree order: background, border strips, then
+/// children (blocks recurse, inline groups blit glyphs at the group's font
+/// size and ink color).
+fn paint_box(
+    list: &mut DisplayList,
+    laid: &LaidBox,
+    text: &TextContext<'_>,
+) -> Result<(), PaintError> {
+    let style = &laid.style;
+    // Background over the border box (the initial `background-clip` is
+    // `border-box`); transparent backgrounds paint nothing.
+    if style.background.a > 0 {
+        push_snapped(list, laid.border_box, style.background);
+    }
+    // Borders paint only when solid (D34: non-solid borders occupy nothing).
+    if style.border_style == BorderStyle::Solid {
+        push_borders(list, laid);
+    }
+    for child in &laid.children {
+        match child {
+            LaidChild::Block(block) => paint_box(list, block, text)?,
+            LaidChild::Inline { left, lines } => {
+                for line in lines {
+                    for placed in &line.line.glyphs {
+                        push_glyph(
+                            list,
+                            text,
+                            *left,
+                            line.baseline_y,
+                            style.font_size_px,
+                            style.color,
+                            *placed,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tiles the border ring with four [`PaintOp::FillRect`] strips (top,
+/// right, bottom, left — a deterministic order; solid borders are a single
+/// color, so corner overlap is invisible).
+fn push_borders(list: &mut DisplayList, laid: &LaidBox) {
+    let bb = laid.border_box;
+    let top = border_px(&laid.style, Side::Top);
+    let right = border_px(&laid.style, Side::Right);
+    let bottom = border_px(&laid.style, Side::Bottom);
+    let left = border_px(&laid.style, Side::Left);
+    let color = laid.style.border_color;
+    let inner_height = (bb.height - top - bottom).max(0.0);
+    push_snapped(
+        list,
+        RectF {
+            x: bb.x,
+            y: bb.y,
+            width: bb.width,
+            height: top,
+        },
+        color,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: bb.x + bb.width - right,
+            y: bb.y + top,
+            width: right,
+            height: inner_height,
+        },
+        color,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: bb.x,
+            y: bb.y + bb.height - bottom,
+            width: bb.width,
+            height: bottom,
+        },
+        color,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: bb.x,
+            y: bb.y + top,
+            width: left,
+            height: inner_height,
+        },
+        color,
+    );
+}
+
+/// Resolves one border side's paint width: px widths paint; `auto` and
+/// percentage widths are 0 in the v0 glue (layout resolves percent box
+/// values against the containing block, which the display list cannot
+/// re-derive — a recorded refinement, D35).
+fn border_px(style: &BoxStyle, side: Side) -> f32 {
+    match style.border_width.get(side) {
+        Length::Px(value) => value.max(0.0),
+        Length::Auto | Length::Percent(_) => 0.0,
+    }
+}
+
+/// Pixel-snaps a layout rectangle and pushes a [`PaintOp::FillRect`] unless
+/// it snaps to nothing (D23: the paint model is integer px).
+fn push_snapped(list: &mut DisplayList, rect: RectF, color: Color) {
+    if let Some(rect) = snapped(rect) {
+        list.push(PaintOp::FillRect { rect, color });
+    }
+}
+
+/// Converts float layout geometry to the integer paint [`Rect`]: each edge
+/// floors, so the rect covers every pixel its float edges touch (no
+/// sub-pixel seams between adjacent boxes) and degenerates to `None` when
+/// it covers nothing. Float-to-int casts saturate, so pathological
+/// geometry clamps instead of wrapping.
+fn snapped(rect: RectF) -> Option<Rect> {
+    let x = rect.x.floor();
+    let y = rect.y.floor();
+    let width = ((rect.x + rect.width).floor() - x).max(0.0);
+    let height = ((rect.y + rect.height).floor() - y).max(0.0);
+    if width == 0.0 || height == 0.0 {
+        return None;
+    }
+    Some(Rect::new(x as i32, y as i32, width as u32, height as u32))
+}
+
+/// Blits one glyph per the D29/D30 contract: destination
+/// `floor(group_left + pen_x + raster_left)` on x and
+/// `floor(baseline_y + raster_top)` on y, ink color from the containing
+/// box's `color` (coverage supplies the alpha, D30). Glyphs whose bitmap
+/// is empty (spaces, `.notdef`) paint nothing and are skipped.
+fn push_glyph(
+    list: &mut DisplayList,
+    text: &TextContext<'_>,
+    group_left: f32,
+    baseline_y: f32,
+    size_px: f32,
+    color: Color,
+    placed: PlacedGlyph,
+) -> Result<(), PaintError> {
+    let raster = rasterize_glyph(
+        text.font_data,
+        text.face_index,
+        placed.glyph.glyph_id,
+        size_px,
+    )
+    .map_err(PaintError::Raster)?;
+    if raster.width == 0 || raster.height == 0 {
+        return Ok(());
+    }
+    let bitmap = GlyphBitmap::new(raster.coverage, raster.width, raster.height)
+        .expect("rasterizer coverage length invariant");
+    let x = (group_left + placed.x_px + raster.left as f32).floor() as i32;
+    let y = (baseline_y + raster.top as f32).floor() as i32;
+    list.push(PaintOp::DrawGlyph {
+        bitmap,
+        x,
+        y,
+        color,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rowser_render::Framebuffer;
+
+    /// The committed deterministic fixture font (D28 test-font policy):
+    /// compile-time embed keeps the glue tests hermetic and
+    /// machine-independent (D30).
+    const FONT: &[u8] = include_bytes!("../../../fixtures/fonts/rowser-test.ttf");
+    /// The fixture font's face (the only face in the file).
+    const TEXT: TextContext<'_> = TextContext {
+        font_data: FONT,
+        face_index: 0,
+    };
+    /// The app's fixed viewport width (the D24 gate canvas): layout renders
+    /// at 640 px, as the site-smoke fixtures and screenshot reference do.
+    const VIEWPORT_WIDTH: f32 = 640.0;
+
+    /// Lays out `html` through the full pipeline at the fixed viewport.
+    fn layout(html: &str) -> LayoutResult {
+        rowser_layout::layout_html(html, VIEWPORT_WIDTH, &TEXT)
+            .expect("the fixture font is valid; layout must not fail")
+    }
+
+    /// Builds the display list for `html` (panics on the impossible
+    /// raster-seam failure).
+    fn list_of(html: &str) -> DisplayList {
+        display_list(&layout(html), &TEXT).expect("the fixture font must rasterize")
+    }
+
+    #[test]
+    fn should_start_with_a_white_clear() {
+        let list = list_of("<div>hi</div>");
+        assert_eq!(
+            list.ops().first(),
+            Some(&PaintOp::Clear {
+                color: Color::WHITE
+            })
+        );
+    }
+
+    #[test]
+    fn should_fill_the_border_box_with_an_opaque_background() {
+        // div: margin 20 -> border box at (20, 20); width 100 / height 40
+        // with no padding/border -> border box 100x40. The text glyph 'x'
+        // is unmapped (.notdef, empty bitmap) so no DrawGlyph op appears.
+        let list = list_of(
+            "<style>div { background: #eef; width: 100px; height: 40px; margin: 20px }</style>\
+             <div>x</div>",
+        );
+        assert_eq!(list.len(), 2, "clear + background only: {:?}", list.ops());
+        assert_eq!(
+            list.ops()[1],
+            PaintOp::FillRect {
+                rect: Rect::new(20, 20, 100, 40),
+                color: Color::new(238, 238, 255, 255),
+            }
+        );
+    }
+
+    #[test]
+    fn should_skip_transparent_and_unmapped_content() {
+        // No background declaration -> transparent initial -> no fill;
+        // "hi" maps to .notdef (empty bitmaps) -> no glyph ops.
+        let list = list_of("<div>hi</div>");
+        assert_eq!(list.len(), 1, "only the clear: {:?}", list.ops());
+    }
+
+    #[test]
+    fn should_tile_solid_borders_as_four_strips() {
+        // div: margin 20, 2px solid border, 100x40 content -> border box
+        // (20, 20, 104, 44). Strips (top, right, bottom, left):
+        // (20,20,104,2), (122,22,2,40), (20,62,104,2), (20,22,2,40).
+        let list = list_of(
+            "<style>div { border: 2px solid #333; background: #eef; width: 100px; \
+             height: 40px; margin: 20px }</style><div>x</div>",
+        );
+        assert_eq!(list.len(), 6, "clear + background + 4 strips");
+        let border = Color::new(51, 51, 51, 255);
+        let expected = [
+            Rect::new(20, 20, 104, 2), // top
+            Rect::new(122, 22, 2, 40), // right
+            Rect::new(20, 62, 104, 2), // bottom
+            Rect::new(20, 22, 2, 40),  // left
+        ];
+        assert_eq!(list.ops()[1], expected_background(20, 20, 104, 44));
+        for (op, rect) in list.ops()[2..].iter().zip(expected) {
+            assert_eq!(
+                *op,
+                PaintOp::FillRect {
+                    rect,
+                    color: border
+                }
+            );
+        }
+    }
+
+    /// The background fill of the border box at `(x, y, w, h)` in #eef.
+    fn expected_background(x: i32, y: i32, width: u32, height: u32) -> PaintOp {
+        PaintOp::FillRect {
+            rect: Rect::new(x, y, width, height),
+            color: Color::new(238, 238, 255, 255),
+        }
+    }
+
+    #[test]
+    fn should_not_paint_non_solid_borders() {
+        // Dashed borders parse to BorderStyle::None (D34): layout counts
+        // their width as 0 and the glue paints no strips.
+        let list = list_of(
+            "<style>div { border: 2px dashed red; background: #eef; width: 10px; \
+             height: 10px }</style><div>x</div>",
+        );
+        assert_eq!(
+            list.ops(),
+            &[
+                PaintOp::Clear {
+                    color: Color::WHITE
+                },
+                expected_background(0, 0, 10, 10),
+            ],
+            "no border strips for non-solid borders"
+        );
+    }
+
+    #[test]
+    fn should_blit_glyphs_at_layout_derived_positions() {
+        // p at 64 px em: baseline = 0.8 x 64 = 51.2 (fixture ascent 800 /
+        // upem 1000); advances A/B/C = 32.0/38.4/44.8 px; fixture ink at
+        // 64 px gives raster left = 3, top = -45 (pinned by the D30 sample
+        // reference). Destinations: floor(pen + 3) = 3/35/73,
+        // floor(51.2 - 45) = 6.
+        let list = list_of("<style>p { font-size: 64px; color: #5a5a5a }</style><p>ABC</p>");
+        let ink = Color::new(90, 90, 90, 255);
+        let expected = [(3, 6), (35, 6), (73, 6)];
+        assert_eq!(list.len(), 4, "clear + three glyph blits");
+        for (op, (x, y)) in list.ops()[1..].iter().zip(expected) {
+            match op {
+                PaintOp::DrawGlyph {
+                    bitmap,
+                    x: op_x,
+                    y: op_y,
+                    color,
+                } => {
+                    assert_eq!((*op_x, *op_y), (x, y));
+                    assert_eq!((bitmap.width(), bitmap.height()), (26, 45));
+                    assert_eq!(color, &ink);
+                }
+                other => panic!("expected a DrawGlyph op, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn should_paint_backgrounds_in_tree_order_before_children() {
+        // body red fills first, the nested blue div paints over it.
+        let list = list_of(
+            "<style>body { background: #f00 } div { background: #00f; width: 10px; \
+             height: 10px; margin: 5px }</style><body><div>x</div></body>",
+        );
+        assert_eq!(
+            list.ops(),
+            &[
+                PaintOp::Clear {
+                    color: Color::WHITE
+                },
+                PaintOp::FillRect {
+                    // body: margin box 20 px tall (the div's margin box).
+                    rect: Rect::new(0, 0, 640, 20),
+                    color: Color::new(255, 0, 0, 255),
+                },
+                PaintOp::FillRect {
+                    rect: Rect::new(5, 5, 10, 10),
+                    color: Color::new(0, 0, 255, 255),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn should_snap_fractional_rects_to_covered_pixels() {
+        // (0.5, 0.5, 10.5, 10.5) floors to (0, 0) and covers up to
+        // floor(11.0) -> 11x11: every touched pixel, no seams.
+        let list = list_of(
+            "<style>div { background: #00f; width: 10.5px; height: 10.5px; \
+             margin: 0.5px }</style><div>x</div>",
+        );
+        assert_eq!(
+            list.ops()[1],
+            PaintOp::FillRect {
+                rect: Rect::new(0, 0, 11, 11),
+                color: Color::new(0, 0, 255, 255),
+            }
+        );
+    }
+
+    #[test]
+    fn should_render_glyph_ink_pixels_at_derived_positions() {
+        let mut fb = Framebuffer::new(640, 360);
+        list_of("<style>p { font-size: 64px; color: #5a5a5a }</style><p>ABC</p>")
+            .rasterize(&mut fb);
+        // Interior of the 'A' (blit at (3, 6), row 1 col 1): full coverage
+        // => exact ink.
+        assert_eq!(fb.pixel(4, 7), Some(Color::new(90, 90, 90, 255)));
+        // Untouched canvas stays white.
+        assert_eq!(fb.pixel(0, 0), Some(Color::WHITE));
+        assert_eq!(fb.pixel(300, 300), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn should_be_deterministic_for_identical_input() {
+        let html = "<style>div { border: 2px solid #333; background: #eef }</style>\
+                    <div>ABC</div>";
+        assert_eq!(list_of(html).ops(), list_of(html).ops());
+    }
+}

@@ -19,8 +19,9 @@ pub(crate) const SAMPLE_HEIGHT: u32 = 360;
 
 /// The committed deterministic fixture font (D28 test-font policy):
 /// compile-time embed keeps the sample page hermetic and the screenshot
-/// reference machine-independent (D30).
-const SAMPLE_FONT: &[u8] = include_bytes!("../../../fixtures/fonts/rowser-test.ttf");
+/// reference machine-independent (D30). Shared with the real-content
+/// render path (D35), which must stay machine-independent too.
+pub(crate) const SAMPLE_FONT: &[u8] = include_bytes!("../../../fixtures/fonts/rowser-test.ttf");
 
 /// Text of the sample page's real text paragraph (the fixture maps A/B/C/ä
 /// only). It wraps to three lines in the sample line box (see the tests).
