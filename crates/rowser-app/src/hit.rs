@@ -12,11 +12,14 @@
 //! display.
 //!
 //! v0 limits (recorded refinements): focusable means a link target — an
-//! `<a>` run whose identity carries an `href` (D39); form controls join
-//! when form interaction lands. Hit-testing resolves the innermost run,
-//! and v0 identity propagation replaces an ancestor identity inside nested
-//! inline elements, so text nested inside a link (`<a href><b>x</b></a>`)
-//! carries the inner element's identity and is not a link target.
+//! `<a>` run whose identity carries an `href` (D39) — or a form control
+//! (`input`/`select`/`textarea`/`button`, leg 23). Hit-testing resolves the
+//! innermost run, and v0 identity propagation replaces an ancestor identity
+//! inside nested inline elements, so text nested inside a link
+//! (`<a href><b>x</b></a>`) carries the inner element's identity and is not
+//! a link target. The editable value/caret state and keyboard input for
+//! controls land with form interaction (a later leg); this leg makes the
+//! controls focusable.
 
 use rowser_layout::{LaidBox, LaidChild, LaidRun, LayoutResult, RectF};
 
@@ -106,11 +109,18 @@ impl FocusState {
 
 /// Whether a run is focusable in v0: a link target — an `<a>` run whose
 /// identity carries an `href` (D39: an anchor without `href` is not a link
-/// target). Form controls join when form interaction lands.
+/// target) — or a form control (leg 23: an `input`/`select`/`textarea`/
+/// `button` run, whose value text is the control's D39 geometry).
 fn is_focusable(run: &LaidRun) -> bool {
     run.identity
         .as_ref()
-        .is_some_and(|id| id.tag == "a" && id.href.is_some())
+        .is_some_and(|id| (id.tag == "a" && id.href.is_some()) || is_control_tag(&id.tag))
+}
+
+/// Whether `tag` is a form control tag (leg 23). Mirrors the layout box
+/// tree's `is_control` (a control is a single focusable run over its value).
+fn is_control_tag(tag: &str) -> bool {
+    matches!(tag, "input" | "select" | "textarea" | "button")
 }
 
 /// Whether the point `(x, y)` lies inside `rect` (half-open on the right
@@ -343,5 +353,79 @@ mod tests {
             "an href-less anchor is not focusable"
         );
         assert_eq!(focus.focused(), None);
+    }
+
+    // Leg 23 (form control widgets): form controls are focusable. Each
+    // control is a single run (D39 geometry over its value text), so the
+    // click -> focus -> ring path that links use works for controls too.
+
+    #[test]
+    fn should_focus_a_clicked_text_input() {
+        let result = layout("<body><input type=\"text\" value=\"AB\"></body>");
+        let hit = hit_test(&result, 5.0, 8.0).expect("the input's value hit");
+        assert_eq!(
+            hit.run.identity.as_ref().map(|id| id.tag.as_str()),
+            Some("input")
+        );
+        let mut focus = FocusState::new();
+        assert!(focus.click(Some(&hit)), "a text input focuses");
+        assert!(focus.focused().is_some());
+    }
+
+    #[test]
+    fn should_focus_a_clicked_checkbox_and_radio() {
+        let result = layout("<body><input type=\"checkbox\"></body>");
+        let hit = hit_test(&result, 5.0, 8.0).expect("the checkbox hit");
+        let mut focus = FocusState::new();
+        assert!(focus.click(Some(&hit)), "a checkbox focuses");
+        let result = layout("<body><input type=\"radio\" value=\"AB\"></body>");
+        let hit = hit_test(&result, 5.0, 8.0).expect("the radio hit");
+        let mut focus = FocusState::new();
+        assert!(focus.click(Some(&hit)), "a radio focuses");
+    }
+
+    #[test]
+    fn should_focus_a_clicked_select_textarea_and_button() {
+        let cases = [
+            (
+                "<body><select><option selected>AB</option></select></body>",
+                "select",
+            ),
+            ("<body><textarea>AB</textarea></body>", "textarea"),
+            ("<body><button>AB</button></body>", "button"),
+        ];
+        for (html, tag) in cases {
+            let result = layout(html);
+            let hit = hit_test(&result, 5.0, 8.0).expect("the control hit");
+            assert_eq!(
+                hit.run.identity.as_ref().map(|id| id.tag.as_str()),
+                Some(tag)
+            );
+            let mut focus = FocusState::new();
+            assert!(focus.click(Some(&hit)), "{tag} focuses");
+            assert!(focus.focused().is_some());
+        }
+    }
+
+    #[test]
+    fn should_blur_a_control_when_another_control_is_clicked() {
+        let result = layout(
+            "<body><input type=\"text\" value=\"AB\"><br><input type=\"text\" value=\"CD\"></body>",
+        );
+        let mut focus = FocusState::new();
+        // Two controls on separate lines (the <br> splits the segments).
+        let first = hit_test(&result, 5.0, 8.0).expect("the first control");
+        assert!(focus.click(Some(&first)));
+        let first_path = focus.focused().cloned();
+        let second = hit_test(&result, 5.0, 24.0).expect("the second control");
+        assert!(
+            focus.click(Some(&second)),
+            "focus moves to the second control"
+        );
+        assert_ne!(
+            focus.focused(),
+            first_path.as_ref(),
+            "the focus moved to a different control"
+        );
     }
 }

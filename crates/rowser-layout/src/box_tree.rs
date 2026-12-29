@@ -205,6 +205,19 @@ fn process_nodes(
                             // A break closes the current segment (empty
                             // segments are blank lines, D34/D39).
                             group.close_segment();
+                        } else if is_control(&element.name) {
+                            // Leg 23: a form control is a single run
+                            // carrying its value — it does not recurse
+                            // into its children (a `<select>`'s options
+                            // are not separate runs). A hidden input
+                            // (control_value None) leaves no run.
+                            if let Some(value) = control_value(element) {
+                                group.pending.push(PendingPart {
+                                    text: value,
+                                    style: style.clone(),
+                                    identity: Some(identity_for(element)),
+                                });
+                            }
                         } else {
                             let mut chain: Vec<&Element> = ancestors.to_vec();
                             chain.push(element);
@@ -243,6 +256,60 @@ fn identity_for(element: &Element) -> RunIdentity {
             None
         },
     }
+}
+
+/// Whether `tag` is a form control that becomes a single run (leg 23).
+/// Each control's run carries the control's value as its text and the
+/// control's tag as its identity, so hit-testing and focus work over the
+/// D39 fragments without the control recursing into its children.
+fn is_control(tag: &str) -> bool {
+    matches!(tag, "input" | "select" | "textarea" | "button")
+}
+
+/// The synthesized value text of a form control (leg 23): the run's text
+/// is the control's value, so it shapes and hit-tests like its label.
+/// `None` skips the control entirely (no run, no geometry, no focus): a
+/// hidden input. The value is a v0 placeholder for the control's content;
+/// the editable value/caret state and the control-box rendering land with
+/// form interaction (a later leg).
+fn control_value(element: &Element) -> Option<String> {
+    match element.name.as_str() {
+        "input" => {
+            let input_type = element.attribute("type").unwrap_or("text");
+            match input_type {
+                "hidden" => None,
+                // A checkbox/radio with no `value` attribute uses the
+                // HTML default "on".
+                "checkbox" | "radio" => Some(element.attribute("value").unwrap_or("on").to_owned()),
+                _ => Some(element.attribute("value").unwrap_or("").to_owned()),
+            }
+        }
+        "textarea" => Some(element.text_content()),
+        "select" => Some(selected_option_text(element)),
+        "button" => Some(element.text_content()),
+        _ => None,
+    }
+}
+
+/// The value a `<select>` shows (leg 23 v0): the selected option's text,
+/// or the first option's text when nothing is selected, or "" with no
+/// options.
+fn selected_option_text(select: &Element) -> String {
+    let mut options: Vec<&Element> = Vec::new();
+    for node in &select.children {
+        if let Some(element) = node.as_element()
+            && element.name == "option"
+        {
+            options.push(element);
+        }
+    }
+    let chosen = options
+        .iter()
+        .find(|option| option.attribute("selected").is_some())
+        .or_else(|| options.first());
+    chosen
+        .map(|option| option.text_content())
+        .unwrap_or_default()
 }
 
 /// One raw source part of the current inline group, before normalization
@@ -705,6 +772,154 @@ mod tests {
                 href: None
             }),
             "unknown inline tags keep their identity"
+        );
+    }
+
+    // Leg 23 (form control widgets): each form control is a single run
+    // carrying the control's value as its text and the control's tag as its
+    // identity — the geometry and focusability hit-testing needs. The
+    // control does not recurse into its children (a `<select>`'s options are
+    // not separate runs; the select shows the selected option once).
+
+    /// Builds the layout tree for `html` (helper for the control tests).
+    fn build_html(html: &str) -> LayoutBox {
+        let document = parse(html);
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        build(&document, &sheet)
+    }
+
+    #[test]
+    fn should_give_a_text_input_a_run_with_its_value() {
+        let root = build_html("<body><input type=\"text\" value=\"ada\"></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["ada"], "the input shows its value");
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "input".to_owned(),
+                href: None
+            }),
+            "the input carries its tag identity"
+        );
+    }
+
+    #[test]
+    fn should_give_a_checkbox_a_run_with_its_value() {
+        // A checkbox with no `value` attribute uses the HTML default "on".
+        let root = build_html("<body><input type=\"checkbox\"></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["on"], "the default checkbox value");
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "input".to_owned(),
+                href: None
+            })
+        );
+        // An explicit value wins.
+        let root = build_html("<body><input type=\"radio\" value=\"pro\"></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["pro"], "the radio's value attribute");
+    }
+
+    #[test]
+    fn should_skip_a_hidden_input() {
+        let root = build_html("<body><input type=\"hidden\" value=\"x\"></body>");
+        assert!(
+            root.children.is_empty(),
+            "a hidden input produces no run (no geometry, no focus)"
+        );
+    }
+
+    #[test]
+    fn should_give_a_select_the_selected_option_text() {
+        let root = build_html(
+            "<body><select><option value=\"red\">Red</option>\
+             <option value=\"green\" selected>Green</option>\
+             <option value=\"blue\">Blue</option></select></body>",
+        );
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            run_texts(runs),
+            ["Green"],
+            "the select shows the selected option once; options are not separate runs"
+        );
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "select".to_owned(),
+                href: None
+            })
+        );
+    }
+
+    #[test]
+    fn should_give_a_select_the_first_option_when_none_selected() {
+        let root =
+            build_html("<body><select><option>Red</option><option>Green</option></select></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["Red"], "the first option is the default");
+    }
+
+    #[test]
+    fn should_give_a_textarea_its_content() {
+        let root = build_html("<body><textarea>hello</textarea></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["hello"], "the textarea shows its content");
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "textarea".to_owned(),
+                href: None
+            })
+        );
+    }
+
+    #[test]
+    fn should_give_a_button_its_content() {
+        let root = build_html("<body><button type=\"submit\">Send</button></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["Send"], "the button shows its label");
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "button".to_owned(),
+                href: None
+            })
+        );
+    }
+
+    #[test]
+    fn should_keep_control_runs_inline_with_surrounding_text() {
+        // A control inside a label joins the label's inline group: the
+        // label text, the control's value, and the label's trailing text
+        // are separate runs in source order.
+        let root = build_html("<body><label><input type=\"checkbox\"> Notify me</label></body>");
+        let runs = &first_inline(&root)[0].runs;
+        // The v0 whitespace model (D39) attributes the single gap space
+        // between two parts' words to the preceding run, so the checkbox
+        // run carries the trailing gap ("on "); the fragment excludes it
+        // (whitespace extends no fragment), so hit geometry is unaffected.
+        assert_eq!(
+            run_texts(runs),
+            ["on ", "Notify me"],
+            "the checkbox value (plus its gap) and the label text are separate runs"
+        );
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "input".to_owned(),
+                href: None
+            }),
+            "the control keeps its own identity inside the label"
+        );
+        assert_eq!(
+            runs[1].identity,
+            Some(RunIdentity {
+                tag: "label".to_owned(),
+                href: None
+            }),
+            "the label text carries the label identity"
         );
     }
 }
