@@ -6,3 +6,20 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Tier-A infrastructure (docs/decisions.md D2/D7): image decoders. Feature set is
+# exactly the D7 floor (PNG/JPEG/GIF/WebP); AVIF stays tier-2 and the default
+# formats (avif/exr/tiff/rayon/...) are excluded to keep the tree lean. MIT OR
+# Apache-2.0; version pinned in Cargo.lock.
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+] }
+
+[dev-dependencies]
+# Already pinned in the workspace lock via rowser-render's PNG encoder; used only
+# to build valid PNG chunk headers for the decode bomb-guard unit test.
+crc32fast = "1.5"
