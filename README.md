@@ -46,10 +46,14 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > value), and checkbox/radio controls become toggleable with a painted
 > control box (leg 25 D43 — a click or Space toggles; a radio checks
 > itself and unchecks its same-name siblings; the box's border and checked
-> mark stand in for the control's placeholder value text), and the
+> mark stand in for the control's placeholder value text), and empty-valued
+> form controls gain intrinsic-box geometry (leg 30 D45 — an empty
+> `input`/`textarea`/`select`/`button` paints a click/focus-able control
+> box at its pen instead of leaving no run at all), and the
 > `rowser-smoke` fixture suite grows toward the ~100-site parity target
 > (legs 26–29 D44 — batches 1–4 add thirty-two common-web-shape
-> fixtures, each pinned by measured content checks), while the
+> fixtures, each pinned by measured content checks; leg 30 adds the
+> `empty-controls` box pin — forty-three fixtures), while the
 > `scripts/verify.sh`
 > Rust gate is green. This repository holds
 > the plan, the locked decisions, the
