@@ -13,6 +13,10 @@ workspace = true
 winit = { version = "0.30", features = ["x11", "wayland"] }
 # Our own render crate (Tier C paint + CPU rasterizer + PNG screenshot output).
 rowser-render = { path = "../rowser-render" }
+# Our own text crate (Tier C layout over Tier-A fontdb/shaper/rasterizer):
+# the sample page's real text line runs shaping -> metrics -> rasterization
+# (docs/decisions.md D28/D29/D30).
+rowser-text = { path = "../rowser-text" }
 
 [[bin]]
 name = "rowser-app"

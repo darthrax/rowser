@@ -14,6 +14,6 @@ pub mod raster;
 pub mod screenshot;
 
 pub use gpu::{GpuBackend, GpuError, GpuRenderer, TextureDims};
-pub use paint::{Color, DisplayList, PaintOp, Rect};
+pub use paint::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
 pub use raster::Framebuffer;
 pub use screenshot::{PngError, encode_png};

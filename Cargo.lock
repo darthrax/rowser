@@ -1499,6 +1499,7 @@ name = "rowser-app"
 version = "0.1.0"
 dependencies = [
  "rowser-render",
+ "rowser-text",
  "winit",
 ]
 
