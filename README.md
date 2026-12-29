@@ -5,11 +5,12 @@ no Chromium, no system WebView. The engine core (HTML/CSS/DOM/layout/style/event
 renderer/shell) is our code; only non-engine infrastructure may be crates.
 
 > **Status: development in progress.** The Relay chain is dispatched and active (approved
-> 2026-12-29); the Cargo workspace is bootstrapped, `rowser-app` opens an empty winit window
-> (headless-safe), the Phase 1 render core is landing (paint display list + CPU rasterizer,
-> headless screenshot pipeline, image decode/resize/cache in `rowser-image`), the
-> `scripts/verify.sh` Rust gate is green, and the `rowser-smoke` site-smoke harness runs a local
-> fixture suite through the gate. This repository holds the plan, the locked decisions, the
+> 2026-12-29); the Cargo workspace is bootstrapped, `rowser-app` presents the placeholder page in
+> a winit window through the wgpu backend — falling back to an empty window when no usable GPU
+> exists (headless-safe), the Phase 1 render core is landing (paint display list + CPU rasterizer,
+> headless screenshot pipeline, image decode/resize/cache in `rowser-image`, wgpu windowed
+> presentation), the `scripts/verify.sh` Rust gate is green, and the `rowser-smoke` site-smoke
+> harness runs a local fixture suite through the gate. This repository holds the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
 
