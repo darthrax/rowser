@@ -38,7 +38,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > prerequisite for link hit-testing, pixels unchanged), and
 > `rowser-app` turns windowed clicks into interaction over that geometry
 > (leg 21 D40 — pure hit-testing + focus state, a painted focus ring on
-> the focused link, default pixels unchanged), while the
+> the focused link, default pixels unchanged), and form controls become
+> focusable single runs over their value (leg 23 D41 — a windowed click
+> focuses `input`/`select`/`textarea`/`button`; the editable value/caret
+> state and keyboard input land next), while the
 > `scripts/verify.sh` Rust gate is green. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
