@@ -9,8 +9,9 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > a winit window through the wgpu backend — falling back to an empty window when no usable GPU
 > exists (headless-safe), the Phase 1 render core is landing (paint display list + CPU rasterizer,
 > headless screenshot pipeline, image decode/resize/cache in `rowser-image`, wgpu windowed
-> presentation, font discovery + CSS-like matching, text shaping, and glyph rasterization in
-> `rowser-text`), the
+> presentation, font discovery + CSS-like matching, text shaping, glyph rasterization, and font
+> metrics in `rowser-text`; the screenshot reference now renders real fixture-font text through the
+> shaping → metrics → rasterization → blit pipeline), the
 > `scripts/verify.sh` Rust gate is green, and the `rowser-smoke` site-smoke
 > harness runs a local fixture suite through the gate. This repository holds the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
