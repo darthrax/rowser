@@ -44,8 +44,9 @@ a Relay leg — the packet's `charter.md` and `status.md`.
 
 Develop test-first with atomic commits on short-lived feature branches; land by fast-forward merge.
 Full rules in [CONTRIBUTING.md](CONTRIBUTING.md). In short: TDD red→green→refactor; one concern per
-commit (Conventional Commits); branch `feat/<slug>` or `leg/<n>-<slug>`; `./scripts/verify.sh` green
-before every commit/merge; CI re-runs the gate on `main` and PRs. No force-push to `main`.
+commit (Conventional Commits); branch `feat/<slug>` or `leg/<n>-<slug>`; `./scripts/verify.sh` is the
+single authoritative gate and must pass **locally** before every commit/merge — fix failures locally
+first. CI is manual-only (`workflow_dispatch`) and never runs automatically. No force-push to `main`.
 
 ## Build, test, benchmark
 

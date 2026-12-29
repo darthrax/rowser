@@ -9,8 +9,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > Relay packet for fully-automated development on the local `5060TI/Qwen4-35B-A3B` model.
 
 **Repository:** <https://github.com/darthrax/rowser> (public). Developed test-first with atomic
-commits on feature branches; CI runs `./scripts/verify.sh` on `main` and PRs
-([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow rules: [CONTRIBUTING.md](CONTRIBUTING.md).
+commits on feature branches; `./scripts/verify.sh` is the single authoritative gate and must pass
+**locally** before every commit/merge. CI is manual-only (`workflow_dispatch`) and never runs
+automatically ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow rules:
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## TL;DR
 

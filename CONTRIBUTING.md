@@ -24,16 +24,19 @@ free of network/FS/IO. Cover happy path, edge cases, and error paths.
 
 - Work on a short-lived branch per slice: `feat/<slug>` or, for Relay legs, `leg/<n>-<slug>`.
 - Branch off the latest `main`; keep it small enough to review in one sitting.
-- Land by **fast-forward merge** into `main` once the gate is green, then delete the branch. For
-  human contributions, open a pull request instead and require CI green before merge.
+- Land by **fast-forward merge** into `main` once the local gate is green, then delete the branch. For
+  human contributions, open a pull request and require the local gate green before merge (CI is
+  optional/manual).
 - No force-push to `main`; no rewriting published history.
 
 ## Quality gate (required, single source of truth)
 
-`./scripts/verify.sh` must pass before every commit and merge. It runs formatting, clippy with
-`-D warnings`, tests, build, and smoke checks, and grows as the workspace grows. **Never weaken or
-bypass it to make a change pass.** CI (`.github/workflows/ci.yml`) re-runs it on `main` and PRs as a
-safety net.
+`./scripts/verify.sh` is the **single authoritative gate** and must pass **locally** before every
+commit and merge. It runs formatting, clippy with `-D warnings`, tests, build, and smoke checks, and
+grows as the workspace grows. **Never weaken or bypass it to make a change pass.** If it fails, fix it
+locally first, then merge. CI (`.github/workflows/ci.yml`) is **manual-only** (`workflow_dispatch`) so
+it never spends GitHub Actions minutes automatically; trigger it by hand only for an independent
+re-check (release, or after changing the gate).
 
 ## Rust quality bar
 

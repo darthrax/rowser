@@ -1,9 +1,10 @@
 name: ci
 
+# Local-first policy: ./scripts/verify.sh is the single authoritative gate and must pass LOCALLY
+# before any commit/merge. This workflow is manual-only (workflow_dispatch) so it never spends
+# GitHub Actions minutes automatically. Trigger it by hand only when you want an independent
+# re-check (e.g. before a release or after changing the gate itself).
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
