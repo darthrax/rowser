@@ -16,6 +16,9 @@
 //! - [`raster`]: glyph rasterization on top of the Tier-A `ab_glyph` crate
 //!   (already in the locked tree via winit): em-size input, 8-bit coverage
 //!   bitmaps, and placement offsets from the pen origin (D29).
+//! - [`metrics`]: face font metrics (units per em, ascent/descent, line gap)
+//!   in font units, the input layout needs to convert font-unit advances to
+//!   pixels and size line boxes (D30).
 //!
 //! Bidi and line breaking land in later legs.
 //! This crate does **not** render text into the page; the byte-compared
@@ -25,11 +28,13 @@
 //! (D2 tiers, D6 text, D27 font discovery/matching).
 
 mod matching;
+mod metrics;
 mod raster;
 mod shaping;
 mod system;
 
 pub use matching::{FaceDescriptor, FontRequest};
+pub use metrics::{FontMetrics, MetricsError, font_metrics};
 pub use raster::{RasterError, RasterizedGlyph, rasterize_glyph};
 pub use shaping::{ShapeError, ShapedGlyph, TextDirection, shape};
 pub use system::{FaceId, FontMatch, FontSystem};

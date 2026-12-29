@@ -12,6 +12,7 @@ use std::fmt;
 use fontdb::Database;
 
 use crate::matching::{FaceDescriptor, FontRequest, select};
+use crate::metrics::{FontMetrics, font_metrics};
 
 /// Opaque handle to one face inside a [`FontSystem`].
 ///
@@ -134,6 +135,18 @@ impl FontSystem {
     pub fn face_data(&self, face: FaceId) -> Option<(Vec<u8>, u32)> {
         self.db
             .with_face_data(face.0, |data, face_index| (data.to_vec(), face_index))
+    }
+
+    /// Returns the font metrics of `face` in font units (D30), or `None`
+    /// when the face is unknown to this system, its source can no longer be
+    /// read, or its metrics are unusable.
+    ///
+    /// Delegates to [`crate::font_metrics`] over [`FontSystem::face_data`];
+    /// layout uses it to convert font-unit advances to pixels (D28) and to
+    /// size line boxes.
+    pub fn face_metrics(&self, face: FaceId) -> Option<FontMetrics> {
+        let (data, face_index) = self.face_data(face)?;
+        font_metrics(&data, face_index).ok()
     }
 
     /// Single-pass snapshot of `(ids, descriptors)` in registration order.
