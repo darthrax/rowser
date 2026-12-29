@@ -72,4 +72,14 @@ else
   echo "windowed smoke: SKIPPED (xvfb-run not available)" >&2
 fi
 
+# Site-smoke harness: every local fixture slot runs the app through its
+# bounded lifecycle; the harness must exit 0 (all fixtures passed).
+# Under Xvfb like the windowed smoke (the app opens a window per fixture).
+echo "== site-smoke =="
+if command -v xvfb-run >/dev/null 2>&1; then
+  xvfb-run -a cargo run --quiet -p rowser-smoke -- --exit-after 300
+else
+  echo "site-smoke: SKIPPED (xvfb-run not available)" >&2
+fi
+
 echo "verify: OK"
