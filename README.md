@@ -43,8 +43,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > focuses `input`/`select`/`textarea`/`button`), and focused text controls
 > become editable (leg 24 D42 — typing, Backspace/Delete, and caret moves
 > into a focused text `input`/`textarea` re-layout the page over the edited
-> value; the caret is state-only for now and control-box rendering lands
-> next), while the
+> value), and checkbox/radio controls become toggleable with a painted
+> control box (leg 25 D43 — a click or Space toggles; a radio checks
+> itself and unchecks its same-name siblings; the box's border and checked
+> mark stand in for the control's placeholder value text), while the
 > `scripts/verify.sh` Rust gate is green. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
