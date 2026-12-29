@@ -19,7 +19,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > DOM, and resolves the cascade (v0, pinned over the fixture stylesheets),
 > `rowser-layout` builds the box tree from DOM + cascade and lays out the
 > CSS box model with block/inline flow (v0, pinned over the fixture pages;
-> flex/grid/position follow),
+> flex/grid/position follow), and `rowser-app` renders real HTML files
+> headlessly through the full pipeline (`--render <html> <png>`: parse →
+> style → layout → display-list glue → rasterize, leg 16 D35), gated by a
+> second byte-compared reference over the box-model fixture,
 > the `scripts/verify.sh` Rust gate is green, and the `rowser-smoke`
 > site-smoke harness runs a local fixture suite through the gate. This repository holds the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
