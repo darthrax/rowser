@@ -6,7 +6,8 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 
 > **Status: development in progress.** The Relay chain is dispatched and active (approved
 > 2026-12-29); the Cargo workspace is bootstrapped, `rowser-app` opens an empty winit window
-> (headless-safe), and the `scripts/verify.sh` Rust gate is green. This repository holds the plan,
+> (headless-safe), the `scripts/verify.sh` Rust gate is green, and the `rowser-smoke`
+> site-smoke harness runs a local fixture suite through the gate. This repository holds the plan,
 > the locked decisions, the feature tiers, the roadmap, a benchmark harness, and the Relay packet
 > at `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
 
@@ -43,6 +44,8 @@ automatically ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow r
 cargo run -p rowser-app             # empty window (needs a display; Xvfb is fine)
 cargo run -p rowser-app -- --smoke  # headless smoke check
 cargo run -p rowser-app -- --exit-after 1000  # bounded window run (CI/headless)
+cargo run -p rowser-smoke -- --list # list the site-smoke fixture suite
+cargo run -p rowser-smoke -- --exit-after 300 # run the site-smoke suite (needs a display)
 ```
 
 ## Read next

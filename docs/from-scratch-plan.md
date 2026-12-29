@@ -91,6 +91,7 @@ dependency policy in [decisions.md](decisions.md) defines three tiers:
 | `rowser-media` | audio/video elements, decoders, captions | A (cpal/symphonia/decoders) + our elements |
 | `rowser-ui` | tabs, omnibox, panels, context menus, settings | ours (egui or winit-drawn) |
 | `rowser-shell` | browser behavior: navigation, history, downloads, sessions, permissions | ours |
+| `rowser-smoke` | site-smoke harness: fixture suite, runner, reporting (test infrastructure) | ours (Tier C tooling) |
 
 ### Cross-platform / cross-arch strategy
 
@@ -181,8 +182,8 @@ Each phase ends only when `scripts/verify.sh` is green **and** the phase's accep
 - [x] Human replies **"Approve and dispatch"** to the drafted packet (this plan + decisions) — done 2026-12-29.
 - [x] [decisions.md](decisions.md) locked (defaults for every ambiguity).
 - [x] `scripts/verify.sh` exists and is the arbiter (fmt, clippy `-D warnings`, tests, build, smoke) — Rust steps wired in leg 1.
-- [ ] Site-smoke harness + pinned WPT-subset harness exist with local fixtures.
-- [ ] CI/matrix defined for tier-1 targets; headless screenshot diffing works.
+- [ ] Site-smoke harness + pinned WPT-subset harness exist with local fixtures — site-smoke harness landed in leg 3 (lifecycle semantics, D21/D22); WPT subset deferred until the engine exists (D22).
+- [ ] CI/matrix defined for tier-1 targets; headless screenshot diffing works — deferred (D21): screenshot diffing needs the Phase 1 render core; the tier-1 matrix stub belongs to Phase 6.
 - [x] Git repo initialized; `.gitignore` excludes `.pi-web/relays/`, `target/`, generated media.
 - [x] Relay packet drafted (done) with status `Draft — awaiting approval; not dispatched` — since dispatched and `Active`.
 - [x] Stall/review/budget policy recorded in the packet.
