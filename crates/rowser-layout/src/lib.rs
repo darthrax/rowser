@@ -6,7 +6,8 @@
 //! [`rowser_css`] stylesheet into positioned geometry — the first stage of
 //! display-list production from real content. The pipeline is
 //! [`box_tree::build`] (DOM + cascade → box tree: tag-default display, v0
-//! inheritance, anonymous inline groups, `<br>` segments, `display: none`
+//! inheritance, styled inline runs with interaction identity (D39), `<br>`
+//! segments, `display: none`
 //! pruning, whitespace normalization) followed by [`layout::layout`] (CSS
 //! box model, block-in-block static flow, `width: auto` fill, auto height
 //! fitting content, and inline text flowed through [`rowser_text::
@@ -29,9 +30,10 @@ mod layout;
 mod style;
 mod values;
 
-pub use box_tree::{BoxChild, LayoutBox, build};
+pub use box_tree::{BoxChild, InlineRun, InlineSegment, LayoutBox, RunIdentity, build};
 pub use layout::{
-    LaidBox, LaidChild, LaidLine, LayoutError, LayoutResult, RectF, TextContext, layout,
+    LaidBox, LaidChild, LaidInline, LaidLine, LaidRun, LaidSegment, LayoutError, LayoutResult,
+    RectF, TextContext, layout,
 };
 pub use style::{BoxStyle, Display, FontWeight, compute_style, default_display};
 pub use values::{

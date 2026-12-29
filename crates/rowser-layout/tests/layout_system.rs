@@ -69,10 +69,14 @@ fn block_children(laid: &LaidBox) -> Vec<&LaidBox> {
         .collect()
 }
 
-/// The first inline child's line boxes.
-fn inline_lines(laid: &LaidBox) -> &[LaidLine] {
+/// The first inline child's line boxes across its segments (D39).
+fn inline_lines(laid: &LaidBox) -> Vec<&LaidLine> {
     match &laid.children[0] {
-        LaidChild::Inline { lines, .. } => lines,
+        LaidChild::Inline(inline) => inline
+            .segments
+            .iter()
+            .flat_map(|segment| segment.lines.iter())
+            .collect(),
         other => panic!("expected inline content, found {other:?}"),
     }
 }

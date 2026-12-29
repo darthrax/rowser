@@ -88,18 +88,20 @@ fn paint_box(
     for child in &laid.children {
         match child {
             LaidChild::Block(block) => paint_box(list, block, text)?,
-            LaidChild::Inline { left, lines } => {
-                for line in lines {
-                    for placed in &line.line.glyphs {
-                        push_glyph(
-                            list,
-                            text,
-                            *left,
-                            line.baseline_y,
-                            style.font_size_px,
-                            style.color,
-                            *placed,
-                        )?;
+            LaidChild::Inline(inline) => {
+                for segment in &inline.segments {
+                    for line in &segment.lines {
+                        for placed in &line.line.glyphs {
+                            push_glyph(
+                                list,
+                                text,
+                                inline.left,
+                                line.baseline_y,
+                                style.font_size_px,
+                                style.color,
+                                *placed,
+                            )?;
+                        }
                     }
                 }
             }

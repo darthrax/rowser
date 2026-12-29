@@ -14,6 +14,15 @@
 //! segments become blank lines. Zero/negative content widths and font sizes
 //! skip text layout (the guards [`layout_lines`] would reject).
 //!
+//! Inline run geometry (D39): each segment's runs are concatenated (the
+//! box tree guarantees the concatenation is the segment's normalized text)
+//! and shaped at the containing block's font size; shaped glyphs are then
+//! attributed back to runs by cluster containment (full-text byte offsets,
+//! D31), producing one absolute hit [`RectF`] fragment per run per line it
+//! touches (non-whitespace glyphs only). Per-inline *styling* at
+//! shaping/paint time (different font sizes/colors per run) is a recorded
+//! refinement; v0 shapes each segment at the block's font size (D39).
+//!
 //! All geometry is float px, screen y-down; [`LaidLine::baseline_y`] is
 //! absolute, and [`LaidChild::Inline`]'s glyph x positions are relative to
 //! its `left` edge (the containing box's content left), so display-list
@@ -25,7 +34,7 @@ use rowser_css::Stylesheet;
 use rowser_dom::Document;
 use rowser_text::{LineBox, TextDirection, font_metrics, layout_lines};
 
-use crate::box_tree::{BoxChild, LayoutBox, build};
+use crate::box_tree::{BoxChild, LayoutBox, RunIdentity, build};
 use crate::style::BoxStyle;
 use crate::values::{BorderStyle, Length, Side};
 
@@ -90,14 +99,45 @@ pub struct LaidLine {
 pub enum LaidChild {
     /// A nested laid-out block box.
     Block(LaidBox),
-    /// A group of inline content: its left edge (the containing box's
-    /// content left) plus its line boxes, in order.
-    Inline {
-        /// The content-box left edge the glyphs' `x_px` are relative to.
-        left: f32,
-        /// The group's line boxes (blank `<br>` lines included), in order.
-        lines: Vec<LaidLine>,
-    },
+    /// A group of inline content with per-run hit geometry (D39).
+    Inline(LaidInline),
+}
+
+/// A laid-out inline group: its left edge plus its `<br>`-delimited
+/// segments (D39).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaidInline {
+    /// The content-box left edge the glyphs' `x_px` are relative to.
+    pub left: f32,
+    /// The group's segments, in source order.
+    pub segments: Vec<LaidSegment>,
+}
+
+/// One laid-out `<br>`-delimited segment of inline content (D39).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaidSegment {
+    /// The segment's line boxes (an empty segment is one blank line), in
+    /// order.
+    pub lines: Vec<LaidLine>,
+    /// The segment's runs with hit geometry, in source order (empty for a
+    /// blank segment).
+    pub runs: Vec<LaidRun>,
+}
+
+/// One laid-out inline run: its text, style, and identity from the box
+/// tree plus its hit fragments (D39).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaidRun {
+    /// The run's normalized text (as grouped by [`crate::box_tree`]).
+    pub text: String,
+    /// The owning element's computed style.
+    pub style: BoxStyle,
+    /// The interaction identity (None for bare text).
+    pub identity: Option<RunIdentity>,
+    /// Hit rectangles, one per line the run touches (absolute px, screen
+    /// y-down; the font's content area: ascent above and descent below the
+    /// baseline, D39).
+    pub fragments: Vec<RectF>,
 }
 
 /// A laid-out box: computed style plus absolute border-box geometry plus
@@ -166,8 +206,13 @@ impl Containing {
 struct TextLayout<'a> {
     font_data: &'a [u8],
     face_index: u32,
+    /// Font units per em (the advance-conversion denominator, D30).
+    units_per_em: f32,
     /// Ascent above the baseline per em.
     ascent_per_em: f32,
+    /// Em height (`ascent - descent`) per em: the font's content area
+    /// (D39's hit fragments use it).
+    em_height_per_em: f32,
     /// Line height (`ascent - descent + line_gap`) per em.
     line_height_per_em: f32,
 }
@@ -179,7 +224,9 @@ impl<'a> TextLayout<'a> {
         Ok(Self {
             font_data: text.font_data,
             face_index: text.face_index,
+            units_per_em: metrics.units_per_em,
             ascent_per_em: metrics.ascent / metrics.units_per_em,
+            em_height_per_em: metrics.height() / metrics.units_per_em,
             line_height_per_em: metrics.height() / metrics.units_per_em,
         })
     }
@@ -267,48 +314,99 @@ fn layout_box(
     let child_containing = Containing::new(content_width, content_x);
     let text_fits = style.font_size_px.is_finite() && style.font_size_px > 0.0;
     let width_fits = content_width.is_finite() && content_width > 0.0;
+    let ascent_px = text.ascent_per_em * style.font_size_px;
     let mut children = Vec::with_capacity(b.children.len());
     for child in &b.children {
         match child {
             BoxChild::Inline(segments) => {
-                let mut lines = Vec::new();
+                let mut laid_segments = Vec::with_capacity(segments.len());
                 for segment in segments {
-                    if segment.is_empty() {
+                    if segment.runs.is_empty() {
                         // A `<br>`-closed empty segment: one blank line at
-                        // the block's font metrics (D34).
-                        lines.push(LaidLine {
-                            baseline_y: cursor + text.ascent_per_em * style.font_size_px,
+                        // the block's font metrics (D34/D39).
+                        let blank = LaidLine {
+                            baseline_y: cursor + ascent_px,
                             line: LineBox {
                                 glyphs: Vec::new(),
                                 width_px: 0.0,
                             },
-                        });
+                        };
                         cursor += text.line_height_per_em * style.font_size_px;
-                    } else if text_fits && width_fits {
-                        let paragraph = layout_lines(
-                            text.font_data,
-                            text.face_index,
-                            segment,
-                            TextDirection::LeftToRight,
-                            style.font_size_px,
-                            content_width,
-                        )
-                        .map_err(LayoutError::Text)?;
-                        for line in paragraph.lines {
-                            lines.push(LaidLine {
-                                baseline_y: cursor + text.ascent_per_em * style.font_size_px,
-                                line,
-                            });
-                            cursor += paragraph.line_height_px;
-                        }
+                        laid_segments.push(LaidSegment {
+                            lines: vec![blank],
+                            runs: Vec::new(),
+                        });
+                        continue;
                     }
-                    // Otherwise (zero width or font size): the segment
-                    // contributes no lines — the v0 guard (D34).
+                    if !(text_fits && width_fits) {
+                        // Otherwise (zero width or font size): the segment
+                        // contributes no lines — the v0 guard (D34).
+                        laid_segments.push(LaidSegment {
+                            lines: Vec::new(),
+                            runs: Vec::new(),
+                        });
+                        continue;
+                    }
+                    // D39: the runs' texts concatenate to the segment's
+                    // normalized text (the box tree's guarantee); shape at
+                    // the block's font size and attribute glyphs back to
+                    // runs by cluster containment.
+                    let joined: String = segment.runs.iter().map(|run| run.text.as_str()).collect();
+                    let mut ranges = Vec::with_capacity(segment.runs.len());
+                    let mut offset = 0usize;
+                    for run in &segment.runs {
+                        ranges.push(offset..offset + run.text.len());
+                        offset += run.text.len();
+                    }
+                    let paragraph = layout_lines(
+                        text.font_data,
+                        text.face_index,
+                        &joined,
+                        TextDirection::LeftToRight,
+                        style.font_size_px,
+                        content_width,
+                    )
+                    .map_err(LayoutError::Text)?;
+                    let mut laid_runs: Vec<LaidRun> = segment
+                        .runs
+                        .iter()
+                        .map(|run| LaidRun {
+                            text: run.text.clone(),
+                            style: run.style.clone(),
+                            identity: run.identity.clone(),
+                            fragments: Vec::new(),
+                        })
+                        .collect();
+                    let mut lines = Vec::with_capacity(paragraph.lines.len());
+                    for line in paragraph.lines {
+                        let baseline_y = cursor + ascent_px;
+                        for (run_index, range) in ranges.iter().enumerate() {
+                            if let Some(fragment) = run_fragment(
+                                &line,
+                                &joined,
+                                range.clone(),
+                                content_x,
+                                baseline_y,
+                                ascent_px,
+                                text.em_height_per_em * style.font_size_px,
+                                style.font_size_px,
+                                text.units_per_em,
+                            ) {
+                                laid_runs[run_index].fragments.push(fragment);
+                            }
+                        }
+                        cursor += paragraph.line_height_px;
+                        lines.push(LaidLine { baseline_y, line });
+                    }
+                    laid_segments.push(LaidSegment {
+                        lines,
+                        runs: laid_runs,
+                    });
                 }
-                children.push(LaidChild::Inline {
+                children.push(LaidChild::Inline(LaidInline {
                     left: content_x,
-                    lines,
-                });
+                    segments: laid_segments,
+                }));
             }
             BoxChild::Block(child_box) => {
                 let (laid, margin_box_height) =
@@ -342,6 +440,50 @@ fn layout_box(
     Ok((laid, margin_top + border_box_height + margin_bottom))
 }
 
+/// One run's hit fragment on a laid line (D39): the absolute rectangle
+/// spanning the run's non-whitespace glyphs on the line — from the leftmost
+/// glyph's pen to the rightmost glyph's advance point, over the font's
+/// content area (ascent above, descent below the baseline). Returns None
+/// when the run has no non-whitespace glyph on the line.
+#[allow(clippy::too_many_arguments)]
+fn run_fragment(
+    line: &LineBox,
+    joined: &str,
+    range: std::ops::Range<usize>,
+    content_x: f32,
+    baseline_y: f32,
+    ascent_px: f32,
+    em_height_px: f32,
+    size_px: f32,
+    units_per_em: f32,
+) -> Option<RectF> {
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    for placed in &line.glyphs {
+        let cluster = placed.glyph.cluster as usize;
+        if !range.contains(&cluster) {
+            continue;
+        }
+        // Whitespace glyphs (attributed gap spaces) do not extend the
+        // fragment: the hit region covers the run's ink, not its gaps.
+        if joined[cluster..].starts_with(char::is_whitespace) {
+            continue;
+        }
+        left = left.min(placed.x_px);
+        let advance = placed.glyph.x_advance as f32 * size_px / units_per_em;
+        right = right.max(placed.x_px + advance);
+    }
+    if left.is_infinite() {
+        return None;
+    }
+    Some(RectF {
+        x: content_x + left,
+        y: baseline_y - ascent_px,
+        width: right - left,
+        height: em_height_px,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +515,32 @@ mod tests {
     fn ascent(size_px: f32) -> f32 {
         let metrics = font_metrics(FONT, 0).unwrap();
         metrics.ascent * size_px / metrics.units_per_em
+    }
+
+    /// The fixture font's em height (ascent - descent) in px at `size_px`
+    /// (D39's hit-fragment height).
+    fn em_height(size_px: f32) -> f32 {
+        let metrics = font_metrics(FONT, 0).unwrap();
+        metrics.height() * size_px / metrics.units_per_em
+    }
+
+    /// The first block child's laid inline group (panicking otherwise).
+    fn inline_of(root: &LayoutResult) -> &LaidInline {
+        let LaidChild::Block(block) = &root.root.children[0] else {
+            panic!("expected a block child");
+        };
+        match &block.children[0] {
+            LaidChild::Inline(inline) => inline,
+            other => panic!("expected inline content, found {other:?}"),
+        }
+    }
+
+    /// Asserts two floats agree within the f32 accumulation tolerance.
+    fn assert_close(actual: f32, expected: f32, what: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "{what}: {actual} vs {expected}"
+        );
     }
 
     #[test]
@@ -421,10 +589,11 @@ mod tests {
             "content + padding + border"
         );
         assert_eq!(div.border_box.height, 20.0 + 4.0 + line_height(16.0));
-        let LaidChild::Inline { left, .. } = &div.children[0] else {
-            panic!("expected inline content");
-        };
-        assert_eq!(*left, 12.0, "content left = border box + border + padding");
+        assert_eq!(
+            inline_of(&result).left,
+            12.0,
+            "content left = border box + border + padding"
+        );
     }
 
     #[test]
@@ -450,15 +619,11 @@ mod tests {
     #[test]
     fn should_flow_inline_text_into_line_boxes() {
         let result = layout_html("<body><div>ABC</div></body>", 640.0).unwrap();
-        let LaidChild::Block(div) = &result.root.children[0] else {
-            panic!("expected a block child");
-        };
-        let LaidChild::Inline { left, lines } = &div.children[0] else {
-            panic!("expected inline content");
-        };
-        assert_eq!(*left, 0.0);
-        assert_eq!(lines.len(), 1, "ABC fits on one line");
-        let line = &lines[0];
+        let inline = inline_of(&result);
+        assert_eq!(inline.segments.len(), 1);
+        let segment = &inline.segments[0];
+        assert_eq!(segment.lines.len(), 1, "ABC fits on one line");
+        let line = &segment.lines[0];
         assert_eq!(
             line.baseline_y,
             ascent(16.0),
@@ -466,6 +631,126 @@ mod tests {
         );
         assert!(!line.line.glyphs.is_empty());
         assert!(line.line.width_px > 0.0);
+        // D39: the bare text is one run with no identity and one fragment
+        // spanning its glyphs.
+        assert_eq!(segment.runs.len(), 1);
+        assert_eq!(segment.runs[0].text, "ABC");
+        assert!(segment.runs[0].identity.is_none());
+        assert_eq!(segment.runs[0].fragments.len(), 1);
+        let fragment = &segment.runs[0].fragments[0];
+        assert_eq!(fragment.x, 0.0);
+        assert_eq!(fragment.y, line.baseline_y - ascent(16.0));
+        assert_eq!(fragment.height, em_height(16.0));
+        assert!(fragment.width > 0.0);
+    }
+
+    #[test]
+    fn should_attribute_glyphs_to_inline_runs() {
+        // 16 px em (k = 0.016: A=8.0, B=9.6, space .notdef=4.8). "AB AB"
+        // on one line: A@0 B@8 sp@17.6 A@22.4 B@30.4. Runs "AB " [0,3)
+        // and "AB" [3,5); the gap space (cluster 2) is whitespace and
+        // extends no fragment.
+        let result = layout_html("<body><div>AB <span>AB</span></div></body>", 640.0).unwrap();
+        let segment = &inline_of(&result).segments[0];
+        let runs = &segment.runs;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "AB ");
+        assert_eq!(runs[1].text, "AB");
+        assert_eq!(runs[0].fragments.len(), 1);
+        assert_eq!(runs[1].fragments.len(), 1);
+        assert_close(runs[0].fragments[0].x, 0.0, "first run left");
+        assert_close(runs[0].fragments[0].width, 17.6, "first run spans A+B");
+        assert_close(
+            runs[1].fragments[0].x,
+            22.4,
+            "second run starts after the gap",
+        );
+        assert_close(runs[1].fragments[0].width, 17.6, "second run spans A+B");
+        // Both fragments sit on the same line's content area.
+        assert_eq!(
+            runs[0].fragments[0].y, runs[1].fragments[0].y,
+            "same line, same content area"
+        );
+    }
+
+    #[test]
+    fn should_produce_one_fragment_per_line_for_a_wrapped_run() {
+        // Width 40 px: "AB " + the span's first "AB" fit line 1 (17.6 +
+        // 4.8 + 17.6 = 40.0 in f32, pinned by probe); the span's second
+        // "AB" takes line 2 — the span's run touches both lines.
+        let result = layout_html(
+            "<body><style>div { width: 40px }</style>\
+             <div>AB <span>AB AB</span></div></body>",
+            640.0,
+        )
+        .unwrap();
+        let segment = &inline_of(&result).segments[0];
+        assert_eq!(
+            segment.lines.len(),
+            2,
+            "two words fit line 1, the third wraps"
+        );
+        assert_eq!(
+            segment.runs[0].fragments.len(),
+            1,
+            "the first run stays on line 1"
+        );
+        assert_eq!(
+            segment.runs[1].fragments.len(),
+            2,
+            "the span's run touches lines 1 and 2"
+        );
+        // The line-1 span fragment starts after the first word + gap; the
+        // line-2 fragment starts at the content left.
+        assert_close(segment.runs[1].fragments[0].x, 22.4, "line-1 span fragment");
+        assert_close(segment.runs[1].fragments[1].x, 0.0, "line-2 span fragment");
+        // Fragments stack with the lines: fragment y follows the baseline.
+        let y0 = segment.runs[1].fragments[0].y;
+        let y1 = segment.runs[1].fragments[1].y;
+        assert_close(y1 - y0, line_height(16.0), "fragments stack by line height");
+    }
+
+    #[test]
+    fn should_capture_link_geometry_for_hit_testing() {
+        // The links fixture's shape in miniature: an anchor's run carries
+        // its identity and a fragment spanning its text.
+        let result = layout_html(
+            "<body><ul><li><a href=\"basic.html\">Basic page</a></li></ul></body>",
+            640.0,
+        )
+        .unwrap();
+        // body → ul (block) → li (block) → the anchor's inline run.
+        let LaidChild::Block(ul) = &result.root.children[0] else {
+            panic!("expected the ul block");
+        };
+        let LaidChild::Block(li) = &ul.children[0] else {
+            panic!("expected the li block");
+        };
+        let LaidChild::Inline(inline) = &li.children[0] else {
+            panic!("expected inline content in the li");
+        };
+        let run = &inline.segments[0].runs[0];
+        assert_eq!(run.text, "Basic page");
+        assert_eq!(
+            run.identity,
+            Some(RunIdentity {
+                tag: "a".to_owned(),
+                href: Some("basic.html".to_owned())
+            })
+        );
+        assert_eq!(run.fragments.len(), 1, "short text stays on one line");
+        assert_eq!(run.fragments[0].x, 0.0);
+        assert!(run.fragments[0].width > 0.0);
+    }
+
+    #[test]
+    fn should_leave_no_geometry_when_the_content_width_is_zero() {
+        // The v0 guard (D34): zero width fits nothing — no lines and no
+        // hit fragments (D39).
+        let result = layout_html("<body><div>AB</div></body>", 0.0).unwrap();
+        let inline = inline_of(&result);
+        assert!(inline.segments[0].lines.is_empty());
+        assert!(inline.segments[0].runs.is_empty());
     }
 
     #[test]
@@ -477,16 +762,11 @@ mod tests {
             640.0,
         )
         .unwrap();
-        let LaidChild::Block(div) = &result.root.children[0] else {
-            panic!("expected a block child");
-        };
-        let LaidChild::Inline { lines, .. } = &div.children[0] else {
-            panic!("expected inline content");
-        };
-        assert_eq!(lines.len(), 3, "one line per forced word");
+        let segment = &inline_of(&result).segments[0];
+        assert_eq!(segment.lines.len(), 3, "one line per forced word");
         // Lines stack by the line height (f32 accumulation tolerance: the
         // baseline difference sums float additions, D30 pen policy).
-        let diff = lines[1].baseline_y - lines[0].baseline_y;
+        let diff = segment.lines[1].baseline_y - segment.lines[0].baseline_y;
         assert!(
             (diff - line_height(16.0)).abs() < 1e-4,
             "line stacking: {diff} vs {}",
@@ -497,27 +777,26 @@ mod tests {
     #[test]
     fn should_render_br_segments_as_lines_and_blank_lines() {
         let result = layout_html("<body><div>A<br>B</div></body>", 640.0).unwrap();
-        let LaidChild::Block(div) = &result.root.children[0] else {
-            panic!("expected a block child");
-        };
-        let LaidChild::Inline { lines, .. } = &div.children[0] else {
-            panic!("expected inline content");
-        };
-        assert_eq!(lines.len(), 2);
+        let inline = inline_of(&result);
+        assert_eq!(inline.segments.len(), 2, "one segment per <br> boundary");
+        assert_eq!(inline.segments[0].lines.len(), 1);
+        assert_eq!(inline.segments[1].lines.len(), 1);
 
         let result = layout_html("<body><div>A<br><br>B</div></body>", 640.0).unwrap();
-        let LaidChild::Block(div) = &result.root.children[0] else {
-            panic!("expected a block child");
-        };
-        let LaidChild::Inline { lines, .. } = &div.children[0] else {
-            panic!("expected inline content");
-        };
-        assert_eq!(lines.len(), 3, "the doubled break is a blank line");
+        let inline = inline_of(&result);
+        assert_eq!(
+            inline.segments.len(),
+            3,
+            "the doubled break is a blank segment"
+        );
+        let blank = &inline.segments[1];
+        assert_eq!(blank.lines.len(), 1, "the blank line renders");
         assert!(
-            lines[1].line.glyphs.is_empty(),
+            blank.lines[0].line.glyphs.is_empty(),
             "the blank line has no glyphs"
         );
-        assert_eq!(lines[1].line.width_px, 0.0);
+        assert_eq!(blank.lines[0].line.width_px, 0.0);
+        assert!(blank.runs.is_empty(), "a blank segment carries no runs");
     }
 
     #[test]
@@ -537,10 +816,11 @@ mod tests {
             div.border_box.width, 640.0,
             "the border box fills the viewport"
         );
-        let LaidChild::Inline { left, .. } = &div.children[0] else {
-            panic!("expected inline content");
-        };
-        assert_eq!(*left, 12.0, "content left = border (2) + padding (10)");
+        assert_eq!(
+            inline_of(&result).left,
+            12.0,
+            "content left = border (2) + padding (10)"
+        );
     }
 
     #[test]
@@ -593,13 +873,10 @@ mod tests {
     fn should_skip_text_when_the_content_width_is_zero() {
         let result = layout_html("<body><div>ABC</div></body>", 0.0).unwrap();
         assert_eq!(result.root.border_box.width, 0.0);
-        let LaidChild::Block(div) = &result.root.children[0] else {
-            panic!("expected a block child");
-        };
-        let LaidChild::Inline { lines, .. } = &div.children[0] else {
-            panic!("expected inline content");
-        };
-        assert!(lines.is_empty(), "zero width fits nothing (v0 guard, D34)");
+        assert!(
+            inline_of(&result).segments[0].lines.is_empty(),
+            "zero width fits nothing (v0 guard, D34)"
+        );
     }
 
     #[test]

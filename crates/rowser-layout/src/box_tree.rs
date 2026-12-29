@@ -1,21 +1,32 @@
 //! Box tree construction: from a [`rowser_dom`] document + [`rowser_css`]
-//! stylesheet to the block/inline box tree layout consumes (leg 15, D34).
+//! stylesheet to the block/inline box tree layout consumes (leg 15, D34;
+//! inline run refinement leg 20, D39).
 //!
-//! v0 model (D34):
+//! v0 model (D34/D39):
 //! - The root is the first `<body>` element; without one, the document's
 //!   top-level nodes form a virtual root block. Non-content elements
 //!   (`head`, `style`, `script`, `title`, `meta`, `link`, `base`) and
 //!   `display: none` subtrees leave the tree.
 //! - Element children are either **block boxes** (recursing into their own
-//!   [`LayoutBox`]) or **inline content**: contiguous text/inline-element
-//!   runs are grouped (CSS anonymous-inline semantics) into
-//!   [`BoxChild::Inline`] segment lists with whitespace normalized; `<br>`
-//!   ends the current segment (an empty segment is a blank line, so
-//!   doubled breaks render as a blank line, per CSS). A whitespace-only
-//!   run with no `<br>` normalizes away to nothing.
+//!   [`LayoutBox`]) or **inline content**: contiguous runs of inline
+//!   elements and text are grouped (CSS anonymous-inline semantics) into
+//!   [`BoxChild::Inline`] segments — `<br>`-delimited, each segment a
+//!   source-ordered sequence of [`InlineRun`]s.
+//! - Each [`InlineRun`] is one source part (a text node or an inline
+//!   element) with its computed style and its interaction identity
+//!   ([`RunIdentity`]: the source element's tag and, for `<a href>`, its
+//!   target) — the geometry hit-testing needs (D39). Inline elements
+//!   recurse: nested inline content produces nested runs inheriting the
+//!   element's style (D39; v0 dropped nested inline text, D34).
+//! - Whitespace normalization (the v0 `white-space: normal` behavior,
+//!   D32/D34): the runs' texts concatenate to the segment's collapsed text
+//!   exactly; the single space between two parts' words is owned by the
+//!   preceding run (D39). A whitespace-only run with no `<br>` normalizes
+//!   away to nothing; an empty segment is a blank line.
 //! - Styles come from [`crate::style::compute_style`] (cascade + tag
-//!   defaults + v0 inheritance). Inline elements are flattened into their
-//!   block's inline content (per-inline boxes are a recorded refinement).
+//!   defaults + v0 inheritance). Per-inline *styling* at paint/metrics
+//!   time (different font sizes/colors shaping) is a recorded refinement;
+//!   v0 shapes each segment at the containing block's font size (D39).
 
 use rowser_css::Stylesheet;
 use rowser_dom::{Document, Element, Node};
@@ -38,14 +49,49 @@ pub struct LayoutBox {
 }
 
 /// One content slot of a [`LayoutBox`]: a nested block box, or a group of
-/// inline content (whitespace-normalized text, D34).
+/// inline content (D34/D39).
 #[derive(Clone, Debug, PartialEq)]
 pub enum BoxChild {
     /// A nested block-level box.
     Block(LayoutBox),
-    /// A group of inline content: whitespace-normalized segments split at
-    /// `<br>` boundaries (empty segments are blank lines; D34).
-    Inline(Vec<String>),
+    /// Inline content: `<br>`-delimited segments, each a source-ordered
+    /// sequence of styled runs (D39). Concatenating every run's text in a
+    /// segment reproduces the segment's whitespace-normalized text.
+    Inline(Vec<InlineSegment>),
+}
+
+/// One `<br>`-delimited segment of inline content (D39).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineSegment {
+    /// The segment's runs in source order.
+    pub runs: Vec<InlineRun>,
+}
+
+/// One styled run of inline text (D39): one source part — a text node or
+/// an inline element — with the computed style and interaction identity
+/// its run carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineRun {
+    /// The run's normalized text: a contiguous slice of the segment's
+    /// normalized text (the runs concatenate to it exactly). It may carry
+    /// the gap space attributed to it (D39).
+    pub text: String,
+    /// The owning element's computed style (bare text inherits the
+    /// containing block's style).
+    pub style: BoxStyle,
+    /// Which source element produced the run, for hit-testing (None for
+    /// text outside any inline element).
+    pub identity: Option<RunIdentity>,
+}
+
+/// The interaction identity of a run (D39): the source element behind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunIdentity {
+    /// The element's tag name (ASCII-lowercased by the parser).
+    pub tag: String,
+    /// The link target of an `<a href>` run (None for other tags, and for
+    /// an anchor without `href`).
+    pub href: Option<String>,
 }
 
 /// Builds the layout tree for `document` under `sheet`: the root box is the
@@ -64,7 +110,17 @@ pub fn build(document: &Document, sheet: &Stylesheet) -> LayoutBox {
                 ..BoxStyle::default()
             };
             let mut children = Vec::new();
-            process_nodes(&document.children, &root, sheet, &[], &mut children);
+            let mut group = InlineGroup::default();
+            process_nodes(
+                &document.children,
+                &root,
+                &None,
+                sheet,
+                &[],
+                &mut children,
+                &mut group,
+            );
+            group.flush_to(&mut children);
             LayoutBox {
                 style: root,
                 children,
@@ -101,27 +157,42 @@ fn build_element(
     let mut chain: Vec<&Element> = ancestors.to_vec();
     chain.push(element);
     let mut children = Vec::new();
-    process_nodes(&element.children, &style, sheet, &chain, &mut children);
+    let mut group = InlineGroup::default();
+    process_nodes(
+        &element.children,
+        &style,
+        &None,
+        sheet,
+        &chain,
+        &mut children,
+        &mut group,
+    );
+    group.flush_to(&mut children);
     LayoutBox { style, children }
 }
 
-/// Walks `nodes` into `out`: block-level elements recurse, text and inline
-/// elements accumulate into the current inline group, `<br>` ends the
-/// current segment within that group, and `display: none` subtrees drop.
+/// Walks `nodes` into `out` and the group's pending parts: block-level
+/// elements recurse into their own box (flushing the current inline group
+/// first), inline elements recurse with their computed style and identity
+/// as the parts' context, text nodes join the current group, `<br>` ends
+/// the current segment, and `display: none` subtrees drop. The caller
+/// flushes the group when `nodes` was the element's own content (D39).
 fn process_nodes(
     nodes: &[Node],
     parent_style: &BoxStyle,
+    parent_identity: &Option<RunIdentity>,
     sheet: &Stylesheet,
     ancestors: &[&Element],
     out: &mut Vec<BoxChild>,
+    group: &mut InlineGroup,
 ) {
-    // Accumulated raw parts of the current (not yet segmented) text run,
-    // and the br-split segments already closed within the current group.
-    let mut parts: Vec<String> = Vec::new();
-    let mut group: Vec<String> = Vec::new();
     for node in nodes {
         match node {
-            Node::Text(text) => parts.push(text.text.clone()),
+            Node::Text(text) => group.pending.push(PendingPart {
+                text: text.text.clone(),
+                style: parent_style.clone(),
+                identity: parent_identity.clone(),
+            }),
             Node::Element(element) => {
                 if SKIP_TAGS.contains(&element.name.as_str()) {
                     continue;
@@ -132,15 +203,25 @@ fn process_nodes(
                     Display::Inline => {
                         if element.name == "br" {
                             // A break closes the current segment (empty
-                            // segments are blank lines, D34).
-                            group.push(normalize_whitespace(&parts.join("")));
-                            parts.clear();
+                            // segments are blank lines, D34/D39).
+                            group.close_segment();
                         } else {
-                            parts.push(element.text_content());
+                            let mut chain: Vec<&Element> = ancestors.to_vec();
+                            chain.push(element);
+                            let identity = Some(identity_for(element));
+                            process_nodes(
+                                &element.children,
+                                &style,
+                                &identity,
+                                sheet,
+                                &chain,
+                                out,
+                                group,
+                            );
                         }
                     }
                     Display::Block | Display::Flex | Display::Grid => {
-                        finalize_group(&mut parts, &mut group, out);
+                        group.flush_to(out);
                         let child = build_element(element, parent_style, sheet, ancestors);
                         out.push(BoxChild::Block(child));
                     }
@@ -149,27 +230,122 @@ fn process_nodes(
             Node::Doctype(_) | Node::Comment(_) => {}
         }
     }
-    finalize_group(&mut parts, &mut group, out);
 }
 
-/// Closes the current inline group: the trailing parts become the last
-/// segment when they carry real content (whitespace-only runs normalize
-/// away, D34), and the group emits when it has any segment at all.
-fn finalize_group(parts: &mut Vec<String>, group: &mut Vec<String>, out: &mut Vec<BoxChild>) {
-    let trailing = normalize_whitespace(&parts.join(""));
-    parts.clear();
-    if !trailing.is_empty() {
-        group.push(trailing);
-    }
-    if !group.is_empty() {
-        out.push(BoxChild::Inline(std::mem::take(group)));
+/// The interaction identity of an inline element (D39): its tag, plus the
+/// `href` target for anchors.
+fn identity_for(element: &Element) -> RunIdentity {
+    RunIdentity {
+        tag: element.name.clone(),
+        href: if element.name == "a" {
+            element.attribute("href").map(str::to_owned)
+        } else {
+            None
+        },
     }
 }
 
-/// Collapses whitespace runs to single spaces and trims the ends (the v0
-/// `white-space: normal` behavior, D32/D34).
-fn normalize_whitespace(text: &str) -> String {
-    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+/// One raw source part of the current inline group, before normalization
+/// and run grouping (internal, D39).
+#[derive(Clone, Debug)]
+struct PendingPart {
+    /// The part's raw text (whitespace unnormalized).
+    text: String,
+    /// The computed style its run carries.
+    style: BoxStyle,
+    /// The interaction identity its run carries.
+    identity: Option<RunIdentity>,
+}
+
+/// Accumulates one block's inline content while walking its children
+/// (internal, D39): raw pending parts plus the `<br>`-closed segments
+/// already finalized.
+#[derive(Default)]
+struct InlineGroup {
+    /// The raw parts of the segment currently being accumulated.
+    pending: Vec<PendingPart>,
+    /// The segments closed at `<br>` boundaries, in order.
+    segments: Vec<InlineSegment>,
+}
+
+impl InlineGroup {
+    /// Closes the current segment at a `<br>` (an empty segment is a blank
+    /// line, D34/D39).
+    fn close_segment(&mut self) {
+        self.segments.push(InlineSegment {
+            runs: group_runs(std::mem::take(&mut self.pending)),
+        });
+    }
+
+    /// Emits the group's segments into `out`: the trailing pending parts
+    /// become the last segment when they carry real content (whitespace-
+    /// only runs normalize away, D34/D39).
+    fn flush_to(&mut self, out: &mut Vec<BoxChild>) {
+        let trailing = group_runs(std::mem::take(&mut self.pending));
+        if !trailing.is_empty() {
+            self.segments.push(InlineSegment { runs: trailing });
+        }
+        if !self.segments.is_empty() {
+            out.push(BoxChild::Inline(std::mem::take(&mut self.segments)));
+        }
+    }
+}
+
+/// Groups one segment's raw parts into runs (D39): each part's words are
+/// attributed to the part in source order; the single space between two
+/// parts' words — when the raw gap carried whitespace — is owned by the
+/// preceding run. The runs' texts concatenate to the parts joined and
+/// whitespace-normalized (the v0 `white-space: normal` behavior, D34).
+fn group_runs(parts: Vec<PendingPart>) -> Vec<InlineRun> {
+    let mut runs: Vec<InlineRun> = Vec::new();
+    // Per-run byte ranges into `text`, filled as the parts emit.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut text = String::new();
+    // Raw whitespace sits in the gap before the next part's first word
+    // (the previous part ended with whitespace, or an intervening part
+    // was whitespace-only).
+    let mut gap_ws = false;
+    // The run that owns a gap space: the last run carrying words.
+    let mut owner: Option<usize> = None;
+    for part in parts {
+        let words: Vec<&str> = part.text.split_whitespace().collect();
+        if words.is_empty() {
+            // Whitespace-only or empty part: no run; its whitespace keeps
+            // the gap open for the next part.
+            if !part.text.is_empty() {
+                gap_ws = true;
+            }
+            continue;
+        }
+        // A single space joins the parts when the raw gap carried
+        // whitespace (this part may also start with whitespace).
+        if !text.is_empty() && (gap_ws || part.text.starts_with(char::is_whitespace)) {
+            text.push(' ');
+            if let Some(index) = owner {
+                ranges[index].1 += 1;
+            }
+        }
+        gap_ws = part.text.ends_with(char::is_whitespace);
+        let start = text.len();
+        for (index, word) in words.iter().enumerate() {
+            if index > 0 {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
+        let end = text.len();
+        ranges.push((start, end));
+        runs.push(InlineRun {
+            text: String::new(),
+            style: part.style.clone(),
+            identity: part.identity.clone(),
+        });
+        owner = Some(runs.len() - 1);
+    }
+    for (run, (start, end)) in runs.iter_mut().zip(ranges) {
+        run.text = text[start..end].to_owned();
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -184,6 +360,27 @@ mod tests {
             BoxChild::Block(block) => block,
             other => panic!("expected a block child, found {other:?}"),
         }
+    }
+
+    /// The root's first child's inline segments, panicking otherwise.
+    fn first_inline(root: &LayoutBox) -> &[InlineSegment] {
+        match &root.children[0] {
+            BoxChild::Inline(segments) => segments,
+            other => panic!("expected inline content, found {other:?}"),
+        }
+    }
+
+    /// The first block's inline segments, panicking otherwise.
+    fn block_inline(block: &LayoutBox) -> &[InlineSegment] {
+        match &block.children[0] {
+            BoxChild::Inline(segments) => segments,
+            other => panic!("expected inline content, found {other:?}"),
+        }
+    }
+
+    /// A segment's run texts, panicking otherwise.
+    fn run_texts(runs: &[InlineRun]) -> Vec<&str> {
+        runs.iter().map(|run| run.text.as_str()).collect()
     }
 
     #[test]
@@ -233,46 +430,155 @@ mod tests {
     }
 
     #[test]
-    fn should_group_contiguous_inline_content_with_normalized_whitespace() {
+    fn should_group_inline_content_into_styled_runs() {
         let document = parse("<body><div>text <span>and</span>   more</div></body>");
         let sheet = rowser_css::stylesheet_from_document(&document);
         let root = build(&document, &sheet);
         let div = first_block(&root);
         assert_eq!(div.children.len(), 1);
-        match &div.children[0] {
-            BoxChild::Inline(segments) => {
-                assert_eq!(
-                    segments,
-                    &["text and more".to_owned()],
-                    "inline elements flatten, whitespace collapses"
-                );
-            }
-            other => panic!("expected inline content, found {other:?}"),
-        }
+        let segments = block_inline(div);
+        assert_eq!(segments.len(), 1);
+        // D39: each part is a run; the gap spaces are owned by the
+        // preceding run; the concatenation is the normalized segment.
+        assert_eq!(run_texts(&segments[0].runs), ["text ", "and ", "more"]);
+        let concatenated: String = segments[0]
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(concatenated, "text and more");
+        // Bare text carries the block's style; the span carries its own
+        // (no CSS here: both inherit the block's defaults).
+        assert_eq!(
+            segments[0].runs[0].style.color, segments[0].runs[2].style.color,
+            "bare-text runs inherit the containing block's style"
+        );
+        assert!(
+            segments[0].runs[0].identity.is_none(),
+            "bare text has no identity"
+        );
+        assert_eq!(
+            segments[0].runs[1].identity,
+            Some(RunIdentity {
+                tag: "span".to_owned(),
+                href: None
+            }),
+            "the <span> carries its tag identity"
+        );
     }
 
     #[test]
-    fn should_split_inline_content_at_br() {
-        let document = parse("<body><div>a<br>b<br/><br>c</div></body>");
+    fn should_honor_per_inline_element_styles() {
+        let document = parse(
+            "<body><style>span { color: red } .b { color: green }</style>\
+             <div><span class=\"b\">text</span></div></body>",
+        );
         let sheet = rowser_css::stylesheet_from_document(&document);
         let root = build(&document, &sheet);
         let div = first_block(&root);
-        // Segments: "a", "b", "" (the doubled break's blank line), "c".
-        match &div.children[0] {
-            BoxChild::Inline(segments) => {
-                assert_eq!(
-                    segments,
-                    &vec![
-                        "a".to_owned(),
-                        "b".to_owned(),
-                        String::new(),
-                        "c".to_owned()
-                    ],
-                    "<br> ends segments; an empty segment is a blank line"
-                );
-            }
-            other => panic!("expected inline content, found {other:?}"),
-        }
+        let runs = &block_inline(div)[0].runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].style.color,
+            Color::new(0, 128, 0, 255),
+            "the class wins over the tag selector"
+        );
+    }
+
+    #[test]
+    fn should_capture_link_identity_for_hit_testing() {
+        let document = parse(
+            "<body><a href=\"basic.html\">Basic</a> <a>anchor</a> \
+             <a href=\"#top\">top</a></body>",
+        );
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(run_texts(runs), ["Basic ", "anchor ", "top"]);
+        let identities: Vec<Option<&RunIdentity>> =
+            runs.iter().map(|run| run.identity.as_ref()).collect();
+        assert_eq!(
+            identities[0],
+            Some(&RunIdentity {
+                tag: "a".to_owned(),
+                href: Some("basic.html".to_owned())
+            })
+        );
+        assert_eq!(
+            identities[1],
+            Some(&RunIdentity {
+                tag: "a".to_owned(),
+                href: None
+            }),
+            "an <a> without href is not a link target"
+        );
+        assert_eq!(
+            identities[2],
+            Some(&RunIdentity {
+                tag: "a".to_owned(),
+                href: Some("#top".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn should_recurse_into_nested_inline_elements() {
+        // v0 (D34) flattened inline elements' direct text only, dropping
+        // nested inline content; D39 recurses with style inheritance.
+        let document =
+            parse("<body><style>em { color: red }</style><div><span>a<em>b</em>c</div></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        let div = first_block(&root);
+        let runs = &block_inline(div)[0].runs;
+        assert_eq!(
+            run_texts(runs),
+            ["a", "b", "c"],
+            "nested inline text survives"
+        );
+        assert_eq!(
+            runs[1].style.color,
+            Color::new(255, 0, 0, 255),
+            "the nested <em> carries its own style"
+        );
+        assert_eq!(
+            runs[0].identity, runs[2].identity,
+            "both bare parts inherit the <span> identity"
+        );
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "span".to_owned(),
+                href: None
+            })
+        );
+    }
+
+    #[test]
+    fn should_split_runs_into_segments_at_br() {
+        let document = parse("<body><div>a<br>b <span>c</span></div></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        let div = first_block(&root);
+        let segments = block_inline(div);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(run_texts(&segments[0].runs), ["a"]);
+        assert_eq!(run_texts(&segments[1].runs), ["b ", "c"]);
+    }
+
+    #[test]
+    fn should_keep_doubled_br_as_a_blank_segment() {
+        let document = parse("<body><div>a<br><br>b</div></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        let div = first_block(&root);
+        let segments = block_inline(div);
+        assert_eq!(segments.len(), 3);
+        assert!(
+            segments[1].runs.is_empty(),
+            "the doubled break's blank line"
+        );
+        assert_eq!(run_texts(&segments[2].runs), ["b"]);
     }
 
     #[test]
@@ -282,9 +588,13 @@ mod tests {
         let root = build(&document, &sheet);
         let div = first_block(&root);
         assert_eq!(div.children.len(), 3, "inline-before, block, inline-after");
-        assert!(matches!(&div.children[0], BoxChild::Inline(s) if s == &["text".to_owned()]));
+        assert!(
+            matches!(&div.children[0], BoxChild::Inline(s) if run_texts(&s[0].runs) == ["text"])
+        );
         assert!(matches!(&div.children[1], BoxChild::Block(_)));
-        assert!(matches!(&div.children[2], BoxChild::Inline(s) if s == &["tail".to_owned()]));
+        assert!(
+            matches!(&div.children[2], BoxChild::Inline(s) if run_texts(&s[0].runs) == ["tail"])
+        );
     }
 
     #[test]
@@ -310,9 +620,8 @@ mod tests {
         let root = build(&document, &sheet);
         let div = first_block(&root);
         assert_eq!(div.children.len(), 1);
-        assert!(
-            matches!(&div.children[0], BoxChild::Inline(s) if s == &["hello world".to_owned()])
-        );
+        let runs = &block_inline(div)[0].runs;
+        assert_eq!(run_texts(runs), ["hello world"]);
     }
 
     #[test]
@@ -324,6 +633,38 @@ mod tests {
             root.children.is_empty(),
             "whitespace-only body content groups to nothing"
         );
+    }
+
+    #[test]
+    fn should_drop_whitespace_only_parts_without_runs() {
+        // D39: a part with no words produces no run; its whitespace keeps
+        // the gap open but emits nothing of its own.
+        let document = parse("<body><div>text <span>  </span> more</div></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        let div = first_block(&root);
+        let runs = &block_inline(div)[0].runs;
+        assert_eq!(
+            run_texts(runs),
+            ["text ", "more"],
+            "the empty span leaves no run"
+        );
+        let concatenated: String = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(concatenated, "text more");
+    }
+
+    #[test]
+    fn should_concatenate_adjacent_parts_without_a_gap_space() {
+        // D34 precedent: parts joined without whitespace between them
+        // concatenate (a comment leaves no gap).
+        let document = parse("<body><div>a<!--x-->b</div></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        let div = first_block(&root);
+        let runs = &block_inline(div)[0].runs;
+        assert_eq!(run_texts(runs), ["a", "b"]);
+        let concatenated: String = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(concatenated, "ab");
     }
 
     #[test]
@@ -350,12 +691,20 @@ mod tests {
     }
 
     #[test]
-    fn should_treat_unknown_tags_as_inline() {
+    fn should_treat_unknown_tags_as_inline_with_identity() {
         let document = parse("<body><div><foo>bar</foo></div></body>");
         let sheet = rowser_css::stylesheet_from_document(&document);
         let root = build(&document, &sheet);
         let div = first_block(&root);
-        assert_eq!(div.children.len(), 1);
-        assert!(matches!(&div.children[0], BoxChild::Inline(s) if s == &["bar".to_owned()]));
+        let runs = &block_inline(div)[0].runs;
+        assert_eq!(run_texts(runs), ["bar"]);
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "foo".to_owned(),
+                href: None
+            }),
+            "unknown inline tags keep their identity"
+        );
     }
 }
