@@ -62,4 +62,14 @@ cargo build --workspace
 echo "== smoke =="
 cargo run --quiet -p rowser-app -- --smoke
 
+# Windowed smoke: the app must open a real winit window and exit cleanly.
+# Runs under Xvfb when available (Phase 0 exit: "gate runs and passes on an
+# empty window"); a visible SKIP is the honest fallback on machines without it.
+echo "== windowed smoke =="
+if command -v xvfb-run >/dev/null 2>&1; then
+  xvfb-run -a cargo run --quiet -p rowser-app -- --exit-after 1000
+else
+  echo "windowed smoke: SKIPPED (xvfb-run not available)" >&2
+fi
+
 echo "verify: OK"
