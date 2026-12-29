@@ -1,14 +1,15 @@
 //! Placeholder "styled page" display list for the headless screenshot gate
 //! (docs/decisions.md D24). Until Phase 2 produces real content, this fixed
 //! list exercises the paint pipeline deterministically at any canvas size:
-//! layered fills plus a real text line rendered through the `rowser-text`
-//! pipeline (shaping → metrics → rasterization → glyph blit, D28/D29/D30)
-//! from the committed deterministic fixture font, so the verify.sh reference
-//! check (byte-compared PNG) covers real glyph rendering machine-
-//! independently (D30).
+//! layered fills plus a wrapped real-text paragraph rendered through the
+//! `rowser-text` pipeline (bidi segmentation → shaping → metrics → line
+//! breaking → rasterization → glyph blit, D28/D30/D31) from the committed
+//! deterministic fixture font, so the verify.sh reference check
+//! (byte-compared PNG) covers real wrapped glyph rendering
+//! machine-independently (D30).
 
 use rowser_render::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
-use rowser_text::{TextDirection, font_metrics, rasterize_glyph, shape};
+use rowser_text::{TextDirection, layout_lines, rasterize_glyph};
 
 /// Fixed canvas width of the placeholder page (headless screenshot gate,
 /// docs/decisions.md D24, and the windowed mode, D26).
@@ -21,21 +22,25 @@ pub(crate) const SAMPLE_HEIGHT: u32 = 360;
 /// reference machine-independent (D30).
 const SAMPLE_FONT: &[u8] = include_bytes!("../../../fixtures/fonts/rowser-test.ttf");
 
-/// Text of the sample page's real text line (the fixture maps A/B/C/ä only).
-const SAMPLE_TEXT: &str = "ABC";
-/// Em size of the sample text line in px (D29: CSS `font-size` semantics).
+/// Text of the sample page's real text paragraph (the fixture maps A/B/C/ä
+/// only). It wraps to three lines in the sample line box (see the tests).
+const SAMPLE_TEXT: &str = "ABC ä ABC ä ABC";
+/// Em size of the sample text in px (D29: CSS `font-size` semantics).
 const SAMPLE_TEXT_SIZE_PX: f32 = 64.0;
-/// Pen origin x of the sample text line (the first glyph's advance point).
+/// Line box left edge of the sample paragraph (the first glyph's pen x).
 const SAMPLE_TEXT_PEN_X: f32 = 200.0;
-/// Baseline y of the sample text line (screen y down).
-const SAMPLE_TEXT_BASELINE_Y: i32 = 220;
+/// Max line width of the sample paragraph in px (D31: greedy wrap).
+const SAMPLE_TEXT_MAX_WIDTH_PX: f32 = 300.0;
+/// Baseline y of the sample paragraph's first line (screen y down).
+const SAMPLE_TEXT_BASELINE_Y: i32 = 100;
 /// Ink color of the sample text (continues the placeholder palette).
 const SAMPLE_TEXT_COLOR: Color = Color::new(90, 90, 90, 255);
 
 /// Builds the placeholder page at `width` x `height`.
 ///
 /// Layout: white background, a blue header bar across the top, a light-gray
-/// sidebar on the left, and one real text line ("ABC") in the content area.
+/// sidebar on the left, and a wrapped real text paragraph in the content
+/// area.
 /// Parts that would collapse to zero size on tiny canvases are skipped for
 /// the fills, so every emitted rect is non-empty and inside the canvas;
 /// glyph blits off tiny canvases are clipped by the rasterizer.
@@ -63,41 +68,50 @@ pub(crate) fn sample_page(width: u32, height: u32) -> DisplayList {
         Color::new(235, 235, 235, 255),
     );
 
-    // The real text line (D30).
+    // The real text paragraph (D30/D31).
     push_sample_text(&mut list);
     list
 }
 
-/// Shapes, metrics-converts, rasterizes, and blits the sample text line.
+/// Lays out the sample paragraph and rasterizes/blits its glyphs.
 ///
-/// Pen policy (D30): float pen accumulation of
-/// `advance_px = font_units × size_px / units_per_em` (D28 conversion);
-/// each blit destination floors the pen plus the glyph's pixel offsets
-/// (D29: no subpixel positioning in v0). Fixture-font failures panic
-/// loudly: the committed font is deterministic, and a silent skip would
-/// break the byte-compared reference without a trace.
+/// Line breaking and pen accumulation live in [`layout_lines`] (D31: D30
+/// float pens, D28 advance conversion); this glue only stacks the lines by
+/// the uniform line height and applies the blit contract: destination
+/// `floor(line-box x + pen + pixel_offset)`, baseline per line (D29/D30).
+/// Fixture-font failures panic loudly: the committed font is deterministic,
+/// and a silent skip would break the byte-compared reference without a trace.
 fn push_sample_text(list: &mut DisplayList) {
-    let glyphs = shape(SAMPLE_FONT, 0, SAMPLE_TEXT, TextDirection::LeftToRight)
-        .expect("committed test font must shape");
-    let metrics = font_metrics(SAMPLE_FONT, 0).expect("committed test font must report metrics");
-    let mut pen_x = SAMPLE_TEXT_PEN_X;
-    for glyph in glyphs {
-        let advance_px = glyph.x_advance as f32 * SAMPLE_TEXT_SIZE_PX / metrics.units_per_em;
-        let raster = rasterize_glyph(SAMPLE_FONT, 0, glyph.glyph_id, SAMPLE_TEXT_SIZE_PX)
-            .expect("committed test font must rasterize");
-        if raster.width > 0 && raster.height > 0 {
-            let bitmap = GlyphBitmap::new(raster.coverage, raster.width, raster.height)
-                .expect("rasterizer coverage length invariant");
-            let x = (pen_x + raster.left as f32).floor() as i32;
-            let y = SAMPLE_TEXT_BASELINE_Y + raster.top;
-            list.push(PaintOp::DrawGlyph {
-                bitmap,
-                x,
-                y,
-                color: SAMPLE_TEXT_COLOR,
-            });
+    let paragraph = layout_lines(
+        SAMPLE_FONT,
+        0,
+        SAMPLE_TEXT,
+        TextDirection::LeftToRight,
+        SAMPLE_TEXT_SIZE_PX,
+        SAMPLE_TEXT_MAX_WIDTH_PX,
+    )
+    .expect("committed test font must lay out");
+    for (index, line) in paragraph.lines.iter().enumerate() {
+        // Stack lines by the uniform line height; the fixture's 64 px em
+        // gives an exact 64.0 px line height, so baselines stay integral.
+        let baseline_y = SAMPLE_TEXT_BASELINE_Y + index as i32 * paragraph.line_height_px as i32;
+        for placed in &line.glyphs {
+            let raster =
+                rasterize_glyph(SAMPLE_FONT, 0, placed.glyph.glyph_id, SAMPLE_TEXT_SIZE_PX)
+                    .expect("committed test font must rasterize");
+            if raster.width > 0 && raster.height > 0 {
+                let bitmap = GlyphBitmap::new(raster.coverage, raster.width, raster.height)
+                    .expect("rasterizer coverage length invariant");
+                let x = (SAMPLE_TEXT_PEN_X + placed.x_px + raster.left as f32).floor() as i32;
+                let y = baseline_y + raster.top;
+                list.push(PaintOp::DrawGlyph {
+                    bitmap,
+                    x,
+                    y,
+                    color: SAMPLE_TEXT_COLOR,
+                });
+            }
         }
-        pen_x += advance_px;
     }
 }
 
@@ -150,9 +164,11 @@ mod tests {
 
     #[test]
     fn should_paint_background_header_sidebar_and_real_text_glyphs() {
-        // 640x360: clear + header + sidebar + three glyph blits ("ABC").
+        // 640x360: clear + header + sidebar + eleven glyph blits ("ABC ä"
+        // ×2 wrapped lines plus "ABC"); the four space glyphs rasterize to
+        // empty bitmaps and are skipped (D29).
         let list = sample_page(640, 360);
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 14);
         // The header bar must actually cover the top of the canvas.
         let header = &list.ops()[1];
         match header {
@@ -162,15 +178,32 @@ mod tests {
             }
             other => panic!("expected a FillRect header, got {other:?}"),
         }
-        // The three text glyphs: "ABC" at 64 px em, pen x 200, baseline 220.
-        // Fixture metrics (units_per_em 1000; ink bbox (50,0)-(450,700)
-        // y-up) give k = 0.064: ink x [3.2, 28.8], y [-44.8, 0] per glyph
-        // => left = floor(3.2) = 3, top = floor(-44.8) = -45,
-        // width = ceil(28.8) - 3 = 26, height = 0 - (-45) = 45.
-        // Advances 500/600/700 font units => 32.0/38.4/44.8 px; pens
-        // 200.0/232.0/270.4 => dest x = floor(203)/floor(235)/floor(273.4)
-        // = 203/235/273; dest y = 220 + (-45) = 175.
-        let expected = [(203, 175), (235, 175), (273, 175)];
+        // The wrapped paragraph (D31): "ABC ä ABC ä ABC" @ 64 px em in a
+        // 300 px line box at pen x 200 wraps to "ABC ä" / "ABC ä" / "ABC"
+        // (line width 169.6 / 169.6 / 115.2; the next word would need
+        // 304 > 300). Fixture metrics (upem 1000; ink bbox (50,0)-(450,700)
+        // y-up) give k = 0.064: advances 32.0/38.4/44.8/35.2/19.2 px;
+        // ink per glyph left = 3, top = -45, bitmap 26x45. Baselines
+        // 100/164/228 (line height 64.0) => blit y 55/119/183; dest x =
+        // floor(200 + pen + 3): 203/235/273 for A/B/C, 337 for ä
+        // (pen 134.4).
+        let expected = [
+            // Line 1: "ABC ä".
+            (203, 55),
+            (235, 55),
+            (273, 55),
+            (337, 55),
+            // Line 2: "ABC ä".
+            (203, 119),
+            (235, 119),
+            (273, 119),
+            (337, 119),
+            // Line 3: "ABC".
+            (203, 183),
+            (235, 183),
+            (273, 183),
+        ];
+        assert_eq!(expected.len(), 11);
         for (op, (x, y)) in list.ops()[3..].iter().zip(expected) {
             match op {
                 PaintOp::DrawGlyph {
@@ -192,16 +225,22 @@ mod tests {
     fn should_render_glyph_ink_pixels_at_derived_positions() {
         let mut fb = Framebuffer::new(640, 360);
         sample_page(640, 360).rasterize(&mut fb);
-        // Interior of the 'A' bitmap (row 1, col 1): full coverage => exact
-        // ink over white.
-        assert_eq!(fb.pixel(204, 176), Some(Color::new(90, 90, 90, 255)));
-        // Corner (row 0, col 0): coverage 0.8 x 0.8 = 0.64 => round(163.2)
-        // = 163; ink (90,90,90) alpha 163 over white => (149,149,149,255)
-        // by the D23 truncating math.
-        assert_eq!(fb.pixel(203, 175), Some(Color::new(149, 149, 149, 255)));
-        // Right of the last glyph's ink (C covers 273..298) and the far
-        // content area: untouched white.
-        assert_eq!(fb.pixel(300, 176), Some(Color::WHITE));
+        // Interior of the 'A' on line 1 (blit at (203, 55), row 1 col 1):
+        // full coverage => exact ink over white.
+        assert_eq!(fb.pixel(204, 56), Some(Color::new(90, 90, 90, 255)));
+        // Corner (row 0, col 0) of the same blit: coverage 0.8 x 0.8 = 0.64
+        // => round(163.2) = 163; ink (90,90,90) alpha 163 over white =>
+        // (149,149,149,255) by the D23 truncating math.
+        assert_eq!(fb.pixel(203, 55), Some(Color::new(149, 149, 149, 255)));
+        // The space between "ABC" and "ä" on line 1 (pen 115.2 => screen
+        // x [315.2, 334.4)) rasterizes to an empty bitmap: untouched white.
+        assert_eq!(fb.pixel(320, 60), Some(Color::WHITE));
+        // Right of the last ink on line 1 (ä covers 337..363): untouched.
+        assert_eq!(fb.pixel(380, 60), Some(Color::WHITE));
+        // Lines 2 and 3 carry ink at their own baselines.
+        assert_eq!(fb.pixel(204, 120), Some(Color::new(90, 90, 90, 255)));
+        assert_eq!(fb.pixel(204, 184), Some(Color::new(90, 90, 90, 255)));
+        // The far content area: untouched white.
         assert_eq!(fb.pixel(500, 300), Some(Color::WHITE));
     }
 
