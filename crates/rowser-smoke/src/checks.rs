@@ -136,6 +136,38 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   (6, 6/58/110) with 6 px margins.
 /// - `typography`: the 32 px #ffffcc band (640x32 — the 32 px line
 ///   height) over a 16 px white line.
+///
+/// Batch 2 (leg 27) common-web shapes — the same discipline as batch 1:
+/// geometry measured from the render (probe), painted regions carrying
+/// only unmapped text so each is a uniform `Rect`. `article`'s heading is
+/// the batch's one mapped-glyph (`ABC`) `Ink` pin.
+///
+/// - `article`: the h1 "ABC weekly review" ink at the line start
+///   (y 0..16), then the #fff3e0 lede band (640x32 — 8 px padding
+///   around a 16 px line) at y 16, then a white byline line.
+/// - `blockquote`: the quote card's 2 px #90a4ae ring around a #eceff1
+///   interior — border box (16, 16, 328, 44) (300 px content + 24 px
+///   padding + 4 px border, one 16 px line), interior (18, 18, 324, 40).
+/// - `progress`: the #26a69a fill (180x20 — 60% of the 300 px track's
+///   content width, the batch's percentage-width pin) over the #cfd8dc
+///   track remainder (120x20), both at (20, 36) under a white h1 line.
+/// - `divider`: two 2 px #b0bec5 rules (full width) at y 16 and y 34
+///   separated by a white 16 px line — the `hr` void element painted as
+///   a fixed-height band.
+/// - `code-block`: the #263238 sample band (616x36 — 640 minus 24 px
+///   margins, 10 px padding around a 16 px line) at (12, 28) under a
+///   white h1 line and a 12 px white gap.
+/// - `notice`: the 1 px #f9a825 ring around a #fff8e1 interior — border
+///   box (10, 26, 620, 38) (auto width minus 20 px margins, 10 px
+///   padding, 1 px border, one 16 px line), interior (11, 27, 618, 36).
+/// - `faq`: #e3f2fd dt bands (640x28) at y 8 and y 72 with #fafafa dd
+///   bands (624x28 — the 16 px margin-left indent) at y 36 and y 100.
+///   The second dt's y is the cursor after dd1 (64) plus its 8 px
+///   margin-top — measured, not hand-derived (the hand derivation said
+///   68; the probe caught it).
+/// - `list-group`: three #f5f5f5 item bands (640x36 — 10 px padding
+///   around a 16 px line) at y 4/48/92 with 8 px white gaps (4 px
+///   margins each side, no collapsing).
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -595,6 +627,353 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: WHITE,
             },
         ],
+        // --- Batch 2 (leg 27): common-web shapes ---------------------------
+        // Geometry measured from the render (probe); painted regions carry
+        // only unmapped text, so each is a uniform rect. See the doc note.
+        "article" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 32,
+                rgb: [0xff, 0xf3, 0xe0],
+            },
+            Check::Rect {
+                x: 0,
+                y: 48,
+                width: 640,
+                height: CANVAS_HEIGHT - 48,
+                rgb: WHITE,
+            },
+        ],
+        "blockquote" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 16,
+                y: 16,
+                width: 328,
+                height: 2,
+                rgb: [0x90, 0xa4, 0xae],
+            },
+            Check::Rect {
+                x: 16,
+                y: 16,
+                width: 2,
+                height: 44,
+                rgb: [0x90, 0xa4, 0xae],
+            },
+            Check::Rect {
+                x: 342,
+                y: 16,
+                width: 2,
+                height: 44,
+                rgb: [0x90, 0xa4, 0xae],
+            },
+            Check::Rect {
+                x: 16,
+                y: 58,
+                width: 328,
+                height: 2,
+                rgb: [0x90, 0xa4, 0xae],
+            },
+            Check::Rect {
+                x: 18,
+                y: 18,
+                width: 324,
+                height: 40,
+                rgb: [0xec, 0xef, 0xf1],
+            },
+            Check::Rect {
+                x: 0,
+                y: 60,
+                width: 640,
+                height: CANVAS_HEIGHT - 60,
+                rgb: WHITE,
+            },
+        ],
+        "code-block" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 12,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 12,
+                y: 28,
+                width: 616,
+                height: 36,
+                rgb: [0x26, 0x32, 0x38],
+            },
+            Check::Rect {
+                x: 0,
+                y: 64,
+                width: 640,
+                height: CANVAS_HEIGHT - 64,
+                rgb: WHITE,
+            },
+        ],
+        "divider" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 2,
+                rgb: [0xb0, 0xbe, 0xc5],
+            },
+            Check::Rect {
+                x: 0,
+                y: 18,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 34,
+                width: 640,
+                height: 2,
+                rgb: [0xb0, 0xbe, 0xc5],
+            },
+            Check::Rect {
+                x: 0,
+                y: 36,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 52,
+                width: 640,
+                height: CANVAS_HEIGHT - 52,
+                rgb: WHITE,
+            },
+        ],
+        "faq" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 8,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 8,
+                width: 640,
+                height: 28,
+                rgb: [0xe3, 0xf2, 0xfd],
+            },
+            Check::Rect {
+                x: 16,
+                y: 36,
+                width: 624,
+                height: 28,
+                rgb: [0xfa, 0xfa, 0xfa],
+            },
+            Check::Rect {
+                x: 0,
+                y: 36,
+                width: 16,
+                height: 28,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 64,
+                width: 640,
+                height: 8,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 72,
+                width: 640,
+                height: 28,
+                rgb: [0xe3, 0xf2, 0xfd],
+            },
+            Check::Rect {
+                x: 16,
+                y: 100,
+                width: 624,
+                height: 28,
+                rgb: [0xfa, 0xfa, 0xfa],
+            },
+            Check::Rect {
+                x: 0,
+                y: 100,
+                width: 16,
+                height: 28,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 128,
+                width: 640,
+                height: CANVAS_HEIGHT - 128,
+                rgb: WHITE,
+            },
+        ],
+        "list-group" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 4,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 4,
+                width: 640,
+                height: 36,
+                rgb: [0xf5, 0xf5, 0xf5],
+            },
+            Check::Rect {
+                x: 0,
+                y: 40,
+                width: 640,
+                height: 8,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 48,
+                width: 640,
+                height: 36,
+                rgb: [0xf5, 0xf5, 0xf5],
+            },
+            Check::Rect {
+                x: 0,
+                y: 84,
+                width: 640,
+                height: 8,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 0,
+                y: 92,
+                width: 640,
+                height: 36,
+                rgb: [0xf5, 0xf5, 0xf5],
+            },
+            Check::Rect {
+                x: 0,
+                y: 128,
+                width: 640,
+                height: CANVAS_HEIGHT - 128,
+                rgb: WHITE,
+            },
+        ],
+        "notice" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 10,
+                y: 26,
+                width: 620,
+                height: 1,
+                rgb: [0xf9, 0xa8, 0x25],
+            },
+            Check::Rect {
+                x: 10,
+                y: 26,
+                width: 1,
+                height: 38,
+                rgb: [0xf9, 0xa8, 0x25],
+            },
+            Check::Rect {
+                x: 629,
+                y: 26,
+                width: 1,
+                height: 38,
+                rgb: [0xf9, 0xa8, 0x25],
+            },
+            Check::Rect {
+                x: 10,
+                y: 63,
+                width: 620,
+                height: 1,
+                rgb: [0xf9, 0xa8, 0x25],
+            },
+            Check::Rect {
+                x: 11,
+                y: 27,
+                width: 618,
+                height: 36,
+                rgb: [0xff, 0xf8, 0xe1],
+            },
+            Check::Rect {
+                x: 0,
+                y: 64,
+                width: 640,
+                height: CANVAS_HEIGHT - 64,
+                rgb: WHITE,
+            },
+        ],
+        "progress" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 16,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 20,
+                y: 36,
+                width: 180,
+                height: 20,
+                rgb: [0x26, 0xa6, 0x9a],
+            },
+            Check::Rect {
+                x: 200,
+                y: 36,
+                width: 120,
+                height: 20,
+                rgb: [0xcf, 0xd8, 0xdc],
+            },
+            Check::Rect {
+                x: 0,
+                y: 56,
+                width: 640,
+                height: CANVAS_HEIGHT - 56,
+                rgb: WHITE,
+            },
+        ],
         _ => &[],
     }
 }
@@ -981,18 +1360,26 @@ mod tests {
         // table entry (the suite is fixture-aware; silent gaps hide
         // regressions). Keep in sync when fixtures are added.
         for id in [
+            "article",
             "banner",
             "basic",
+            "blockquote",
             "cards",
+            "code-block",
+            "divider",
             "empty",
+            "faq",
             "footer",
             "form",
             "hero",
             "image",
             "layout-flex",
             "links",
+            "list-group",
             "lists",
             "nested",
+            "notice",
+            "progress",
             "sidebar",
             "styles",
             "swatches",
