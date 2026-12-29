@@ -67,6 +67,20 @@ pub enum TextDirection {
     BottomToTop,
 }
 
+impl TextDirection {
+    /// Whether the direction is horizontal (left-to-right or right-to-left).
+    ///
+    /// Bidi run segmentation and line breaking (v0, D31) support horizontal
+    /// directions only; vertical writing modes are a later refinement.
+    #[must_use]
+    pub fn is_horizontal(&self) -> bool {
+        matches!(
+            self,
+            TextDirection::LeftToRight | TextDirection::RightToLeft
+        )
+    }
+}
+
 impl From<TextDirection> for rustybuzz::Direction {
     fn from(direction: TextDirection) -> Self {
         match direction {
@@ -238,6 +252,16 @@ mod tests {
         // The test font is a single-face font: index 1 must fail.
         let result = shape(TEST_FONT, 1, "A", TextDirection::LeftToRight);
         assert_eq!(result, Err(ShapeError::InvalidFont));
+    }
+
+    #[test]
+    fn should_report_horizontal_only_for_horizontal_directions() {
+        // v0 bidi/line-breaking support (D31): horizontal directions qualify;
+        // vertical ones do not.
+        assert!(TextDirection::LeftToRight.is_horizontal());
+        assert!(TextDirection::RightToLeft.is_horizontal());
+        assert!(!TextDirection::TopToBottom.is_horizontal());
+        assert!(!TextDirection::BottomToTop.is_horizontal());
     }
 
     #[test]
