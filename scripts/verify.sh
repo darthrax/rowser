@@ -82,4 +82,14 @@ else
   echo "site-smoke: SKIPPED (xvfb-run not available)" >&2
 fi
 
+# Headless screenshot: render the placeholder page to a PNG and compare it
+# byte-for-byte against the committed reference (docs/decisions.md D24). The
+# CPU-rasterizer path is deterministic, so no display is needed; any change to
+# rendering or encoding must consciously refresh the reference fixture.
+echo "== screenshot reference =="
+screenshot_dir="$(mktemp -d)"
+trap 'rm -rf "$screenshot_dir"' EXIT
+cargo run --quiet -p rowser-app -- --screenshot "$screenshot_dir/shot.png"
+cmp "$screenshot_dir/shot.png" fixtures/screenshots/sample-page.png
+
 echo "verify: OK"
