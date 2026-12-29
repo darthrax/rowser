@@ -17,6 +17,7 @@ members = [
     "crates/rowser-media",
     "crates/rowser-ui",
     "crates/rowser-shell",
+    "crates/rowser-smoke",
 ]
 
 [workspace.package]

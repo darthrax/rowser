@@ -1,0 +1,16 @@
+[package]
+name = "rowser-smoke"
+description = "Site-smoke harness: runs the browser app through its bounded lifecycle against a local fixture suite and reports pass/fail."
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "rowser_smoke"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rowser-smoke"
+path = "src/main.rs"

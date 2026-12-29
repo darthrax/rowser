@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Form controls</title>
+</head>
+<body>
+<h1>Form controls</h1>
+<form action="#" method="get">
+<label for="name">Name</label>
+<input id="name" name="name" type="text" value="ada">
+<br>
+<label for="color">Color</label>
+<select id="color" name="color">
+<option value="red">Red</option>
+<option value="green" selected>Green</option>
+<option value="blue">Blue</option>
+</select>
+<br>
+<label><input type="checkbox" name="notify" checked> Notify me</label>
+<br>
+<fieldset>
+<legend>Plan</legend>
+<label><input type="radio" name="plan" value="free" checked> Free</label>
+<label><input type="radio" name="plan" value="pro"> Pro</label>
+</fieldset>
+<br>
+<label for="notes">Notes</label>
+<textarea id="notes" name="notes" rows="3">hello</textarea>
+<br>
+<button type="submit">Send</button>
+</form>
+</body>
+</html>
