@@ -20,6 +20,7 @@
 //! machine-independent (D24/D30); real-face matching via
 //! [`rowse_text::FontSystem`] is a recorded refinement.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use rowser_layout::{
@@ -28,6 +29,9 @@ use rowser_layout::{
 };
 use rowser_render::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
 use rowser_text::{PlacedGlyph, rasterize_glyph};
+
+use crate::form::{ToggleKind, toggle_kind};
+use crate::hit::RunPath;
 
 /// Errors from [`display_list`]: only the glyph raster seam can fail, and
 /// layout already validated the font data, face, and font size, so a
@@ -58,33 +62,53 @@ const CANVAS_CLEAR: Color = Color::WHITE;
 /// ring is interaction chrome, not page content.
 const FOCUS_RING: Color = Color::new(0, 95, 204, 255);
 
+/// The v0 control-box color (leg 25): a fixed dark border and checked
+/// mark for checkbox/radio controls. A constant like [`FOCUS_RING`] — the
+/// real value is a UA-stylesheet matter (recorded refinement).
+const CONTROL_BOX: Color = Color::BLACK;
+
 /// Builds the display list for a laid-out document: white clear, then the
 /// root box painted in tree order (backgrounds, solid borders, nested
-/// blocks, glyph blits), plus the focus ring for `focus` when it names a
-/// laid-out run (leg 21; `None` paints no ring — the default path is
-/// unchanged).
+/// blocks, glyph blits), the control boxes for the checkbox/radio runs
+/// (leg 25, over their suppressed placeholder ink), plus the focus ring
+/// for `focus` when it names a laid-out run (leg 21; `None` paints no
+/// ring — the default path is unchanged). `checked` maps the toggled
+/// controls' run paths to their checked state (leg 25); a run without an
+/// entry paints its identity's seed checkedness.
 pub(crate) fn display_list(
     result: &LayoutResult,
     text: &TextContext<'_>,
     focus: Option<&[usize]>,
+    checked: &BTreeMap<RunPath, bool>,
 ) -> Result<DisplayList, PaintError> {
     let mut list = DisplayList::new();
     list.push(PaintOp::Clear {
         color: CANVAS_CLEAR,
     });
-    paint_box(&mut list, &result.root, text, focus)?;
+    paint_box(
+        &mut list,
+        &result.root,
+        text,
+        focus,
+        checked,
+        &mut Vec::new(),
+    )?;
     Ok(list)
 }
 
 /// Paints one laid-out box in tree order: background, border strips, then
 /// children (blocks recurse, inline groups blit glyphs at the group's font
 /// size and ink color). `focus` routes through the box's children by index
-/// toward the focused run's ring (leg 21).
+/// toward the focused run's ring (leg 21); `checked` resolves the control
+/// boxes' checked state (leg 25); `path` accumulates the child indices
+/// from the root (the [`RunPath`] prefix) for the checked lookup.
 fn paint_box(
     list: &mut DisplayList,
     laid: &LaidBox,
     text: &TextContext<'_>,
     focus: Option<&[usize]>,
+    checked: &BTreeMap<RunPath, bool>,
+    path: &mut Vec<usize>,
 ) -> Result<(), PaintError> {
     let style = &laid.style;
     // Background over the border box (the initial `background-clip` is
@@ -99,13 +123,48 @@ fn paint_box(
     for (index, child) in laid.children.iter().enumerate() {
         // The focus path routes through this box's children by index; only
         // the matching child carries the rest of the path.
-        let rest = focus.and_then(|path| (path.first() == Some(&index)).then(|| &path[1..]));
+        let rest = focus
+            .and_then(|focus_path| (focus_path.first() == Some(&index)).then(|| &focus_path[1..]));
         match child {
-            LaidChild::Block(block) => paint_box(list, block, text, rest)?,
+            LaidChild::Block(block) => {
+                path.push(index);
+                paint_box(list, block, text, rest, checked, path)?;
+                path.pop();
+            }
             LaidChild::Inline(inline) => {
-                for segment in &inline.segments {
+                path.push(index);
+                for (segment_index, segment) in inline.segments.iter().enumerate() {
+                    // Leg 25: a checkbox/radio run's placeholder value
+                    // text paints no ink — the control box stands in for
+                    // it. Attribution mirrors layout's cluster containment
+                    // (D39): a glyph belongs to the run whose byte range in
+                    // the joined text contains its cluster.
+                    let toggleable: Vec<bool> = segment
+                        .runs
+                        .iter()
+                        .map(|run| toggle_kind(run).is_some())
+                        .collect();
+                    let ranges = toggleable.iter().any(|owned| *owned).then(|| {
+                        let mut ranges = Vec::with_capacity(segment.runs.len());
+                        let mut offset = 0usize;
+                        for run in &segment.runs {
+                            ranges.push(offset..offset + run.text.len());
+                            offset += run.text.len();
+                        }
+                        ranges
+                    });
                     for line in &segment.lines {
                         for placed in &line.line.glyphs {
+                            if let Some(ranges) = &ranges {
+                                let cluster = placed.glyph.cluster as usize;
+                                let owned = ranges
+                                    .iter()
+                                    .zip(&toggleable)
+                                    .any(|(range, owned)| *owned && range.contains(&cluster));
+                                if owned {
+                                    continue;
+                                }
+                            }
                             push_glyph(
                                 list,
                                 text,
@@ -115,6 +174,25 @@ fn paint_box(
                                 style.color,
                                 *placed,
                             )?;
+                        }
+                    }
+                    // Control boxes (leg 25): a checkbox/radio run paints
+                    // its box — border plus checked mark — per fragment,
+                    // over the suppressed placeholder ink. The checked
+                    // state resolves from the toggles map by the run's
+                    // full path, falling back to the identity's seed.
+                    for (run_index, run) in segment.runs.iter().enumerate() {
+                        let Some(kind) = toggle_kind(run) else {
+                            continue;
+                        };
+                        let base = run.identity.as_ref().is_some_and(|id| id.checked);
+                        path.push(segment_index);
+                        path.push(run_index);
+                        let is_checked = checked.get(path).copied().unwrap_or(base);
+                        path.pop();
+                        path.pop();
+                        for fragment in &run.fragments {
+                            push_control_box(list, fragment, is_checked, kind);
                         }
                     }
                 }
@@ -127,10 +205,84 @@ fn paint_box(
                 {
                     push_focus_ring(list, laid_run);
                 }
+                path.pop();
             }
         }
     }
     Ok(())
+}
+
+/// Paints one checkbox/radio control box (leg 25): a 1 px border ring
+/// around a square one fragment's content height (the font em height,
+/// D39) on a side, plus — when checked — the checked mark: an inset
+/// square, a check-block for a checkbox and a dot for a radio. The box
+/// sits at the run's pen start over the line's content area; the run's
+/// placeholder value text paints no ink (suppressed upstream), so the
+/// box stands in for the control's look. Strips pixel-snap like every
+/// rect (D23); a wrapped run paints one box per fragment (the focus
+/// ring's precedent).
+fn push_control_box(list: &mut DisplayList, fragment: &RectF, checked: bool, kind: ToggleKind) {
+    let side = fragment.height;
+    // Border ring: top, right, bottom, left (the push_borders order).
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x,
+            y: fragment.y,
+            width: side,
+            height: 1.0,
+        },
+        CONTROL_BOX,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x + side - 1.0,
+            y: fragment.y + 1.0,
+            width: 1.0,
+            height: side - 2.0,
+        },
+        CONTROL_BOX,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x,
+            y: fragment.y + side - 1.0,
+            width: side,
+            height: 1.0,
+        },
+        CONTROL_BOX,
+    );
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x,
+            y: fragment.y + 1.0,
+            width: 1.0,
+            height: side - 2.0,
+        },
+        CONTROL_BOX,
+    );
+    if !checked {
+        return;
+    }
+    // The checked mark: an inset square — wider for a checkbox (the
+    // check-block), narrower for a radio (the dot).
+    let inset = match kind {
+        ToggleKind::Checkbox => side / 4.0,
+        ToggleKind::Radio => side * 3.0 / 8.0,
+    };
+    push_snapped(
+        list,
+        RectF {
+            x: fragment.x + inset,
+            y: fragment.y + inset,
+            width: side - 2.0 * inset,
+            height: side - 2.0 * inset,
+        },
+        CONTROL_BOX,
+    );
 }
 
 /// Returns a copy of `list` with every op shifted up by `dy` pixels: rect
@@ -362,10 +514,11 @@ mod tests {
             .expect("the fixture font is valid; layout must not fail")
     }
 
-    /// Builds the display list for `html` without focus (panics on the
-    /// impossible raster-seam failure).
+    /// Builds the display list for `html` without focus or toggles
+    /// (panics on the impossible raster-seam failure).
     fn list_of(html: &str) -> DisplayList {
-        display_list(&layout(html), &TEXT, None).expect("the fixture font must rasterize")
+        display_list(&layout(html), &TEXT, None, &BTreeMap::new())
+            .expect("the fixture font must rasterize")
     }
 
     #[test]
@@ -626,7 +779,7 @@ mod tests {
     #[test]
     fn should_paint_a_focus_ring_around_the_focused_run() {
         let result = layout(RING_HTML);
-        let list = display_list(&result, &TEXT, Some(&ring_path()))
+        let list = display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new())
             .expect("the fixture font must rasterize");
         // Fragment (20, 20, 17.6, 16.0) -> ring strips, snapped:
         // top (19, 19, 19, 1), right (37, 20, 1, 16),
@@ -647,18 +800,19 @@ mod tests {
         // The default path is unchanged: no focus -> no ring strips (the
         // byte-compared gate references cover the pixel side).
         let result = layout(RING_HTML);
-        let list = display_list(&result, &TEXT, None).expect("the fixture font must rasterize");
+        let list = display_list(&result, &TEXT, None, &BTreeMap::new())
+            .expect("the fixture font must rasterize");
         assert!(ring_strips(&list).is_empty(), "no ring without focus");
         // An invalid focus path (no such child) must not panic or paint.
-        let invalid = display_list(&result, &TEXT, Some(&[0, 9, 0]))
+        let invalid = display_list(&result, &TEXT, Some(&[0, 9, 0]), &BTreeMap::new())
             .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&invalid).is_empty(),
             "an invalid path paints no ring"
         );
         // A path ending at a block child (never a run) paints no ring.
-        let truncated =
-            display_list(&result, &TEXT, Some(&[0])).expect("the fixture font must rasterize");
+        let truncated = display_list(&result, &TEXT, Some(&[0]), &BTreeMap::new())
+            .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&truncated).is_empty(),
             "a truncated path paints no ring"
@@ -673,7 +827,7 @@ mod tests {
             "<body><style>div { width: 40px }</style>\
              <div>AB <span>AB AB</span></div></body>",
         );
-        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 1]))
+        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 1]), &BTreeMap::new())
             .expect("the fixture font must rasterize");
         assert_eq!(
             ring_strips(&list).len(),
@@ -687,7 +841,7 @@ mod tests {
         // body > div > p > inline > segment 0 > run 0: the path routes
         // through both block levels.
         let result = layout("<body><div><p><a href=\"x\">AB</a></p></div></body>");
-        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 0, 0]))
+        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 0, 0]), &BTreeMap::new())
             .expect("the fixture font must rasterize");
         assert_eq!(ring_strips(&list).len(), 4, "one fragment, four strips");
     }
@@ -696,7 +850,7 @@ mod tests {
     fn should_rasterize_the_focus_ring_pixels() {
         let result = layout(RING_HTML);
         let mut fb = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, Some(&ring_path()))
+        display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new())
             .expect("the fixture font must rasterize")
             .rasterize(&mut fb);
         let ring = ring_color();
@@ -709,9 +863,148 @@ mod tests {
         assert_eq!(fb.pixel(18, 19), Some(Color::WHITE));
         // Without focus the same pixel is blank.
         let mut blank = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, None)
+        display_list(&result, &TEXT, None, &BTreeMap::new())
             .expect("the fixture font must rasterize")
             .rasterize(&mut blank);
         assert_eq!(blank.pixel(19, 19), Some(Color::WHITE));
+    }
+
+    // --- Control boxes (leg 25) -------------------------------------------------
+    //
+    // Geometry: a bare body's inline group sits at the origin; a default
+    // checkbox's value "on" shapes to two unmapped glyphs (.notdef advance
+    // 300 units each: 4.8 px at 16 px em) — the fragment is
+    // (0, 0, 9.6, 16.0). The control box is a 16 px square (the fragment's
+    // content height) at the fragment's origin: 1 px border strips plus,
+    // when checked, the inset mark.
+
+    /// The v0 control-box color (must match the implementation constant).
+    fn box_color() -> Color {
+        Color::BLACK
+    }
+
+    /// Counts the control-box-colored fill rects in a list.
+    fn box_strips(list: &DisplayList) -> Vec<Rect> {
+        list.ops()
+            .iter()
+            .filter_map(|op| match op {
+                PaintOp::FillRect { rect, color } if *color == box_color() => Some(*rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_paint_an_unchecked_control_box() {
+        // Border strips (top, right, bottom, left) of the (0, 0, 16, 16)
+        // box: (0,0,16,1), (15,1,1,14), (0,15,16,1), (0,1,1,14).
+        let list = list_of("<body><input type=\"checkbox\"></body>");
+        assert_eq!(
+            box_strips(&list),
+            vec![
+                Rect::new(0, 0, 16, 1),
+                Rect::new(15, 1, 1, 14),
+                Rect::new(0, 15, 16, 1),
+                Rect::new(0, 1, 1, 14),
+            ],
+            "the unchecked box: border only"
+        );
+        // The box paints without focus — it is the control's look, not
+        // interaction chrome (every list_of call passes None focus).
+    }
+
+    #[test]
+    fn should_paint_the_checked_mark_only_when_checked() {
+        // The checked attribute seeds the checked state: a checkbox mark
+        // is an inset square (side/4 = 4 px: the (4, 4, 8, 8) check-block).
+        let checked = list_of("<body><input type=\"checkbox\" checked></body>");
+        let strips = box_strips(&checked);
+        assert_eq!(strips.len(), 5, "4 border strips + the mark");
+        assert!(strips.contains(&Rect::new(4, 4, 8, 8)), "the check-block");
+        // Without the attribute: no mark.
+        let unchecked = list_of("<body><input type=\"checkbox\"></body>");
+        assert_eq!(box_strips(&unchecked).len(), 4, "no mark without the seed");
+        // A radio's mark is the narrower dot (3*side/8 = 6 px inset).
+        let radio = list_of("<body><input type=\"radio\" checked></body>");
+        let strips = box_strips(&radio);
+        assert_eq!(strips.len(), 5);
+        assert!(strips.contains(&Rect::new(6, 6, 4, 4)), "the radio dot");
+    }
+
+    #[test]
+    fn should_honor_a_toggled_override_over_the_seed() {
+        // The toggles map overrides the identity's seed in both directions
+        // (the lookup keys by the run's full path: [0, 0, 0] here).
+        let mut toggles = BTreeMap::new();
+        toggles.insert(vec![0, 0, 0], true);
+        let result = layout("<body><input type=\"checkbox\"></body>");
+        let list =
+            display_list(&result, &TEXT, None, &toggles).expect("the fixture font must rasterize");
+        assert!(
+            box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
+            "toggled on over an unchecked seed"
+        );
+        let mut toggles = BTreeMap::new();
+        toggles.insert(vec![0, 0, 0], false);
+        let result = layout("<body><input type=\"checkbox\" checked></body>");
+        let list =
+            display_list(&result, &TEXT, None, &toggles).expect("the fixture font must rasterize");
+        assert_eq!(
+            box_strips(&list).len(),
+            4,
+            "toggled off over a checked seed"
+        );
+    }
+
+    #[test]
+    fn should_route_the_checked_lookup_through_nested_blocks() {
+        // A checkbox inside a div resolves its override at the full path
+        // [0, 0, 0, 0] (div child 0 > inline child 0 > segment 0 > run 0).
+        let mut toggles = BTreeMap::new();
+        toggles.insert(vec![0, 0, 0, 0], true);
+        let result = layout("<body><div><input type=\"checkbox\"></div></body>");
+        let list =
+            display_list(&result, &TEXT, None, &toggles).expect("the fixture font must rasterize");
+        assert!(
+            box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
+            "the nested checkbox honors its override"
+        );
+    }
+
+    #[test]
+    fn should_suppress_the_placeholder_glyphs_of_a_toggleable_run() {
+        // A checkbox whose value maps ("A"): without suppression the value
+        // text would blit next to the box; the placeholder ink is gone.
+        let list = list_of("<body><input type=\"checkbox\" value=\"A\"></body>");
+        assert!(
+            !list
+                .ops()
+                .iter()
+                .any(|op| matches!(op, PaintOp::DrawGlyph { .. })),
+            "the checkbox's placeholder text paints no ink: {:?}",
+            list.ops()
+        );
+        assert_eq!(box_strips(&list).len(), 4, "the box still paints");
+        // A text input's value is NOT suppressed (it is not toggleable).
+        let list = list_of("<body><input type=\"text\" value=\"A\"></body>");
+        assert!(
+            list.ops()
+                .iter()
+                .any(|op| matches!(op, PaintOp::DrawGlyph { .. })),
+            "the text input's ink stays"
+        );
+        // The suppression attribution spans runs: a mapped toggleable run
+        // between mapped text runs suppresses only its own glyphs.
+        let list = list_of("<body>A<input type=\"checkbox\" value=\"B\">C</body>");
+        let blits: Vec<_> = list
+            .ops()
+            .iter()
+            .filter(|op| matches!(op, PaintOp::DrawGlyph { .. }))
+            .collect();
+        assert_eq!(
+            blits.len(),
+            2,
+            "the two text glyphs stay, the checkbox's go"
+        );
     }
 }

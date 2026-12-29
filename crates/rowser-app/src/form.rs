@@ -19,8 +19,10 @@
 //! shapes with fresh hit geometry.
 //!
 //! v0 limits (recorded refinements): the caret is state-only — no caret
-//! glyph paints yet; checkbox/radio toggling and control-box rendering are
-//! the coupled next slice; the editable input-type set is text/password.
+//! glyph paints yet; the editable input-type set is text/password.
+//! Checkbox/radio toggling landed with leg 25 (the control-box rendering
+//! lives in the paint layer — see [`crate::page`]); select option
+//! navigation and button activation wait for their own slices.
 
 use std::collections::BTreeMap;
 
@@ -63,10 +65,15 @@ struct Edit {
 /// the control run's [`RunPath`]: an edit seeds lazily from the run's
 /// current text, survives focus moving away and back (the value persists,
 /// as in a browser), and feeds the re-layout override map ([`Self::values`]).
+/// Leg 25 adds the toggled controls' checked state ([`Self::toggles`]) —
+/// the same per-path liveness for checkbox/radio controls.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct FormState {
     /// The edited controls' state, keyed by run path.
     edits: BTreeMap<RunPath, Edit>,
+    /// The toggled controls' checked state (leg 25), keyed by run path:
+    /// an explicit override of the identity's `checked` seed.
+    toggles: BTreeMap<RunPath, bool>,
 }
 
 impl FormState {
@@ -83,6 +90,33 @@ impl FormState {
             .iter()
             .map(|(path, edit)| (path.clone(), edit.value.clone()))
             .collect()
+    }
+
+    /// The toggled controls' checked state keyed by run path — the display
+    /// list's checked source (leg 25): a run without an override paints
+    /// its identity's seed checkedness.
+    #[must_use]
+    pub(crate) fn checked(&self) -> &BTreeMap<RunPath, bool> {
+        &self.toggles
+    }
+
+    /// Whether the checkbox/radio at `path` is checked: the stored toggle
+    /// if any, else `base` (the identity's `checked` seed — the leg 25
+    /// attribute's presence).
+    #[must_use]
+    pub(crate) fn is_checked(&self, path: &RunPath, base: bool) -> bool {
+        self.toggles.get(path).copied().unwrap_or(base)
+    }
+
+    /// Stores the checked state of the control at `path` (an explicit
+    /// toggle override). `base` is the identity's seed — it decides the
+    /// current state while no override exists yet. Returns whether the
+    /// effective state changed — the caller re-presents only on a change
+    /// (the [`Self::apply_key`] precedent: no pixel change, no re-present).
+    pub(crate) fn set_checked(&mut self, path: &RunPath, base: bool, checked: bool) -> bool {
+        let current = self.is_checked(path, base);
+        self.toggles.insert(path.clone(), checked);
+        current != checked
     }
 
     /// Applies one form key to the control at `path`. `base` is the run's
@@ -148,9 +182,8 @@ impl FormState {
 /// `<textarea>`, or an `<input>` whose type is text-like. The v0 editable
 /// set is `"text"` (the HTML default) and `"password"`; widening it (email,
 /// search, …) and masking password input are recorded refinements.
-/// Checkbox/radio toggling, select option navigation, and button activation
-/// wait for control-box rendering (the coupled next slice). Fails closed:
-/// an input without a known type is not editable.
+/// Select option navigation and button activation wait for their own
+/// slices. Fails closed: an input without a known type is not editable.
 pub(crate) fn is_text_editable(run: &LaidRun) -> bool {
     match run.identity.as_ref() {
         Some(identity) if identity.tag == "textarea" => true,
@@ -160,6 +193,40 @@ pub(crate) fn is_text_editable(run: &LaidRun) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Which toggleable control a run is (leg 25): a checkbox flips its
+/// checked state on every toggle; a radio checks itself and unchecks its
+/// same-name siblings (the group semantics — [`crate::hit::radio_siblings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToggleKind {
+    /// `<input type="checkbox">`.
+    Checkbox,
+    /// `<input type="radio">`.
+    Radio,
+}
+
+/// The run's toggle kind from its identity (leg 25): a checkbox/radio
+/// input toggles; every other run — including the other input types —
+/// does not. Fails closed like [`is_text_editable`]: an input without a
+/// known type is not toggleable.
+#[must_use = "the point of the call is the classification"]
+pub(crate) fn toggle_kind(run: &LaidRun) -> Option<ToggleKind> {
+    match run.identity.as_ref() {
+        Some(identity) if identity.tag == "input" => match identity.input_type.as_deref() {
+            Some("checkbox") => Some(ToggleKind::Checkbox),
+            Some("radio") => Some(ToggleKind::Radio),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the run is a toggleable control (leg 25): a checkbox/radio
+/// input ([`toggle_kind`]).
+#[must_use = "the point of the call is the classification"]
+pub(crate) fn is_toggleable(run: &LaidRun) -> bool {
+    toggle_kind(run).is_some()
 }
 
 /// The byte offset of the character at character index `caret` (the value
@@ -183,6 +250,23 @@ fn char_range(value: &str, index: usize) -> Option<std::ops::Range<usize>> {
 mod tests {
     use super::*;
     use rowser_layout::RunIdentity;
+
+    /// A run with the given tag/input-type identity (the classification
+    /// tests' fixture shape).
+    fn identity(tag: &str, input_type: Option<&str>) -> LaidRun {
+        LaidRun {
+            text: String::new(),
+            style: Default::default(),
+            identity: Some(RunIdentity {
+                tag: tag.to_owned(),
+                href: None,
+                input_type: input_type.map(str::to_owned),
+                name: None,
+                checked: false,
+            }),
+            fragments: Vec::new(),
+        }
+    }
 
     /// The focused control's run path in the test fixtures.
     fn path() -> Vec<usize> {
@@ -287,16 +371,6 @@ mod tests {
 
     #[test]
     fn should_treat_only_text_like_inputs_and_textareas_as_editable() {
-        let identity = |tag: &str, input_type: Option<&str>| LaidRun {
-            text: String::new(),
-            style: Default::default(),
-            identity: Some(RunIdentity {
-                tag: tag.to_owned(),
-                href: None,
-                input_type: input_type.map(str::to_owned),
-            }),
-            fragments: Vec::new(),
-        };
         assert!(is_text_editable(&identity("textarea", None)));
         assert!(is_text_editable(&identity("input", Some("text"))));
         assert!(is_text_editable(&identity("input", Some("password"))));
@@ -314,5 +388,83 @@ mod tests {
             fragments: Vec::new(),
         };
         assert!(!is_text_editable(&bare), "plain text is not a control");
+    }
+
+    // --- Checkbox/radio toggling (leg 25) ------------------------------------
+
+    #[test]
+    fn should_classify_only_checkbox_and_radio_runs_as_toggleable() {
+        assert_eq!(
+            toggle_kind(&identity("input", Some("checkbox"))),
+            Some(ToggleKind::Checkbox)
+        );
+        assert_eq!(
+            toggle_kind(&identity("input", Some("radio"))),
+            Some(ToggleKind::Radio)
+        );
+        assert_eq!(toggle_kind(&identity("input", Some("text"))), None);
+        assert_eq!(toggle_kind(&identity("input", None)), None, "fail closed");
+        assert_eq!(toggle_kind(&identity("textarea", None)), None);
+        assert_eq!(toggle_kind(&identity("select", None)), None);
+        assert_eq!(toggle_kind(&identity("button", None)), None);
+        assert_eq!(toggle_kind(&identity("a", None)), None);
+        assert!(is_toggleable(&identity("input", Some("radio"))));
+        let bare = LaidRun {
+            text: String::new(),
+            style: Default::default(),
+            identity: None,
+            fragments: Vec::new(),
+        };
+        assert!(!is_toggleable(&bare), "plain text is not toggleable");
+    }
+
+    #[test]
+    fn should_toggle_a_checked_state_against_its_seed() {
+        let mut form = FormState::new();
+        let path = path();
+        // No override yet: the identity's seed rules.
+        assert!(!form.is_checked(&path, false));
+        assert!(
+            form.is_checked(&path, true),
+            "the seed decides without a toggle"
+        );
+        // A toggle stores an explicit override.
+        assert!(
+            form.set_checked(&path, false, true),
+            "false -> true is a change"
+        );
+        assert!(
+            form.is_checked(&path, false),
+            "the override rules over the seed"
+        );
+        assert!(
+            !form.set_checked(&path, false, true),
+            "re-setting the same state changes nothing"
+        );
+        assert!(
+            form.set_checked(&path, false, false),
+            "true -> false is a change"
+        );
+        // The overrides map carries the stored state for painting.
+        assert_eq!(form.checked().get(&path), Some(&false));
+    }
+
+    #[test]
+    fn should_keep_toggles_per_control_path_and_apart_from_edits() {
+        let mut form = FormState::new();
+        form.set_checked(&path(), false, true);
+        form.set_checked(&other_path(), true, false);
+        assert_eq!(form.checked().len(), 2);
+        assert!(form.is_checked(&path(), false), "the override wins");
+        assert!(!form.is_checked(&other_path(), true), "the override wins");
+        // Toggles and edits are separate state: an edit never seeds a
+        // toggle and vice versa.
+        assert!(form.values().is_empty());
+        form.apply_key(&path(), "AB", &FormKey::Character("C".into()));
+        assert_eq!(form.values().len(), 1);
+        assert!(
+            form.is_checked(&path(), false),
+            "the edit left the toggle alone"
+        );
     }
 }

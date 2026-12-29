@@ -12,13 +12,16 @@
 //! degrades once: the window stays, rendering stops, the run still exits
 //! cleanly.
 //!
-//! Interaction (leg 18, D37; leg 21): keyboard (arrow/page/home/end),
-//! wheel, and left-click events drive the pure state machines —
-//! [`crate::scroll::ScrollState`] for scrolling and [`crate::hit`] for
-//! hit-testing and focus. A real content page re-rasterizes its built
-//! display list on scroll (translate + raster, no re-layout) and rebuilds
-//! it on a focus change (the ring paints in document coordinates and
-//! translates with the list). The placeholder page fits the canvas, so
+//! Interaction (leg 18, D37; leg 21; leg 24; leg 25): keyboard
+//! (arrow/page/home/end, form editing, Space), wheel, and left-click
+//! events drive the pure state machines —
+//! [`crate::scroll::ScrollState`] for scrolling, [`crate::hit`] for
+//! hit-testing and focus, and [`crate::form::FormState`] for form editing
+//! and checkbox/radio toggling. A real content page re-rasterizes its
+//! built display list on scroll (translate + raster, no re-layout),
+//! rebuilds it on a focus or toggle change (the ring and the control
+//! boxes paint in document coordinates and translate with the list), and
+//! re-layouts it on a form edit. The placeholder page fits the canvas, so
 //! input is a no-op on it.
 //!
 //! v0 semantics: the page is rasterized once at
@@ -46,8 +49,8 @@ use rowser_layout::TextContext;
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 
 use crate::content::{self, ContentError, Page};
-use crate::form::{FormKey, FormState};
-use crate::hit::{self, FocusState};
+use crate::form::{FormKey, FormState, ToggleKind};
+use crate::hit::{self, FocusState, RunPath};
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH, sample_page};
 use crate::scroll::{ScrollInput, ScrollState};
 
@@ -203,17 +206,31 @@ impl WindowApp {
         }
     }
 
-    /// Handles one pressed keyboard event (leg 24): a focused
-    /// text-editable control captures the key (form editing); otherwise the
-    /// navigation keys scroll the page (D37). The focused-control check
-    /// reads the laid-out tree through [`hit::run_at`], so the placeholder
-    /// (no page) and plain text never capture.
+    /// Handles one pressed keyboard event (leg 24, leg 25): a focused
+    /// text-editable control captures the key (form editing); Space
+    /// toggles a focused checkbox/radio; otherwise the navigation keys
+    /// scroll the page (D37). The focused-control checks read the
+    /// laid-out tree through [`hit::run_at`], so the placeholder (no
+    /// page) and plain text never capture.
     fn apply_key(&mut self, key: &Key) {
         if self.focused_is_text_editable() {
             self.apply_form_key(key);
+        } else if Self::is_space(key) && self.focused_is_toggleable() {
+            // Leg 25: Space is the checkbox/radio activation key.
+            if let Some(path) = self.focus.focused().cloned()
+                && self.toggle_at(&path)
+            {
+                self.repaint();
+            }
         } else if let Some(input) = Self::scroll_input(key) {
             self.apply_scroll(input);
         }
+    }
+
+    /// Whether the pressed key is Space (leg 25): the winit character key
+    /// for `" "` — the checkbox/radio activation key.
+    fn is_space(key: &Key) -> bool {
+        matches!(key, Key::Character(text) if text == " ")
     }
 
     /// Whether the focused run is a text-editable control (leg 24): a
@@ -226,6 +243,59 @@ impl WindowApp {
             return false;
         };
         hit::run_at(page.result(), path).is_some_and(crate::form::is_text_editable)
+    }
+
+    /// Whether the focused run is a toggleable control (leg 25): a
+    /// checkbox/radio input ([`crate::form::is_toggleable`]).
+    fn focused_is_toggleable(&self) -> bool {
+        let Some(page) = self.page.as_ref() else {
+            return false;
+        };
+        let Some(path) = self.focus.focused() else {
+            return false;
+        };
+        hit::run_at(page.result(), path).is_some_and(crate::form::is_toggleable)
+    }
+
+    /// Applies a checkbox/radio toggle at `path` (leg 25): a checkbox
+    /// flips its checked state; a radio checks itself and unchecks its
+    /// same-name siblings ([`hit::radio_siblings`] — the group semantics).
+    /// Returns whether any visible checked state changed — the caller
+    /// re-presents only on a change (the form-edit precedent: no pixel
+    /// change, no re-present). Toggling changes no geometry, so no
+    /// re-layout is needed — the display-list rebuild carries it.
+    fn toggle_at(&mut self, path: &RunPath) -> bool {
+        // The run's identity facts, extracted before mutating the state.
+        let Some(page) = self.page.as_ref() else {
+            return false;
+        };
+        let Some(run) = hit::run_at(page.result(), path) else {
+            return false;
+        };
+        let Some(kind) = crate::form::toggle_kind(run) else {
+            return false;
+        };
+        let base = run.identity.as_ref().is_some_and(|id| id.checked);
+        let siblings = match kind {
+            ToggleKind::Radio => {
+                let name = run
+                    .identity
+                    .as_ref()
+                    .and_then(|id| id.name.clone())
+                    .unwrap_or_default();
+                hit::radio_siblings(page.result(), path, &name)
+            }
+            ToggleKind::Checkbox => Vec::new(),
+        };
+        let current = self.form.is_checked(path, base);
+        // A radio always checks itself (re-clicking a checked radio is a
+        // no-op); a checkbox flips.
+        let next = matches!(kind, ToggleKind::Radio) || !current;
+        let mut changed = self.form.set_checked(path, base, next);
+        for (sibling, sibling_base) in siblings {
+            changed |= self.form.set_checked(&sibling, sibling_base, false);
+        }
+        changed
     }
 
     /// Applies one key to the focused text-editable control (leg 24): the
@@ -260,6 +330,7 @@ impl WindowApp {
         };
         if let Err(err) = page.relayout(
             &overrides,
+            self.form.checked(),
             SAMPLE_WIDTH,
             self.focus.focused().map(Vec::as_slice),
             &text,
@@ -276,16 +347,14 @@ impl WindowApp {
         hit::run_at(page.result(), path).map(|run| run.text.clone())
     }
 
-    /// Applies one left-click (leg 21): maps the last cursor position onto
-    /// document coordinates (the D26 v0 stretch plus the D37 scroll
-    /// offset), hit-tests the laid-out tree over the D39 fragments, and on
-    /// a focus change rebuilds the display list with the new focus and
-    /// re-presents. A no-op without a built page, a known cursor position,
-    /// or a degenerate surface.
+    /// Applies one left-click (leg 21, leg 25): maps the last cursor
+    /// position onto document coordinates (the D26 v0 stretch plus the D37
+    /// scroll offset), hit-tests the laid-out tree over the D39 fragments,
+    /// focuses the hit run, and — when the hit is a checkbox/radio —
+    /// toggles it. Re-presents on a focus change or a checked-state
+    /// change. A no-op without a built page, a known cursor position, or
+    /// a degenerate surface.
     fn apply_click(&mut self) {
-        let Some(page) = self.page.as_mut() else {
-            return;
-        };
         let Some(cursor) = self.cursor else {
             return;
         };
@@ -298,19 +367,48 @@ impl WindowApp {
         ) else {
             return;
         };
-        let target = hit::hit_test(page.result(), x, y);
-        if !self.focus.click(target.as_ref()) {
-            return;
+        // The hit phase reads the kept tree; the mutation phase (focus,
+        // toggle) follows once the hit's borrow has served its last use.
+        let target = {
+            let Some(page) = self.page.as_ref() else {
+                return;
+            };
+            hit::hit_test(page.result(), x, y)
+        };
+        let mut changed = self.focus.click(target.as_ref());
+        // Leg 25: a checkbox/radio click toggles it whether or not focus
+        // changed — re-clicking the same control toggles it again.
+        let toggle_path = target
+            .as_ref()
+            .and_then(|hit| crate::form::toggle_kind(hit.run).map(|_| hit.path.clone()));
+        if let Some(path) = toggle_path {
+            changed |= self.toggle_at(&path);
         }
+        if changed {
+            self.repaint();
+        }
+    }
+
+    /// Rebuilds the display list with the current focus and checked state
+    /// and re-presents it (leg 25: the focus ring, the control boxes, and
+    /// the toggles all live in the display list). Keeps the last frame on
+    /// failure (the D26 degrade policy — the build-time rasterization of
+    /// the same content already succeeded, so a failure signals an
+    /// internal inconsistency, D35).
+    fn repaint(&mut self) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
         };
-        if let Err(err) = page.rebuild(self.focus.focused().map(|path| path.as_slice()), &text) {
-            // The build-time rasterization of the same content already
-            // succeeded, so this signals an internal inconsistency (D35):
-            // keep the last frame and the window (D26 degrade policy).
-            eprintln!("rowser-app: focus rebuild failed ({err}); keeping the last frame");
+        if let Err(err) = page.rebuild(
+            self.focus.focused().map(Vec::as_slice),
+            self.form.checked(),
+            &text,
+        ) {
+            eprintln!("rowser-app: repaint failed ({err}); keeping the last frame");
             return;
         }
         self.framebuffer = content::raster(page, self.scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
@@ -681,5 +779,154 @@ mod tests {
         assert!(app.focus.focused().is_some(), "the link focuses");
         app.apply_key(&Key::Character("C".into()));
         assert_eq!(app.framebuffer.pixel(C_INK.0, C_INK.1), Some(Color::WHITE));
+    }
+
+    // --- Checkbox/radio toggling (leg 25) --------------------------------------
+    //
+    // The toggle fixture's geometry: a default checkbox's value "on"
+    // shapes to two unmapped glyphs (.notdef advance 300 units each:
+    // 4.8 px at 16 px em) — the fragment is (0, 0, 9.6, 16.0); the
+    // control box is the 16 px square at the origin; the checked mark
+    // (a checkbox check-block) covers (4, 4, 8, 8). The surface maps
+    // 1:1 at scroll 0, so window px are document px.
+
+    /// The toggle fixture: a default (unchecked) checkbox at the origin.
+    const CHECKBOX_HTML: &str = "<body><input type=\"checkbox\"></body>";
+    /// A pixel inside the checked mark (4..12 x 4..12).
+    const MARK_INK: (i32, i32) = (8, 8);
+
+    #[test]
+    fn should_toggle_a_clicked_checkbox() {
+        let mut app = app_over(CHECKBOX_HTML);
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::WHITE),
+            "unchecked: no mark"
+        );
+        // Click inside the checkbox's fragment: it focuses and toggles —
+        // the checked mark paints into the re-presented framebuffer.
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the checkbox focuses");
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::BLACK),
+            "the checked mark appears"
+        );
+        // Re-clicking the same checkbox toggles it back (focus unchanged).
+        app.apply_click();
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::WHITE),
+            "toggled back off"
+        );
+    }
+
+    #[test]
+    fn should_toggle_a_focused_checkbox_with_space() {
+        let mut app = app_over(CHECKBOX_HTML);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::BLACK),
+            "clicked: checked"
+        );
+        // Space toggles the focused checkbox (the browser key for it).
+        app.apply_key(&Key::Character(" ".into()));
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::WHITE),
+            "space toggled it off"
+        );
+        app.apply_key(&Key::Character(" ".into()));
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::BLACK),
+            "space toggled it on"
+        );
+        // A non-space key does not toggle (the focused control is not
+        // text-editable, so the key falls through to the scroll path —
+        // which Space and "C" are not).
+        app.apply_key(&Key::Character("C".into()));
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::BLACK),
+            "no toggle without space"
+        );
+    }
+
+    #[test]
+    fn should_check_a_clicked_radio_and_uncheck_its_group_sibling() {
+        // Two same-name radios: the second starts checked (its dot
+        // paints); clicking the first checks it and unchecks the sibling.
+        // Geometry (measured, D39 precedent): "free " (4 unmapped glyphs
+        // + the gap space's advance) and "pro" are adjacent runs — the
+        // second radio's fragment starts at x 24.0 (19.2 ink + 4.8 gap
+        // space); its box snaps to (24, 0, 16, 16) and its checked dot
+        // (3*side/8 inset) to (30, 6, 4, 4).
+        let html = "<body><input type=\"radio\" name=\"plan\" value=\"free\">\n\
+                    <input type=\"radio\" name=\"plan\" value=\"pro\" checked></body>";
+        let mut app = app_over(html);
+        assert_eq!(
+            app.framebuffer.pixel(31, 8),
+            Some(Color::BLACK),
+            "the checked radio's dot paints"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(8, 8),
+            Some(Color::WHITE),
+            "the unchecked radio has no mark"
+        );
+        // Click the first radio (inside its fragment): it checks and
+        // unchecks the sibling — both marks move.
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.framebuffer.pixel(8, 8),
+            Some(Color::BLACK),
+            "the clicked radio checks"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(31, 8),
+            Some(Color::WHITE),
+            "its sibling unchecks"
+        );
+        // Clicking the checked radio moves the check back (the group
+        // keeps exactly one member checked).
+        app.cursor = Some(PhysicalPosition::new(27.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.framebuffer.pixel(8, 8),
+            Some(Color::WHITE),
+            "the old radio unchecks"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(31, 8),
+            Some(Color::BLACK),
+            "the clicked radio checks"
+        );
+    }
+
+    #[test]
+    fn should_not_toggle_a_checkbox_clicked_outside_its_fragment() {
+        // A miss blurs and toggles nothing.
+        let mut app = app_over(CHECKBOX_HTML);
+        app.cursor = Some(PhysicalPosition::new(300.0, 8.0));
+        app.apply_click();
+        assert_eq!(app.focus.focused(), None, "a miss blurs");
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::WHITE),
+            "no toggle on a miss"
+        );
+        // Without focus, Space is not captured either.
+        let mut app = app_over(CHECKBOX_HTML);
+        app.apply_key(&Key::Character(" ".into()));
+        assert_eq!(
+            app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
+            Some(Color::WHITE),
+            "no toggle without focus"
+        );
     }
 }

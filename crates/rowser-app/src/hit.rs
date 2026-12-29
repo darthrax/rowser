@@ -28,7 +28,8 @@ use rowser_layout::{LaidBox, LaidChild, LaidRun, LayoutResult, RectF};
 /// the group, then the run index within the segment. Example: `[0, 1, 0]`
 /// is the root's child 0 (a block box) → its child 1 (an inline group) →
 /// segment 0 → run 0. The path is the run's identity for focus: stable
-/// for the built page (v0 never relayouts, D26).
+/// for the built page and across re-layouts (the tree structure is
+/// edit-invariant, D42).
 pub(crate) type RunPath = Vec<usize>;
 
 /// One hit-test result: the run under the point and how to reach it.
@@ -149,6 +150,71 @@ fn is_control_tag(tag: &str) -> bool {
     matches!(tag, "input" | "select" | "textarea" | "button")
 }
 
+/// The radio group siblings of the run at `exclude` (leg 25): every radio
+/// input run whose identity carries the same `name`, excluding `exclude`
+/// itself — the group a check spreads over when a radio toggles (the
+/// radio-group semantics live in the app's toggle state, D42's hybrid).
+/// Each entry carries the sibling's path and its identity's seed
+/// checkedness (the toggle state seeds from it). A nameless radio groups
+/// with nothing: callers pass the clicked radio's `name` (or "" — which
+/// matches no named radio).
+#[must_use = "the sibling list is the point of the call"]
+pub(crate) fn radio_siblings(
+    result: &LayoutResult,
+    exclude: &[usize],
+    name: &str,
+) -> Vec<(RunPath, bool)> {
+    let mut out = Vec::new();
+    let mut prefix = Vec::new();
+    collect_radio_siblings(&result.root, &mut prefix, exclude, name, &mut out);
+    out
+}
+
+/// Recursive half of [`radio_siblings`]: walks the kept tree building run
+/// paths (the [`hit_test`] walk's shape) and collects the same-name radio
+/// runs, excluding `exclude`.
+fn collect_radio_siblings(
+    laid: &LaidBox,
+    prefix: &mut Vec<usize>,
+    exclude: &[usize],
+    name: &str,
+    out: &mut Vec<(RunPath, bool)>,
+) {
+    for (index, child) in laid.children.iter().enumerate() {
+        match child {
+            LaidChild::Block(block) => {
+                prefix.push(index);
+                collect_radio_siblings(block, prefix, exclude, name, out);
+                prefix.pop();
+            }
+            LaidChild::Inline(inline) => {
+                for (segment, segment_laid) in inline.segments.iter().enumerate() {
+                    for (run, laid_run) in segment_laid.runs.iter().enumerate() {
+                        let Some(identity) = laid_run.identity.as_ref() else {
+                            continue;
+                        };
+                        if identity.tag != "input"
+                            || identity.input_type.as_deref() != Some("radio")
+                            || identity.name.as_deref() != Some(name)
+                        {
+                            continue;
+                        }
+                        prefix.push(index);
+                        prefix.push(segment);
+                        prefix.push(run);
+                        if prefix != exclude {
+                            out.push((prefix.clone(), identity.checked));
+                        }
+                        prefix.pop();
+                        prefix.pop();
+                        prefix.pop();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whether the point `(x, y)` lies inside `rect` (half-open on the right
 /// and bottom edges: `[x, x + width) x [y, y + height)`).
 fn contains(rect: &RectF, x: f32, y: f32) -> bool {
@@ -229,6 +295,8 @@ mod tests {
                 tag: "a".to_owned(),
                 href: Some("basic.html".to_owned()),
                 input_type: None,
+                name: None,
+                checked: false,
             }),
             "the anchor carries its identity (D39)"
         );
@@ -470,6 +538,75 @@ mod tests {
             focus.focused(),
             first_path.as_ref(),
             "the focus moved to a different control"
+        );
+    }
+
+    // --- Radio groups (leg 25) ------------------------------------------------
+
+    #[test]
+    fn should_find_radio_siblings_by_name_and_exclude_the_clicked_run() {
+        // Three adjacent radios: two "plan" (the first checked) and one
+        // "other". The newlines between them are whitespace-only parts —
+        // no runs of their own, their gap space joins the preceding run
+        // (D39 grouping) — so the radios are runs 0/1/2 of segment 0.
+        let result = layout(
+            "<body><input type=\"radio\" name=\"plan\" value=\"free\" checked>\n\
+             <input type=\"radio\" name=\"plan\" value=\"pro\">\n\
+             <input type=\"radio\" name=\"other\" value=\"x\"></body>",
+        );
+        let radios: Vec<(RunPath, String, bool)> = (0..3)
+            .filter_map(|run_index| {
+                let laid_run = run_at(&result, &[0, 0, run_index])?;
+                let identity = laid_run.identity.as_ref()?;
+                Some((
+                    vec![0, 0, run_index],
+                    identity.name.clone().unwrap_or_default(),
+                    identity.checked,
+                ))
+            })
+            .collect();
+        assert_eq!(radios.len(), 3, "three radio runs found");
+        assert_eq!(radios[0].1, "plan");
+        assert_eq!(radios[1].1, "plan");
+        assert_eq!(radios[2].1, "other");
+        // Clicking the first "plan" radio surfaces the second as its
+        // sibling, carrying the sibling's seed checkedness.
+        let siblings = radio_siblings(&result, &radios[0].0, "plan");
+        assert_eq!(
+            siblings,
+            vec![(radios[1].0.clone(), false)],
+            "the second plan radio, unchecked"
+        );
+        // The seed checkedness travels with the sibling: clicking the
+        // second surfaces the first, checked.
+        let siblings = radio_siblings(&result, &radios[1].0, "plan");
+        assert_eq!(
+            siblings,
+            vec![(radios[0].0.clone(), true)],
+            "the first plan radio, checked"
+        );
+        // A different name is a different group.
+        assert!(
+            radio_siblings(&result, &radios[2].0, "other").is_empty(),
+            "no sibling shares the name"
+        );
+        // A name with no radios finds none.
+        assert!(radio_siblings(&result, &[], "missing").is_empty());
+    }
+
+    #[test]
+    fn should_find_radio_siblings_across_block_levels() {
+        // The walk spans block levels: radios inside a div are still found.
+        let result = layout(
+            "<body><div><input type=\"radio\" name=\"g\" value=\"a\">\n\
+             <input type=\"radio\" name=\"g\" value=\"b\"></div></body>",
+        );
+        // The root box is the body; the div is its child 0, the div's
+        // inline group its child 0: the runs are [0, 0, 0, 0] and
+        // [0, 0, 0, 1].
+        assert_eq!(
+            radio_siblings(&result, &[0, 0, 0, 0], "g"),
+            vec![(vec![0, 0, 0, 1], false)]
         );
     }
 }

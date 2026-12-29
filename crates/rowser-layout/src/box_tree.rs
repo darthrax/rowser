@@ -97,6 +97,15 @@ pub struct RunIdentity {
     /// every other tag. Leg 24: the app reads the focused control's type
     /// from the identity to decide editability without the DOM.
     pub input_type: Option<String>,
+    /// The `name` attribute of a form control run (leg 25): the radio
+    /// group key the app spreads a check over; `None` for non-controls
+    /// and for controls without the attribute.
+    pub name: Option<String>,
+    /// Whether a checkbox/radio input starts checked — its `checked`
+    /// attribute's presence (leg 25); `false` for every other run. The
+    /// live toggled state lives in the app (`FormState`, D42's hybrid);
+    /// this is the attribute's seed.
+    pub checked: bool,
 }
 
 /// Builds the layout tree for `document` under `sheet`: the root box is the
@@ -271,6 +280,23 @@ fn identity_for(element: &Element) -> RunIdentity {
         } else {
             None
         },
+        name: if is_control(&element.name) {
+            // Leg 25: the control's `name` attribute — the radio group
+            // key the app spreads a check over.
+            element.attribute("name").map(str::to_owned)
+        } else {
+            None
+        },
+        checked: element.name == "input"
+            && matches!(
+                element
+                    .attribute("type")
+                    .unwrap_or("text")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "checkbox" | "radio"
+            )
+            && element.attribute("checked").is_some(),
     }
 }
 
@@ -584,7 +610,9 @@ mod tests {
             Some(RunIdentity {
                 tag: "span".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             }),
             "the <span> carries its tag identity"
         );
@@ -625,7 +653,9 @@ mod tests {
             Some(&RunIdentity {
                 tag: "a".to_owned(),
                 href: Some("basic.html".to_owned()),
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             })
         );
         assert_eq!(
@@ -633,7 +663,9 @@ mod tests {
             Some(&RunIdentity {
                 tag: "a".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             }),
             "an <a> without href is not a link target"
         );
@@ -642,7 +674,9 @@ mod tests {
             Some(&RunIdentity {
                 tag: "a".to_owned(),
                 href: Some("#top".to_owned()),
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             })
         );
     }
@@ -676,7 +710,9 @@ mod tests {
             Some(RunIdentity {
                 tag: "span".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             })
         );
     }
@@ -830,7 +866,9 @@ mod tests {
             Some(RunIdentity {
                 tag: "foo".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             }),
             "unknown inline tags keep their identity"
         );
@@ -860,6 +898,8 @@ mod tests {
                 tag: "input".to_owned(),
                 href: None,
                 input_type: Some("text".to_owned()),
+                name: None,
+                checked: false,
             }),
             "the input carries its tag identity"
         );
@@ -877,12 +917,77 @@ mod tests {
                 tag: "input".to_owned(),
                 href: None,
                 input_type: Some("checkbox".to_owned()),
+                name: None,
+                checked: false,
             })
         );
         // An explicit value wins.
         let root = build_html("<body><input type=\"radio\" value=\"pro\"></body>");
         let runs = &first_inline(&root)[0].runs;
         assert_eq!(run_texts(runs), ["pro"], "the radio's value attribute");
+    }
+
+    #[test]
+    fn should_carry_the_name_and_checked_attributes_on_control_identities() {
+        // Leg 25: the identity carries the control's static toggle
+        // metadata — the `name` (the radio group key) and the `checked`
+        // attribute's seed checkedness.
+        let root = build_html("<body><input type=\"checkbox\" name=\"notify\" checked></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "input".to_owned(),
+                href: None,
+                input_type: Some("checkbox".to_owned()),
+                name: Some("notify".to_owned()),
+                checked: true,
+            }),
+            "the checkbox carries its name and checked seed"
+        );
+        // A radio without `checked` starts unchecked; its name still seeds.
+        let root = build_html("<body><input type=\"radio\" name=\"plan\" value=\"pro\"></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "input".to_owned(),
+                href: None,
+                input_type: Some("radio".to_owned()),
+                name: Some("plan".to_owned()),
+                checked: false,
+            })
+        );
+        // Checkedness is gated on the checkbox/radio types: a text input
+        // keeps its name but never starts checked. (It carries a value —
+        // an empty-valued control produces no run, the D41 refinement.)
+        let root = build_html("<body><input type=\"text\" name=\"q\" value=\"x\" checked></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "input".to_owned(),
+                href: None,
+                input_type: Some("text".to_owned()),
+                name: Some("q".to_owned()),
+                checked: false,
+            }),
+            "a text input's checked attribute carries no checkedness"
+        );
+        // Non-controls carry no name/checkedness even with the attributes.
+        let root = build_html("<body><span name=\"x\" checked>AB</span></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            runs[0].identity,
+            Some(RunIdentity {
+                tag: "span".to_owned(),
+                href: None,
+                input_type: None,
+                name: None,
+                checked: false,
+            }),
+            "fail closed: only form controls carry toggle metadata"
+        );
     }
 
     #[test]
@@ -912,7 +1017,9 @@ mod tests {
             Some(RunIdentity {
                 tag: "select".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             })
         );
     }
@@ -935,7 +1042,9 @@ mod tests {
             Some(RunIdentity {
                 tag: "textarea".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             })
         );
     }
@@ -950,7 +1059,9 @@ mod tests {
             Some(RunIdentity {
                 tag: "button".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             })
         );
     }
@@ -977,6 +1088,8 @@ mod tests {
                 tag: "input".to_owned(),
                 href: None,
                 input_type: Some("checkbox".to_owned()),
+                name: None,
+                checked: false,
             }),
             "the control keeps its own identity inside the label"
         );
@@ -985,7 +1098,9 @@ mod tests {
             Some(RunIdentity {
                 tag: "label".to_owned(),
                 href: None,
-                input_type: None
+                input_type: None,
+                name: None,
+                checked: false,
             }),
             "the label text carries the label identity"
         );

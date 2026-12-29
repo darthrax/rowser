@@ -752,6 +752,8 @@ mod tests {
                 tag: "a".to_owned(),
                 href: Some("basic.html".to_owned()),
                 input_type: None,
+                name: None,
+                checked: false,
             })
         );
         assert_eq!(run.fragments.len(), 1, "short text stays on one line");

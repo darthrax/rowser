@@ -104,7 +104,13 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   the "Accents…" paragraph starts with mapped 'A' (y 32..48).
 /// - `form`: the only mapped glyph is 'C' of the "Color" label — the
 ///   second inline segment's first line (y 32..48); every other label
-///   is unmapped.
+///   is unmapped. Leg 25's control boxes paint: the checkbox (checked
+///   seed) on the "Notify me" line (y 48..64) — a 16 px box at the
+///   origin with the (4, 52, 8, 8) check-block; the "plan" radios on
+///   the fieldset line (y 64..80) — free (checked) box (24, 64, 16, 16)
+///   with the (30, 70, 4, 4) dot, pro (unchecked) box (72, 64, 16, 16)
+///   border only. (The radios' pens carry the gap spaces: "Plan " and
+///   "free " advance the pen 4.8 px past their ink — measured, D39.)
 /// - `empty`/`lists`/`table`: no paintable content in v0 (no UA list
 ///   markers or table layout, no mapped glyphs) — the uniform white
 ///   canvas pins that nothing stray paints.
@@ -146,6 +152,48 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 width: 64,
                 height: 16,
             },
+            // Leg 25: the control boxes — the checkbox (checked seed)
+            // and the two "plan" radios (free checked, pro unchecked).
+            Check::Pixel {
+                x: 0,
+                y: 48,
+                rgb: [0, 0, 0],
+            }, // the checkbox box's top border
+            Check::Pixel {
+                x: 8,
+                y: 56,
+                rgb: [0, 0, 0],
+            }, // the check-block's interior
+            Check::Pixel {
+                x: 8,
+                y: 49,
+                rgb: WHITE,
+            }, // the box interior above the mark: no stray ink
+            Check::Pixel {
+                x: 24,
+                y: 64,
+                rgb: [0, 0, 0],
+            }, // the free radio box's top border
+            Check::Pixel {
+                x: 32,
+                y: 72,
+                rgb: [0, 0, 0],
+            }, // the free radio's checked dot
+            Check::Pixel {
+                x: 27,
+                y: 67,
+                rgb: WHITE,
+            }, // the free radio interior: no stray ink
+            Check::Pixel {
+                x: 72,
+                y: 64,
+                rgb: [0, 0, 0],
+            }, // the pro radio box's top border
+            Check::Pixel {
+                x: 80,
+                y: 72,
+                rgb: WHITE,
+            }, // the pro radio: unchecked, no mark
         ],
         "image" => &[
             Check::Rect {
