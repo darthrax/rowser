@@ -24,29 +24,35 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rowser_layout::{
-    BorderStyle, BoxStyle, LaidBox, LaidChild, LaidRun, LayoutResult, Length, RectF, Side,
-    TextContext,
+    BorderStyle, BoxStyle, LaidBox, LaidChild, LaidRun, LaidSegment, LayoutResult, Length, RectF,
+    Side, TextContext,
 };
 use rowser_render::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
-use rowser_text::{PlacedGlyph, rasterize_glyph};
+use rowser_text::{PlacedGlyph, font_metrics, rasterize_glyph};
 
 use crate::form::{ToggleKind, toggle_kind};
 use crate::hit::RunPath;
 
-/// Errors from [`display_list`]: only the glyph raster seam can fail, and
-/// layout already validated the font data, face, and font size, so a
-/// failure here signals an internal inconsistency rather than bad input.
+/// Errors from [`display_list`]: only the glyph raster and caret
+/// font-metrics seams can fail, and layout already validated the font
+/// data, face, and font size, so a failure here signals an internal
+/// inconsistency rather than bad input.
 #[derive(Debug)]
 pub(crate) enum PaintError {
     /// Glyph rasterization rejected the font data, face index, size, or
     /// glyph id.
     Raster(rowser_text::RasterError),
+    /// The caret's font-metrics read rejected the font data or face
+    /// (leg 33): layout validated the same seam for the same face, so a
+    /// failure here signals an internal inconsistency (D35).
+    Metrics(rowser_text::MetricsError),
 }
 
 impl fmt::Display for PaintError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Raster(err) => write!(f, "glyph rasterization failed: {err}"),
+            Self::Metrics(err) => write!(f, "caret font metrics failed: {err}"),
         }
     }
 }
@@ -67,19 +73,27 @@ const FOCUS_RING: Color = Color::new(0, 95, 204, 255);
 /// real value is a UA-stylesheet matter (recorded refinement).
 const CONTROL_BOX: Color = Color::BLACK;
 
+/// The v0 caret color (leg 33): the focus-ring chrome color — the caret
+/// is interaction chrome like the ring, not UA content (the real value
+/// is a UA-stylesheet matter; a recorded refinement).
+const CARET: Color = Color::new(0, 95, 204, 255);
+
 /// Builds the display list for a laid-out document: white clear, then the
 /// root box painted in tree order (backgrounds, solid borders, nested
 /// blocks, glyph blits), the control boxes for the checkbox/radio runs
 /// (leg 25, over their suppressed placeholder ink), plus the focus ring
 /// for `focus` when it names a laid-out run (leg 21; `None` paints no
-/// ring — the default path is unchanged). `checked` maps the toggled
-/// controls' run paths to their checked state (leg 25); a run without an
-/// entry paints its identity's seed checkedness.
+/// ring — the default path is unchanged) and — when `focus` names a
+/// text-editable run — the caret bar at `caret`'s character index (leg
+/// 33; `None` paints no caret). `checked` maps the toggled controls' run
+/// paths to their checked state (leg 25); a run without an entry paints
+/// its identity's seed checkedness.
 pub(crate) fn display_list(
     result: &LayoutResult,
     text: &TextContext<'_>,
     focus: Option<&[usize]>,
     checked: &BTreeMap<RunPath, bool>,
+    caret: Option<usize>,
 ) -> Result<DisplayList, PaintError> {
     let mut list = DisplayList::new();
     list.push(PaintOp::Clear {
@@ -91,6 +105,7 @@ pub(crate) fn display_list(
         text,
         focus,
         checked,
+        caret,
         &mut Vec::new(),
     )?;
     Ok(list)
@@ -108,6 +123,7 @@ fn paint_box(
     text: &TextContext<'_>,
     focus: Option<&[usize]>,
     checked: &BTreeMap<RunPath, bool>,
+    caret: Option<usize>,
     path: &mut Vec<usize>,
 ) -> Result<(), PaintError> {
     let style = &laid.style;
@@ -128,7 +144,7 @@ fn paint_box(
         match child {
             LaidChild::Block(block) => {
                 path.push(index);
-                paint_box(list, block, text, rest, checked, path)?;
+                paint_box(list, block, text, rest, checked, caret, path)?;
                 path.pop();
             }
             LaidChild::Inline(inline) => {
@@ -219,6 +235,29 @@ fn paint_box(
                         inline.segments.get(*segment).and_then(|s| s.runs.get(*run))
                 {
                     push_focus_ring(list, laid_run);
+                }
+                // The caret glyph (leg 33): the focused text-editable
+                // control paints a 1 px bar at its caret offset — the
+                // same [segment, run] routing and the same fail-closed
+                // editability check as the editing seam.
+                if let Some(caret) = caret
+                    && let Some([seg_index, run_index]) = rest
+                    && let Some(laid_run) = inline
+                        .segments
+                        .get(*seg_index)
+                        .and_then(|s| s.runs.get(*run_index))
+                    && crate::form::is_text_editable(laid_run)
+                    && let Some(segment) = inline.segments.get(*seg_index)
+                {
+                    push_caret(
+                        list,
+                        text,
+                        inline.left,
+                        style.font_size_px,
+                        segment,
+                        *run_index,
+                        caret,
+                    )?;
                 }
                 path.pop();
             }
@@ -428,6 +467,106 @@ fn push_focus_ring(list: &mut DisplayList, run: &LaidRun) {
     }
 }
 
+/// Paints one caret bar (leg 33): a 1 px rect at the caret offset's pen
+/// over the caret's line content area, in the [`CARET`] chrome color.
+/// The pen mirrors layout's internal `pen_at` (D45): the first glyph at
+/// or after the offset, else the last glyph's advance point, else 0 —
+/// glyph positions are relative to the group's left edge. An empty
+/// intrinsic control (D45's box) carries the caret inside its 1 px ring.
+/// Fails closed (paints nothing) when the segment carries no lines.
+fn push_caret(
+    list: &mut DisplayList,
+    text: &TextContext<'_>,
+    group_left: f32,
+    size_px: f32,
+    segment: &LaidSegment,
+    run_index: usize,
+    caret: usize,
+) -> Result<(), PaintError> {
+    let run = &segment.runs[run_index];
+    // An empty intrinsic control's caret sits inside its D45 ring.
+    if run.text.is_empty() && run.intrinsic_box {
+        if let Some(fragment) = run.fragments.first() {
+            push_snapped(
+                list,
+                RectF {
+                    x: fragment.x + 1.0,
+                    y: fragment.y + 1.0,
+                    width: 1.0,
+                    height: fragment.height - 2.0,
+                },
+                CARET,
+            );
+        }
+        return Ok(());
+    }
+    // The caret character index -> the byte offset in the run's text (the
+    // run's text is the control's current value after an edit relayout);
+    // an index past the end lands at the text's end.
+    let byte_in_run = run
+        .text
+        .char_indices()
+        .nth(caret)
+        .map(|(byte, _)| byte)
+        .unwrap_or(run.text.len());
+    // The run's byte range in the segment's joined text: the runs' texts
+    // concatenate to it (D39's invariant; layout attributes glyphs by
+    // cluster containment against the same joined text).
+    let run_start: usize = segment.runs[..run_index]
+        .iter()
+        .map(|run| run.text.len())
+        .sum();
+    let offset = run_start + byte_in_run;
+    // The caret's line: the first line with a glyph at or after the
+    // offset (the pen_at rule); a glyph-less run lands on the last line.
+    let Some(line) = segment
+        .lines
+        .iter()
+        .find(|laid| {
+            laid.line
+                .glyphs
+                .iter()
+                .any(|placed| placed.glyph.cluster as usize >= offset)
+        })
+        .or_else(|| segment.lines.last())
+    else {
+        return Ok(());
+    };
+    let metrics = font_metrics(text.font_data, text.face_index).map_err(PaintError::Metrics)?;
+    let units_per_em = metrics.units_per_em;
+    let pen = caret_pen_x(&line.line.glyphs, offset, size_px, units_per_em);
+    let ascent_px = metrics.ascent / units_per_em * size_px;
+    let height_px = metrics.height() / units_per_em * size_px;
+    push_snapped(
+        list,
+        RectF {
+            x: group_left + pen,
+            y: line.baseline_y - ascent_px,
+            width: 1.0,
+            height: height_px,
+        },
+        CARET,
+    );
+    Ok(())
+}
+
+/// The pen x at a byte offset of the shaped text on a laid line, in px
+/// relative to the line box's left edge — the caret's mirror of layout's
+/// internal `pen_at` (D45): the first glyph at or after the offset; the
+/// last glyph's advance point when the offset ends the line; 0 for a
+/// glyph-less line. Glyphs are in logical order (clusters ascend in LTR
+/// — v0 shapes LTR).
+fn caret_pen_x(glyphs: &[PlacedGlyph], offset: usize, size_px: f32, units_per_em: f32) -> f32 {
+    for placed in glyphs {
+        if placed.glyph.cluster as usize >= offset {
+            return placed.x_px;
+        }
+    }
+    glyphs.last().map_or(0.0, |placed| {
+        placed.x_px + placed.glyph.x_advance as f32 * size_px / units_per_em
+    })
+}
+
 /// Tiles the border ring with four [`PaintOp::FillRect`] strips (top,
 /// right, bottom, left — a deterministic order; solid borders are a single
 /// color, so corner overlap is invisible).
@@ -580,7 +719,7 @@ mod tests {
     /// Builds the display list for `html` without focus or toggles
     /// (panics on the impossible raster-seam failure).
     fn list_of(html: &str) -> DisplayList {
-        display_list(&layout(html), &TEXT, None, &BTreeMap::new())
+        display_list(&layout(html), &TEXT, None, &BTreeMap::new(), None)
             .expect("the fixture font must rasterize")
     }
 
@@ -842,7 +981,7 @@ mod tests {
     #[test]
     fn should_paint_a_focus_ring_around_the_focused_run() {
         let result = layout(RING_HTML);
-        let list = display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new())
+        let list = display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new(), None)
             .expect("the fixture font must rasterize");
         // Fragment (20, 20, 17.6, 16.0) -> ring strips, snapped:
         // top (19, 19, 19, 1), right (37, 20, 1, 16),
@@ -863,18 +1002,18 @@ mod tests {
         // The default path is unchanged: no focus -> no ring strips (the
         // byte-compared gate references cover the pixel side).
         let result = layout(RING_HTML);
-        let list = display_list(&result, &TEXT, None, &BTreeMap::new())
+        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), None)
             .expect("the fixture font must rasterize");
         assert!(ring_strips(&list).is_empty(), "no ring without focus");
         // An invalid focus path (no such child) must not panic or paint.
-        let invalid = display_list(&result, &TEXT, Some(&[0, 9, 0]), &BTreeMap::new())
+        let invalid = display_list(&result, &TEXT, Some(&[0, 9, 0]), &BTreeMap::new(), None)
             .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&invalid).is_empty(),
             "an invalid path paints no ring"
         );
         // A path ending at a block child (never a run) paints no ring.
-        let truncated = display_list(&result, &TEXT, Some(&[0]), &BTreeMap::new())
+        let truncated = display_list(&result, &TEXT, Some(&[0]), &BTreeMap::new(), None)
             .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&truncated).is_empty(),
@@ -890,7 +1029,7 @@ mod tests {
             "<body><style>div { width: 40px }</style>\
              <div>AB <span>AB AB</span></div></body>",
         );
-        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 1]), &BTreeMap::new())
+        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 1]), &BTreeMap::new(), None)
             .expect("the fixture font must rasterize");
         assert_eq!(
             ring_strips(&list).len(),
@@ -904,8 +1043,14 @@ mod tests {
         // body > div > p > inline > segment 0 > run 0: the path routes
         // through both block levels.
         let result = layout("<body><div><p><a href=\"x\">AB</a></p></div></body>");
-        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 0, 0]), &BTreeMap::new())
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&[0, 0, 0, 0, 0]),
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("the fixture font must rasterize");
         assert_eq!(ring_strips(&list).len(), 4, "one fragment, four strips");
     }
 
@@ -913,7 +1058,7 @@ mod tests {
     fn should_rasterize_the_focus_ring_pixels() {
         let result = layout(RING_HTML);
         let mut fb = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new())
+        display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new(), None)
             .expect("the fixture font must rasterize")
             .rasterize(&mut fb);
         let ring = ring_color();
@@ -926,7 +1071,7 @@ mod tests {
         assert_eq!(fb.pixel(18, 19), Some(Color::WHITE));
         // Without focus the same pixel is blank.
         let mut blank = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, None, &BTreeMap::new())
+        display_list(&result, &TEXT, None, &BTreeMap::new(), None)
             .expect("the fixture font must rasterize")
             .rasterize(&mut blank);
         assert_eq!(blank.pixel(19, 19), Some(Color::WHITE));
@@ -1001,8 +1146,8 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0], true);
         let result = layout("<body><input type=\"checkbox\"></body>");
-        let list =
-            display_list(&result, &TEXT, None, &toggles).expect("the fixture font must rasterize");
+        let list = display_list(&result, &TEXT, None, &toggles, None)
+            .expect("the fixture font must rasterize");
         assert!(
             box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
             "toggled on over an unchecked seed"
@@ -1010,8 +1155,8 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0], false);
         let result = layout("<body><input type=\"checkbox\" checked></body>");
-        let list =
-            display_list(&result, &TEXT, None, &toggles).expect("the fixture font must rasterize");
+        let list = display_list(&result, &TEXT, None, &toggles, None)
+            .expect("the fixture font must rasterize");
         assert_eq!(
             box_strips(&list).len(),
             4,
@@ -1026,8 +1171,8 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0, 0], true);
         let result = layout("<body><div><input type=\"checkbox\"></div></body>");
-        let list =
-            display_list(&result, &TEXT, None, &toggles).expect("the fixture font must rasterize");
+        let list = display_list(&result, &TEXT, None, &toggles, None)
+            .expect("the fixture font must rasterize");
         assert!(
             box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
             "the nested checkbox honors its override"
@@ -1136,5 +1281,136 @@ mod tests {
         assert_eq!(fb.pixel(0, 8), Some(box_color), "left strip");
         // The interior stays the canvas (an empty control carries no ink).
         assert_eq!(fb.pixel(80, 8), Some(Color::WHITE));
+    }
+
+    // --- Caret glyph (leg 33) -------------------------------------------------
+    //
+    // Geometry: a bare body's inline group sits at the origin; a text
+    // input's value "AB" shapes to A (advance 8.0 px) + B (advance 9.6 px)
+    // at 16 px em — baseline 12.8, the content area spans y 0..16 (the
+    // font's ascent above, em height below, D39). The caret is a 1 px bar
+    // at the caret offset's pen over the content area, in the focus-ring
+    // chrome color; its routing mirrors the ring's (the focus path must
+    // end exactly [segment, run] at an inline group, and the run must be
+    // text-editable — fails closed like the editing seam).
+
+    /// The v0 caret color (must match the implementation constant): the
+    /// focus-ring chrome color.
+    fn caret_color() -> Color {
+        Color::new(0, 95, 204, 255)
+    }
+
+    /// The caret fixture: a text input showing "AB" at the body origin.
+    const CARET_HTML: &str = "<body><input type=\"text\" value=\"AB\"></body>";
+    /// The input run's path in [`CARET_HTML`].
+    const CARET_PATH: [usize; 3] = [0, 0, 0];
+
+    #[test]
+    fn should_paint_a_caret_bar_at_the_caret_offset() {
+        // Caret 0: the value's start — the bar sits at the group's left
+        // edge (x 0), over the content area (y 0..16).
+        let result = layout(CARET_HTML);
+        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(0))
+            .expect("the fixture font must rasterize");
+        assert!(
+            list.ops().contains(&PaintOp::FillRect {
+                rect: Rect::new(0, 0, 1, 16),
+                color: caret_color(),
+            }),
+            "caret 0: {:?}",
+            list.ops()
+        );
+        // Caret 1: between A and B — the bar sits at the A advance point
+        // (8.0 px), one px wide. (The ring's right strip snaps to x 17,
+        // so the two never collide at this position.)
+        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(1))
+            .expect("the fixture font must rasterize");
+        assert!(
+            list.ops().contains(&PaintOp::FillRect {
+                rect: Rect::new(8, 0, 1, 16),
+                color: caret_color(),
+            }),
+            "caret 1: {:?}",
+            list.ops()
+        );
+    }
+
+    #[test]
+    fn should_count_a_multibyte_character_as_one_caret_step() {
+        // "äAB": ä advances 8.8 px; caret character 1 lands between ä and
+        // A (byte 2, not byte 1) — the bar sits at the A pen (8.8 floors
+        // to 8). The caret index counts characters, like FormState.
+        let result = layout("<body><input type=\"text\" value=\"äAB\"></body>");
+        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(1))
+            .expect("the fixture font must rasterize");
+        assert!(
+            list.ops().contains(&PaintOp::FillRect {
+                rect: Rect::new(8, 0, 1, 16),
+                color: caret_color(),
+            }),
+            "the caret after ä: {:?}",
+            list.ops()
+        );
+    }
+
+    #[test]
+    fn should_paint_the_caret_inside_an_empty_controls_box() {
+        // D45's box: the caret sits inside the 1 px ring (the box
+        // fragment's interior), spanning the ring's inner height.
+        let result = layout("<body><input></body>");
+        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(0))
+            .expect("the fixture font must rasterize");
+        assert!(
+            list.ops().contains(&PaintOp::FillRect {
+                rect: Rect::new(1, 1, 1, 14),
+                color: caret_color(),
+            }),
+            "the caret inside the box: {:?}",
+            list.ops()
+        );
+    }
+
+    #[test]
+    fn should_not_paint_a_caret_on_a_non_editable_focused_run() {
+        // Fails closed like the editing seam: a focused link carries no
+        // caret — the ring only.
+        let result = layout(RING_HTML);
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&ring_path()),
+            &BTreeMap::new(),
+            Some(0),
+        )
+        .expect("the fixture font must rasterize");
+        assert_eq!(ring_strips(&list).len(), 4, "the ring only, no caret bar");
+        // No focus: the caret is unrouted (the ring's routing gates it).
+        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), Some(0))
+            .expect("the fixture font must rasterize");
+        assert!(ring_strips(&list).is_empty(), "no focus: no caret");
+        // An invalid focus path paints nothing either.
+        let list = display_list(&result, &TEXT, Some(&[0, 9, 0]), &BTreeMap::new(), Some(0))
+            .expect("the fixture font must rasterize");
+        assert!(
+            ring_strips(&list).is_empty(),
+            "an invalid path paints nothing"
+        );
+    }
+
+    #[test]
+    fn should_rasterize_the_caret_pixels() {
+        // The empty control's caret: no glyph ink anywhere, so the bar's
+        // pixels are unambiguous — inside the ring at (1, 1, 1, 14).
+        let result = layout("<body><input></body>");
+        let mut fb = Framebuffer::new(640, 360);
+        display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(0))
+            .expect("the fixture font must rasterize")
+            .rasterize(&mut fb);
+        let caret = caret_color();
+        assert_eq!(fb.pixel(1, 8), Some(caret), "the caret bar inside the ring");
+        // The box interior beside the bar stays the canvas.
+        assert_eq!(fb.pixel(2, 8), Some(Color::WHITE));
+        // The control box's own ring (black) still paints around it.
+        assert_eq!(fb.pixel(80, 0), Some(Color::BLACK), "the box's top strip");
     }
 }

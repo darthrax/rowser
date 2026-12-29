@@ -87,34 +87,40 @@ impl Page {
     }
 
     /// Rebuilds the display list with `focus` applied (the focus-change
-    /// seam, leg 21) and the toggled controls' checked state (leg 25):
-    /// the list is rebuilt from the kept tree. On failure the previous
-    /// list stays (atomic), so a broken focus or toggle never leaves a
+    /// seam, leg 21), the toggled controls' checked state (leg 25), and
+    /// the focused control's caret character index (leg 33): the list is
+    /// rebuilt from the kept tree. On failure the previous list stays
+    /// (atomic), so a broken focus, caret, or toggle never leaves a
     /// half-built page.
     pub(crate) fn rebuild(
         &mut self,
         focus: Option<&[usize]>,
         checked: &BTreeMap<RunPath, bool>,
+        caret: Option<usize>,
         text: &TextContext<'_>,
     ) -> Result<(), ContentError> {
-        let list = display_list(&self.result, text, focus, checked).map_err(ContentError::Paint)?;
+        let list =
+            display_list(&self.result, text, focus, checked, caret).map_err(ContentError::Paint)?;
         self.list = list;
         Ok(())
     }
 
-    /// Re-layouts the page with edited control values applied (the form-edit
-    /// seam, leg 24) and the toggled controls' checked state (leg 25):
-    /// rebuilds the box tree from the kept document, rewrites each edited
-    /// control's run text ([`set_run_text`]), re-runs layout at `width` px,
-    /// and rebuilds the display list with `focus` and `checked`. The tree
-    /// structure is identical to the built page (same document, same sheet),
-    /// so the run paths stay valid; an override naming a missing run is an
-    /// internal inconsistency ([`ContentError::StaleOverride`]). Atomic: on
-    /// failure the previous result/list/height stay (D35 precedent).
+    /// Re-layouts the page with edited control values applied (the
+    /// form-edit seam, leg 24), the toggled controls' checked state
+    /// (leg 25), and the focused control's caret character index (leg
+    /// 33): rebuilds the box tree from the kept document, rewrites each
+    /// edited control's run text ([`set_run_text`]), re-runs layout at
+    /// `width` px, and rebuilds the display list with `focus`, `checked`,
+    /// and `caret`. The tree structure is identical to the built page
+    /// (same document, same sheet), so the run paths stay valid; an
+    /// override naming a missing run is an internal inconsistency
+    /// ([`ContentError::StaleOverride`]). Atomic: on failure the previous
+    /// result/list/height stay (D35 precedent).
     pub(crate) fn relayout(
         &mut self,
         overrides: &BTreeMap<RunPath, String>,
         checked: &BTreeMap<RunPath, bool>,
+        caret: Option<usize>,
         width: u32,
         focus: Option<&[usize]>,
         text: &TextContext<'_>,
@@ -126,7 +132,8 @@ impl Page {
             }
         }
         let result = layout_tree(&tree, width as f32, text).map_err(ContentError::Layout)?;
-        let list = display_list(&result, text, focus, checked).map_err(ContentError::Paint)?;
+        let list =
+            display_list(&result, text, focus, checked, caret).map_err(ContentError::Paint)?;
         self.content_height = result.height_px;
         self.result = result;
         self.list = list;
@@ -140,7 +147,8 @@ pub(crate) fn build(html: &str, width: u32, text: &TextContext<'_>) -> Result<Pa
     let document = parse(html);
     let sheet = stylesheet_from_document(&document);
     let result = layout(&document, &sheet, width as f32, text).map_err(ContentError::Layout)?;
-    let list = display_list(&result, text, None, &BTreeMap::new()).map_err(ContentError::Paint)?;
+    let list =
+        display_list(&result, text, None, &BTreeMap::new(), None).map_err(ContentError::Paint)?;
     let content_height = result.height_px;
     Ok(Page {
         document,
@@ -339,7 +347,7 @@ mod tests {
     fn should_rebuild_the_list_when_focus_changes() {
         let mut page = build(RING_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
         let unfocused: Vec<_> = page.list.ops().to_vec();
-        page.rebuild(Some(&RING_PATH), &BTreeMap::new(), &fixture_text())
+        page.rebuild(Some(&RING_PATH), &BTreeMap::new(), None, &fixture_text())
             .expect("the rebuild must not fail");
         assert_ne!(
             page.list.ops(),
@@ -347,7 +355,7 @@ mod tests {
             "the focus ring changes the list"
         );
         // Rebuilding without focus restores the original list exactly.
-        page.rebuild(None, &BTreeMap::new(), &fixture_text())
+        page.rebuild(None, &BTreeMap::new(), None, &fixture_text())
             .expect("the rebuild must not fail");
         assert_eq!(page.list.ops(), unfocused.as_slice());
     }
@@ -380,8 +388,15 @@ mod tests {
         assert_eq!(glyph_blits(&page), 2, "A and B blit (the font maps them)");
         let mut overrides = BTreeMap::new();
         overrides.insert(INPUT_PATH.to_vec(), "ABC".to_owned());
-        page.relayout(&overrides, &BTreeMap::new(), 640, None, &fixture_text())
-            .expect("the relayout must not fail");
+        page.relayout(
+            &overrides,
+            &BTreeMap::new(),
+            None,
+            640,
+            None,
+            &fixture_text(),
+        )
+        .expect("the relayout must not fail");
         // The edited value shapes with fresh geometry: three blits, the
         // fragment spans the new ink (28.8 px at 16 px em).
         let run = page_run(&page, &INPUT_PATH);
@@ -404,6 +419,7 @@ mod tests {
             .relayout(
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                None,
                 640,
                 None,
                 &fixture_text(),
@@ -430,8 +446,15 @@ mod tests {
         assert_eq!(page.content_height(), 16.0, "one line before the edit");
         let mut overrides = BTreeMap::new();
         overrides.insert(INPUT_PATH.to_vec(), long);
-        page.relayout(&overrides, &BTreeMap::new(), 640, None, &fixture_text())
-            .expect("the relayout must not fail");
+        page.relayout(
+            &overrides,
+            &BTreeMap::new(),
+            None,
+            640,
+            None,
+            &fixture_text(),
+        )
+        .expect("the relayout must not fail");
         assert_eq!(page.content_height(), 48.0, "three lines of 16 px");
         assert_eq!(
             page_run(&page, &INPUT_PATH).fragments.len(),
@@ -447,7 +470,14 @@ mod tests {
         let mut overrides = BTreeMap::new();
         overrides.insert(vec![0, 9, 0], "X".to_owned());
         let err = page
-            .relayout(&overrides, &BTreeMap::new(), 640, None, &fixture_text())
+            .relayout(
+                &overrides,
+                &BTreeMap::new(),
+                None,
+                640,
+                None,
+                &fixture_text(),
+            )
             .expect_err("a missing run must fail the relayout");
         assert!(
             matches!(err, ContentError::StaleOverride(ref path) if *path == vec![0, 9, 0]),
@@ -487,12 +517,12 @@ mod tests {
         // Toggling it off drops the mark.
         let mut toggles = BTreeMap::new();
         toggles.insert(CHECKBOX_PATH.to_vec(), false);
-        page.rebuild(None, &toggles, &fixture_text())
+        page.rebuild(None, &toggles, None, &fixture_text())
             .expect("the rebuild must not fail");
         assert_eq!(fill_rects(&page), 4, "the unchecked box has no mark");
         assert_ne!(page.list.ops(), seed.as_slice());
         // Without the toggle the seed rules again — the list restores.
-        page.rebuild(None, &BTreeMap::new(), &fixture_text())
+        page.rebuild(None, &BTreeMap::new(), None, &fixture_text())
             .expect("the rebuild must not fail");
         assert_eq!(page.list.ops(), seed.as_slice());
     }
@@ -511,7 +541,7 @@ mod tests {
         values.insert(vec![0, 0, 0], "ABC".to_owned());
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 1], false);
-        page.relayout(&values, &toggles, 640, None, &fixture_text())
+        page.relayout(&values, &toggles, None, 640, None, &fixture_text())
             .expect("the relayout must not fail");
         assert_eq!(page_run(&page, &[0, 0, 0]).text, "ABC", "the edit applied");
         assert_eq!(glyph_blits(&page), 3, "the edited value shapes");
@@ -539,8 +569,15 @@ mod tests {
         );
         let mut overrides = BTreeMap::new();
         overrides.insert(vec![0, 0, 0], "AB".to_owned());
-        page.relayout(&overrides, &BTreeMap::new(), 640, None, &fixture_text())
-            .expect("the relayout must not fail");
+        page.relayout(
+            &overrides,
+            &BTreeMap::new(),
+            None,
+            640,
+            None,
+            &fixture_text(),
+        )
+        .expect("the relayout must not fail");
         let run = page_run(&page, &[0, 0, 0]);
         assert_eq!(run.text, "AB");
         assert_eq!(glyph_blits(&page), 2, "the edited value shapes");
@@ -554,5 +591,33 @@ mod tests {
             }],
             "the value's ink geometry replaces the box"
         );
+    }
+
+    // --- The caret seam (leg 33) ----------------------------------------------
+
+    #[test]
+    fn should_rebuild_the_list_with_the_caret_glyph() {
+        let mut page = build(INPUT_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
+        let no_caret: Vec<_> = page.list.ops().to_vec();
+        // Focus + a caret index paints the caret bar into the list.
+        page.rebuild(
+            Some(&INPUT_PATH),
+            &BTreeMap::new(),
+            Some(1),
+            &fixture_text(),
+        )
+        .expect("the rebuild must not fail");
+        assert_ne!(
+            page.list.ops(),
+            no_caret.as_slice(),
+            "the caret changes the list"
+        );
+        // Without the caret the focus ring only; without focus the built
+        // list restores exactly (the default path is unchanged).
+        page.rebuild(Some(&INPUT_PATH), &BTreeMap::new(), None, &fixture_text())
+            .expect("the rebuild must not fail");
+        page.rebuild(None, &BTreeMap::new(), None, &fixture_text())
+            .expect("the rebuild must not fail");
+        assert_eq!(page.list.ops(), no_caret.as_slice());
     }
 }

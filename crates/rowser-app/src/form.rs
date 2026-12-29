@@ -18,8 +18,9 @@
 //! ([`rowser_layout::set_run_text`]) and re-layouts, so the new text
 //! shapes with fresh hit geometry.
 //!
-//! v0 limits (recorded refinements): the caret is state-only — no caret
-//! glyph paints yet; the editable input-type set is text/password.
+//! v0 limits (recorded refinements): the caret glyph paints with leg 33
+//! (see [`crate::page`]) — a focused control without an edit state carries
+//! no caret; the editable input-type set is text/password.
 //! Checkbox/radio toggling landed with leg 25 (the control-box rendering
 //! lives in the paint layer — see [`crate::page`]); select option
 //! navigation and button activation wait for their own slices.
@@ -100,6 +101,15 @@ impl FormState {
         &self.toggles
     }
 
+    /// The caret's character index of the control at `path`, or `None`
+    /// when the control carries no edit (leg 33): the display list's
+    /// caret source — the caret glyph paints only while an edit state
+    /// exists (a focused control without a key press carries no caret).
+    #[must_use]
+    pub(crate) fn caret_at(&self, path: &RunPath) -> Option<usize> {
+        self.edits.get(path).map(|edit| edit.caret)
+    }
+
     /// Whether the checkbox/radio at `path` is checked: the stored toggle
     /// if any, else `base` (the identity's `checked` seed — the leg 25
     /// attribute's presence).
@@ -122,9 +132,9 @@ impl FormState {
     /// Applies one form key to the control at `path`. `base` is the run's
     /// current laid-out text: it seeds the edit on first touch (caret at
     /// the end) and is ignored afterwards (the stored value rules). Returns
-    /// whether the **value** changed — a caret-only move changes no pixels
-    /// (caret rendering is a recorded refinement), so the caller re-presents
-    /// only on `true`.
+    /// whether the **value** changed: the caller re-layouts on `true`; a
+    /// caret-only move re-presents without re-layout (the caret glyph
+    /// paints, leg 33), and a no-op changes nothing.
     pub(crate) fn apply_key(&mut self, path: &RunPath, base: &str, key: &FormKey) -> bool {
         let edit = self.edits.entry(path.clone()).or_insert_with(|| Edit {
             value: base.to_owned(),
@@ -450,6 +460,25 @@ mod tests {
         );
         // The overrides map carries the stored state for painting.
         assert_eq!(form.checked().get(&path), Some(&false));
+    }
+
+    #[test]
+    fn should_expose_the_caret_of_the_edited_control() {
+        let mut form = FormState::new();
+        assert_eq!(form.caret_at(&path()), None, "no edit: no caret");
+        // The seed puts the caret at the end of the base text; the
+        // inserted character advances it.
+        form.apply_key(&path(), "AB", &FormKey::Character("C".into()));
+        assert_eq!(form.caret_at(&path()), Some(3));
+        // Caret keys move it (the value stays).
+        form.apply_key(&path(), "AB", &FormKey::ArrowLeft);
+        assert_eq!(form.caret_at(&path()), Some(2));
+        form.apply_key(&path(), "AB", &FormKey::Home);
+        assert_eq!(form.caret_at(&path()), Some(0));
+        // Per-control: another control's caret is independent.
+        form.apply_key(&other_path(), "AB", &FormKey::End);
+        assert_eq!(form.caret_at(&other_path()), Some(2));
+        assert_eq!(form.caret_at(&path()), Some(0));
     }
 
     #[test]

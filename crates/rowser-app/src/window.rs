@@ -12,17 +12,18 @@
 //! degrades once: the window stays, rendering stops, the run still exits
 //! cleanly.
 //!
-//! Interaction (leg 18, D37; leg 21; leg 24; leg 25): keyboard
+//! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33): keyboard
 //! (arrow/page/home/end, form editing, Space), wheel, and left-click
 //! events drive the pure state machines —
 //! [`crate::scroll::ScrollState`] for scrolling, [`crate::hit`] for
 //! hit-testing and focus, and [`crate::form::FormState`] for form editing
 //! and checkbox/radio toggling. A real content page re-rasterizes its
 //! built display list on scroll (translate + raster, no re-layout),
-//! rebuilds it on a focus or toggle change (the ring and the control
-//! boxes paint in document coordinates and translate with the list), and
-//! re-layouts it on a form edit. The placeholder page fits the canvas, so
-//! input is a no-op on it.
+//! rebuilds it on a focus, caret, or toggle change (the ring, the caret
+//! glyph, and the control boxes paint in document coordinates and
+//! translate with the list), and re-layouts it on a form edit — a
+//! caret-only move re-presents without re-layout (leg 33). The
+//! placeholder page fits the canvas, so input is a no-op on it.
 //!
 //! v0 semantics: the page is rasterized once at
 //! [`SAMPLE_WIDTH`] x [`SAMPLE_HEIGHT`] and stretched (nearest-neighbor) to
@@ -298,15 +299,17 @@ impl WindowApp {
         changed
     }
 
-    /// Applies one key to the focused text-editable control (leg 24): the
-    /// event loop only calls this while an editable control is focused.
-    /// The edit feeds [`FormState`]; on a **value** change the page
-    /// re-layouts with the edited values (box-tree text override +
+    /// Applies one key to the focused text-editable control (leg 24):
+    /// the event loop only calls this while an editable control is
+    /// focused. The edit feeds [`FormState`]; on a **value** change the
+    /// page re-layouts with the edited values (box-tree text override +
     /// [`rowse_layout::layout_tree`]) and re-presents. A caret-only move
-    /// changes no pixels (caret rendering is a recorded refinement) and
-    /// does not re-present. A relayout failure keeps the last frame (D26
-    /// degrade policy — the same content already rasterized, so a failure
-    /// signals an internal inconsistency, D35).
+    /// changes no geometry but does change pixels (the caret glyph paints,
+    /// leg 33): it re-presents without re-layout. A no-op (nothing moved)
+    /// changes nothing (the D42 contract stands for the value). A
+    /// relayout failure keeps the last frame (D26 degrade policy — the
+    /// same content already rasterized, so a failure signals an internal
+    /// inconsistency, D35).
     fn apply_form_key(&mut self, key: &Key) {
         let Some(path) = self.focus.focused().cloned() else {
             return;
@@ -318,9 +321,15 @@ impl WindowApp {
             return;
         };
         if !self.form.apply_key(&path, &base, &form_key) {
+            // No value change: a caret-only move re-presents so the caret
+            // glyph moves (leg 33); a no-op changes nothing.
+            if Self::is_caret_move(&form_key) {
+                self.repaint();
+            }
             return;
         }
         let overrides = self.form.values();
+        let caret = self.form.caret_at(&path);
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -331,6 +340,7 @@ impl WindowApp {
         if let Err(err) = page.relayout(
             &overrides,
             self.form.checked(),
+            caret,
             SAMPLE_WIDTH,
             self.focus.focused().map(Vec::as_slice),
             &text,
@@ -339,6 +349,16 @@ impl WindowApp {
             return;
         }
         self.present();
+    }
+
+    /// Whether a form key moves the caret without changing the value
+    /// (leg 33): the arrows and Home/End. The caret glyph paints (the
+    /// display list carries it), so a caret-only move re-presents.
+    fn is_caret_move(key: &FormKey) -> bool {
+        matches!(
+            key,
+            FormKey::ArrowLeft | FormKey::ArrowRight | FormKey::Home | FormKey::End
+        )
     }
 
     /// The focused run's current text (the edit's seed value, leg 24).
@@ -389,12 +409,13 @@ impl WindowApp {
         }
     }
 
-    /// Rebuilds the display list with the current focus and checked state
-    /// and re-presents it (leg 25: the focus ring, the control boxes, and
-    /// the toggles all live in the display list). Keeps the last frame on
-    /// failure (the D26 degrade policy — the build-time rasterization of
-    /// the same content already succeeded, so a failure signals an
-    /// internal inconsistency, D35).
+    /// Rebuilds the display list with the current focus, caret, and
+    /// checked state and re-presents it (leg 25: the focus ring, the
+    /// control boxes, and the toggles all live in the display list;
+    /// leg 33: so does the caret glyph). Keeps the last frame on failure
+    /// (the D26 degrade policy — the build-time rasterization of the same
+    /// content already succeeded, so a failure signals an internal
+    /// inconsistency, D35).
     fn repaint(&mut self) {
         let Some(page) = self.page.as_mut() else {
             return;
@@ -403,9 +424,16 @@ impl WindowApp {
             font_data: SAMPLE_FONT,
             face_index: 0,
         };
+        // The caret source (leg 33): the focused control's edit state —
+        // no edit, no caret.
+        let caret = self
+            .focus
+            .focused()
+            .and_then(|path| self.form.caret_at(path));
         if let Err(err) = page.rebuild(
             self.focus.focused().map(Vec::as_slice),
             self.form.checked(),
+            caret,
             &text,
         ) {
             eprintln!("rowser-app: repaint failed ({err}); keeping the last frame");
@@ -927,6 +955,96 @@ mod tests {
             app.framebuffer.pixel(MARK_INK.0, MARK_INK.1),
             Some(Color::WHITE),
             "no toggle without focus"
+        );
+    }
+
+    // --- Caret glyph (leg 33) ---------------------------------------------------
+    //
+    // The typing fixture at 64 px em: A advances 32.0, B 38.4, C 44.8 —
+    // the B pen sits at x 32, the value's start at x 0. The surface maps
+    // 1:1 at scroll 0, so window px are document px. Row 30 clears the
+    // glyph ink at every caret position used here (blits sit at x 3/35/
+    // 47 — the bars at x 0/32/44 stay ink-free).
+
+    /// The v0 caret color (leg 33): the focus-ring chrome color.
+    const CARET_COLOR: Color = Color::new(0, 95, 204, 255);
+
+    #[test]
+    fn should_paint_the_caret_and_move_it_with_the_caret_keys() {
+        let mut app = app_over(TYPING_HTML);
+        // Click inside the input's value run: it focuses — but a focused
+        // control without an edit carries no caret (the edit state is the
+        // caret's source).
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the input focuses");
+        assert_eq!(
+            app.framebuffer.pixel(32, 30),
+            Some(Color::WHITE),
+            "no caret before the first key"
+        );
+        // The first caret key seeds the edit (caret at the end) and moves
+        // it left: the caret-only move re-presents and the caret paints
+        // at the B pen (x 32).
+        app.apply_key(&Key::Named(NamedKey::ArrowLeft));
+        assert_eq!(
+            app.framebuffer.pixel(32, 30),
+            Some(CARET_COLOR),
+            "the caret at the B pen"
+        );
+        // One step further left: the caret sits at the value's start.
+        app.apply_key(&Key::Named(NamedKey::ArrowLeft));
+        assert_eq!(
+            app.framebuffer.pixel(0, 30),
+            Some(CARET_COLOR),
+            "the caret at the value's start"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(32, 30),
+            Some(Color::WHITE),
+            "the caret moved away from the B pen"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_caret_painting_through_an_edit() {
+        let mut app = app_over(TYPING_HTML);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        // Home: the edit seeds (caret at the end) and jumps to the start
+        // — the caret paints at x 0.
+        app.apply_key(&Key::Named(NamedKey::Home));
+        assert_eq!(
+            app.framebuffer.pixel(0, 30),
+            Some(CARET_COLOR),
+            "the caret at the value's start"
+        );
+        // Typing "C" inserts at the caret: value "CAB", caret after C —
+        // the caret paints at the A pen (C advances 44.8 px at 64 px em).
+        app.apply_key(&Key::Character("C".into()));
+        assert_eq!(
+            app.framebuffer.pixel(44, 30),
+            Some(CARET_COLOR),
+            "the caret after the typed character"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(0, 30),
+            Some(Color::WHITE),
+            "the caret moved with the edit"
+        );
+        // Backspace removes C: value "AB", caret back at the start.
+        app.apply_key(&Key::Named(NamedKey::Backspace));
+        assert_eq!(
+            app.framebuffer.pixel(0, 30),
+            Some(CARET_COLOR),
+            "the caret back at the start"
+        );
+        // ArrowRight steps it to the B pen (32.0 px).
+        app.apply_key(&Key::Named(NamedKey::ArrowRight));
+        assert_eq!(
+            app.framebuffer.pixel(32, 30),
+            Some(CARET_COLOR),
+            "the caret at the B pen"
         );
     }
 }
