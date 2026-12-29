@@ -52,7 +52,9 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > box at its pen instead of leaving no run at all), and a focused
 > text-editable control paints a caret glyph at its caret offset (leg 33
 > D46 — a 1 px bar over the caret's line content area; caret-only moves
-> re-present without re-layout), and the
+> re-present without re-layout), and a focused `<select>` steps its
+> selection with the arrow keys (leg 34 D47 — clamped at the ends, no
+> wrap; the selection survives edit re-layouts), and the
 > `rowser-smoke` fixture suite grows toward the ~100-site parity target
 > (legs 26–29 D44 — batches 1–4 add thirty-two common-web-shape
 > fixtures, each pinned by measured content checks; leg 30 adds the
