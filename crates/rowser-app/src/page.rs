@@ -108,6 +108,35 @@ fn paint_box(
     Ok(())
 }
 
+/// Returns a copy of `list` with every op shifted up by `dy` pixels: rect
+/// and glyph y coordinates decrease by `dy` (the scroll offset seam, leg 18,
+/// D37). The clear op is unaffected. Used to present a scrolled view of a
+/// once-built display list without rebuilding it.
+pub(crate) fn translated(list: &DisplayList, dy: i32) -> DisplayList {
+    let mut out = DisplayList::new();
+    for op in list.ops() {
+        match op {
+            PaintOp::Clear { color } => out.push(PaintOp::Clear { color: *color }),
+            PaintOp::FillRect { rect, color } => out.push(PaintOp::FillRect {
+                rect: Rect::new(rect.x, rect.y - dy, rect.width, rect.height),
+                color: *color,
+            }),
+            PaintOp::DrawGlyph {
+                bitmap,
+                x,
+                y,
+                color,
+            } => out.push(PaintOp::DrawGlyph {
+                bitmap: bitmap.clone(),
+                x: *x,
+                y: y - dy,
+                color: *color,
+            }),
+        }
+    }
+    out
+}
+
 /// Tiles the border ring with four [`PaintOp::FillRect`] strips (top,
 /// right, bottom, left — a deterministic order; solid borders are a single
 /// color, so corner overlap is invisible).
@@ -447,5 +476,41 @@ mod tests {
         let html = "<style>div { border: 2px solid #333; background: #eef }</style>\
                     <div>ABC</div>";
         assert_eq!(list_of(html).ops(), list_of(html).ops());
+    }
+
+    #[test]
+    fn should_translate_rects_and_glyphs_by_the_scroll_offset() {
+        // Background list: clear + one fill at (20, 20, 100, 40); glyph list:
+        // clear + three blits at y = 6. Shifting up by 30 subtracts 30 from
+        // every y (negative y is legal: the rasterizer clips).
+        let bg = list_of(
+            "<style>div { background: #eef; width: 100px; height: 40px; margin: 20px }</style>\
+             <div></div>",
+        );
+        let shifted = translated(&bg, 30);
+        assert_eq!(shifted.ops()[0], bg.ops()[0], "the clear op is unaffected");
+        assert_eq!(
+            shifted.ops()[1],
+            PaintOp::FillRect {
+                rect: Rect::new(20, -10, 100, 40),
+                color: Color::new(238, 238, 255, 255),
+            }
+        );
+        let glyphs = list_of("<style>p { font-size: 64px }</style><p>ABC</p>");
+        let shifted = translated(&glyphs, 30);
+        for (before, after) in glyphs.ops().iter().zip(shifted.ops()) {
+            match (before, after) {
+                (PaintOp::DrawGlyph { y: y0, .. }, PaintOp::DrawGlyph { y: y1, .. }) => {
+                    assert_eq!(*y1, *y0 - 30)
+                }
+                _ => assert_eq!(before, after),
+            }
+        }
+    }
+
+    #[test]
+    fn should_be_identity_at_a_zero_offset() {
+        let list = list_of("<style>div { background: #eef; width: 10px; height: 10px }</style>");
+        assert_eq!(translated(&list, 0).ops(), list.ops());
     }
 }

@@ -12,10 +12,16 @@
 //! degrades once: the window stays, rendering stops, the run still exits
 //! cleanly.
 //!
+//! Interaction (leg 18, D37): keyboard (arrow/page/home/end) and wheel
+//! events drive the pure [`crate::scroll::ScrollState`] — a real content
+//! page re-rasterizes its built display list at the new offset (translate +
+//! raster, no re-layout) and re-uploads. The placeholder page fits the
+//! canvas, so input is a no-op on it.
+//!
 //! v0 semantics: the page is rasterized once at
 //! [`SAMPLE_WIDTH`] x [`SAMPLE_HEIGHT`] and stretched (nearest-neighbor) to
 //! the surface; the scale factor is ignored (the surface is sized in
-//! physical pixels). Relayout on resize and events/scroll are later slices.
+//! physical pixels). Relayout on resize is a later slice.
 
 use std::fmt;
 use std::fs;
@@ -24,15 +30,17 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::error::{EventLoopError, OsError};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 
-use crate::content::{ContentError, render};
+use crate::content::{self, ContentError, Page};
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH, sample_page};
+use crate::scroll::{ScrollInput, ScrollState};
 
 /// Title of the window.
 const WINDOW_TITLE: &str = "rowser";
@@ -88,9 +96,16 @@ struct WindowApp {
     /// Set after a runtime swapchain failure: stop rendering, keep the
     /// window (D26 degrade-once policy).
     degraded: bool,
+    /// The built page to present: the real content's display list (scroll
+    /// re-rasterizes it, D37) or `None` for the placeholder, which fits the
+    /// canvas and never scrolls.
+    page: Option<Page>,
+    /// The scroll state of the presented page (D37); the placeholder's
+    /// state has zero scrollable range.
+    scroll: ScrollState,
     /// The page to present: the placeholder raster (no `html` argument) or
-    /// the real content raster (leg 17, D36), produced once before the
-    /// event loop starts and stretched to the surface (D26 v0 semantics).
+    /// the real content raster at the current scroll offset (leg 17, D36;
+    /// leg 18, D37), stretched to the surface (D26 v0 semantics).
     framebuffer: Framebuffer,
 }
 
@@ -108,6 +123,35 @@ impl WindowApp {
             // Degrade once (D26): keep the window, stop presenting.
             eprintln!("rowser-app: swapchain degraded ({err}); keeping window without rendering");
             self.degraded = true;
+        }
+    }
+
+    /// Applies one scroll input: on a change, re-rasterizes the built page
+    /// at the new offset and re-uploads (D37). No-op without a built page.
+    fn apply_scroll(&mut self, input: ScrollInput) {
+        if !self.scroll.apply(input) {
+            return;
+        }
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
+        self.framebuffer = content::raster(page, self.scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.upload(&self.framebuffer);
+        }
+        self.render_frame();
+    }
+
+    /// Maps a pressed named key onto a scroll input (D37).
+    fn scroll_input(key: &Key) -> Option<ScrollInput> {
+        match key {
+            Key::Named(NamedKey::ArrowUp) => Some(ScrollInput::Up),
+            Key::Named(NamedKey::ArrowDown) => Some(ScrollInput::Down),
+            Key::Named(NamedKey::PageUp) => Some(ScrollInput::PageUp),
+            Key::Named(NamedKey::PageDown) => Some(ScrollInput::PageDown),
+            Key::Named(NamedKey::Home) => Some(ScrollInput::Home),
+            Key::Named(NamedKey::End) => Some(ScrollInput::End),
+            _ => None,
         }
     }
 }
@@ -176,6 +220,20 @@ impl ApplicationHandler for WindowApp {
                 }
                 self.render_frame();
             }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && let Some(input) = Self::scroll_input(&event.logical_key)
+                {
+                    self.apply_scroll(input);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                // Positive delta = content moves down = viewport up (D37).
+                MouseScrollDelta::LineDelta(_, y) => self.apply_scroll(ScrollInput::WheelLines(y)),
+                MouseScrollDelta::PixelDelta(px) => {
+                    self.apply_scroll(ScrollInput::WheelPixels(px.y as f32))
+                }
+            },
             WindowEvent::RedrawRequested => self.render_frame(),
             _ => {}
         }
@@ -200,6 +258,9 @@ impl ApplicationHandler for WindowApp {
 /// Presents the placeholder page, or the real content of the HTML file at
 /// `html` when given (leg 17, D36), through the wgpu backend when a usable
 /// GPU exists; otherwise keeps the plain empty window (D4 fallback).
+/// `initial_scroll` (px) is the starting scroll offset, clamped to the
+/// page's scrollable range (leg 18, D37); keyboard and wheel events scroll
+/// the real content page from there.
 ///
 /// # Errors
 ///
@@ -209,23 +270,38 @@ impl ApplicationHandler for WindowApp {
 /// event loop cannot be created or run, [`WindowError::Window`] if window
 /// creation fails, and [`WindowError::Gpu`] if wgpu rendering fails after
 /// the window was consumed (the window cannot be shown afterwards).
-pub(crate) fn run(exit_after: Option<Duration>, html: Option<&Path>) -> Result<(), WindowError> {
+pub(crate) fn run(
+    exit_after: Option<Duration>,
+    html: Option<&Path>,
+    initial_scroll: f32,
+) -> Result<(), WindowError> {
     // Resolve the page before the event loop starts (D36): a missing or
     // invalid file fails fast with a clear error instead of opening a
     // window that cannot show the requested content.
-    let framebuffer = match html {
+    let (page, scroll, framebuffer) = match html {
         Some(path) => {
             let html_text = fs::read_to_string(path).map_err(WindowError::Read)?;
             let text = TextContext {
                 font_data: SAMPLE_FONT,
                 face_index: 0,
             };
-            render(&html_text, SAMPLE_WIDTH, SAMPLE_HEIGHT, &text).map_err(WindowError::Content)?
+            let page =
+                content::build(&html_text, SAMPLE_WIDTH, &text).map_err(WindowError::Content)?;
+            let mut scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
+            scroll.scroll_to(initial_scroll);
+            let framebuffer = content::raster(&page, scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
+            (Some(page), scroll, framebuffer)
         }
         None => {
+            // The placeholder fits the canvas exactly: no scrollable range
+            // (D37), so input is a no-op on it.
             let mut fb = Framebuffer::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
             sample_page(SAMPLE_WIDTH, SAMPLE_HEIGHT).rasterize(&mut fb);
-            fb
+            (
+                None,
+                ScrollState::new(SAMPLE_HEIGHT as f32, SAMPLE_HEIGHT as f32),
+                fb,
+            )
         }
     };
     let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
@@ -236,6 +312,8 @@ pub(crate) fn run(exit_after: Option<Duration>, html: Option<&Path>) -> Result<(
         window_id: None,
         renderer: None,
         degraded: false,
+        page,
+        scroll,
         framebuffer,
     };
     if let Some(deadline) = app.deadline {
@@ -261,7 +339,7 @@ mod tests {
     fn should_fail_fast_when_the_html_file_cannot_be_read() {
         // The page is resolved before the event loop starts (D36), so a
         // missing file fails deterministically without a display.
-        let err = run(None, Some(Path::new("/nonexistent/rowser-page.html")))
+        let err = run(None, Some(Path::new("/nonexistent/rowser-page.html")), 0.0)
             .expect_err("a missing HTML file must fail the run");
         assert!(matches!(err, WindowError::Read(_)), "got {err:?}");
     }

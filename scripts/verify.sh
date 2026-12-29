@@ -79,6 +79,28 @@ fi
 echo "== windowed real content =="
 if command -v xvfb-run >/dev/null 2>&1; then
   xvfb-run -a cargo run --quiet -p rowser-app -- fixtures/site-smoke/styles.html --exit-after 500
+  # Scroll path (leg 18, D37): a page taller than the canvas must present
+  # its scrolled view — initial --scroll offset through the clamp, the
+  # translate+raster seam, and the upload — under the bounded lifecycle.
+  scroll_dir="$(mktemp -d)"
+  cat >"$scroll_dir/tall.html" <<'HTML'
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Tall</title>
+<style>body { margin: 0 } div { width: 640px; height: 200px; background: #cdf }</style>
+</head>
+<body>
+<div></div>
+<div></div>
+<div></div>
+<div></div>
+</body>
+</html>
+HTML
+  xvfb-run -a cargo run --quiet -p rowser-app -- "$scroll_dir/tall.html" --exit-after 500 --scroll 250
+  rm -rf "$scroll_dir"
 else
   echo "windowed real content: SKIPPED (xvfb-run not available)" >&2
 fi

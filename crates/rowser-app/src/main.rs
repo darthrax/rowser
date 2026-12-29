@@ -18,10 +18,11 @@ mod page;
 mod render_page;
 mod sample;
 mod screenshot;
+mod scroll;
 mod window;
 
 /// Command-line mode selected by the arguments passed to the binary.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Mode {
     /// Print a smoke-ok line and exit successfully (gate smoke check).
     Smoke,
@@ -35,6 +36,9 @@ enum Mode {
     Window {
         html: Option<PathBuf>,
         exit_after: Option<Duration>,
+        /// Initial scroll offset in px (leg 18, D37), clamped to the page's
+        /// scrollable range; 0 = top.
+        scroll: f32,
     },
     /// Render the placeholder page headlessly to a PNG at `path` (no window,
     /// no display needed; docs/decisions.md D24).
@@ -66,12 +70,14 @@ fn parse(args: &[String]) -> Mode {
 }
 
 /// Parse the window-mode arguments: an optional HTML positional (the page
-/// to present) and an optional `--exit-after <ms>` bound, in either order.
-/// Anything else — unknown flags, duplicate options, extra positionals,
-/// empty or non-positive values — is a usage error.
+/// to present), an optional `--exit-after <ms>` bound, and an optional
+/// `--scroll <px>` initial offset, in any order. Anything else — unknown
+/// flags, duplicate options, extra positionals, empty or non-positive
+/// values — is a usage error.
 fn window_mode(args: &[String]) -> Option<Mode> {
     let mut html: Option<PathBuf> = None;
     let mut exit_after: Option<Duration> = None;
+    let mut scroll: Option<f32> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -84,6 +90,15 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 exit_after = Some(Duration::from_millis(ms));
                 index += 2;
             }
+            "--scroll" => {
+                if scroll.is_some() {
+                    return None;
+                }
+                let value = args.get(index + 1)?;
+                let px: f32 = value.parse().ok().filter(|px| *px >= 0.0)?;
+                scroll = Some(px);
+                index += 2;
+            }
             value if !value.is_empty() && !value.starts_with('-') => {
                 if html.is_some() {
                     return None;
@@ -94,7 +109,11 @@ fn window_mode(args: &[String]) -> Option<Mode> {
             _ => return None,
         }
     }
-    Some(Mode::Window { html, exit_after })
+    Some(Mode::Window {
+        html,
+        exit_after,
+        scroll: scroll.unwrap_or(0.0),
+    })
 }
 
 fn main() -> ExitCode {
@@ -108,7 +127,11 @@ fn main() -> ExitCode {
             println!("rowser-app v{}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Mode::Window { html, exit_after } => match window::run(exit_after, html.as_deref()) {
+        Mode::Window {
+            html,
+            exit_after,
+            scroll,
+        } => match window::run(exit_after, html.as_deref(), scroll) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("rowser-app: {err}");
@@ -132,7 +155,7 @@ fn main() -> ExitCode {
         Mode::Usage => {
             eprintln!(
                 "usage: rowser-app [--smoke | --version | [<html>] [--exit-after <ms>] \
-                 | --screenshot <path> | --render <html> <png>]"
+                 [--scroll <px>] | --screenshot <path> | --render <html> <png>]"
             );
             ExitCode::from(2)
         }
@@ -161,7 +184,8 @@ mod tests {
             parse(&[]),
             Mode::Window {
                 html: None,
-                exit_after: None
+                exit_after: None,
+                scroll: 0.0,
             }
         );
     }
@@ -172,7 +196,8 @@ mod tests {
             parse(&["--exit-after".to_string(), "250".to_string()]),
             Mode::Window {
                 html: None,
-                exit_after: Some(Duration::from_millis(250))
+                exit_after: Some(Duration::from_millis(250)),
+                scroll: 0.0,
             }
         );
     }
@@ -183,7 +208,8 @@ mod tests {
             parse(&["page.html".to_string()]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
-                exit_after: None
+                exit_after: None,
+                scroll: 0.0,
             }
         );
     }
@@ -198,7 +224,8 @@ mod tests {
             ]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
-                exit_after: Some(Duration::from_millis(250))
+                exit_after: Some(Duration::from_millis(250)),
+                scroll: 0.0,
             }
         );
     }
@@ -213,7 +240,8 @@ mod tests {
             ]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
-                exit_after: Some(Duration::from_millis(250))
+                exit_after: Some(Duration::from_millis(250)),
+                scroll: 0.0,
             }
         );
     }
@@ -270,6 +298,78 @@ mod tests {
     #[test]
     fn should_reject_empty_positional_page() {
         assert_eq!(parse(&[String::new()]), Mode::Usage);
+    }
+
+    #[test]
+    fn should_accept_scroll_pixels() {
+        assert_eq!(
+            parse(&[
+                "page.html".to_string(),
+                "--scroll".to_string(),
+                "250".to_string()
+            ]),
+            Mode::Window {
+                html: Some(PathBuf::from("page.html")),
+                exit_after: None,
+                scroll: 250.0,
+            }
+        );
+    }
+
+    #[test]
+    fn should_accept_scroll_with_the_other_window_options() {
+        assert_eq!(
+            parse(&[
+                "--exit-after".to_string(),
+                "500".to_string(),
+                "--scroll".to_string(),
+                "0".to_string(),
+                "page.html".to_string()
+            ]),
+            Mode::Window {
+                html: Some(PathBuf::from("page.html")),
+                exit_after: Some(Duration::from_millis(500)),
+                scroll: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_invalid_scroll_values() {
+        for value in ["abc", "-5", ""] {
+            assert_eq!(
+                parse(&[
+                    "page.html".to_string(),
+                    "--scroll".to_string(),
+                    value.to_string()
+                ]),
+                Mode::Usage,
+                "--scroll {value:?} must be a usage error"
+            );
+        }
+    }
+
+    #[test]
+    fn should_reject_duplicate_scroll() {
+        assert_eq!(
+            parse(&[
+                "--scroll".to_string(),
+                "1".to_string(),
+                "--scroll".to_string(),
+                "2".to_string()
+            ]),
+            Mode::Usage
+        );
+        // Even a zero-valued duplicate is a usage error.
+        assert_eq!(
+            parse(&[
+                "--scroll".to_string(),
+                "0".to_string(),
+                "--scroll".to_string(),
+                "0".to_string()
+            ]),
+            Mode::Usage
+        );
     }
 
     #[test]
