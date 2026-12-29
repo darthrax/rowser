@@ -8,8 +8,12 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
-# Tier-A infrastructure (docs/decisions.md D2/D6/D27): font discovery and
-# parsing. Default features (std/fs/memmap/fontconfig) are kept: on Linux the
-# fontconfig path is the correct system-font discovery. Version pinned in
-# Cargo.lock.
+# Tier-A infrastructure (docs/decisions.md D2/D6/D27/D28): font discovery and
+# parsing, plus text shaping. Default features (std/fs/memmap/fontconfig) are
+# kept: on Linux the fontconfig path is the correct system-font discovery.
+# Versions pinned in Cargo.lock.
 fontdb = "0.24.0"
+# Pure-Rust HarfBuzz port for shaping (D6/D28). Default features = std only;
+# the optional wasmi-backed wasm shaper stays off. Shares the locked
+# ttf-parser 0.25 tree (additive features).
+rustybuzz = "0.20.1"

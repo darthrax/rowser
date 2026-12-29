@@ -123,6 +123,19 @@ impl FontSystem {
         })
     }
 
+    /// Returns the raw font bytes backing `face` plus the face index within
+    /// its (possibly multi-face) source file.
+    ///
+    /// This is the glyph-data seam for shaping ([`crate::shape`]) and, later,
+    /// glyph rasterization: hand the result to [`crate::shape`] together with
+    /// the face index. Allocates a copy of the font data per call; callers
+    /// that shape repeatedly should cache it. Returns `None` when the face is
+    /// unknown or its source can no longer be read.
+    pub fn face_data(&self, face: FaceId) -> Option<(Vec<u8>, u32)> {
+        self.db
+            .with_face_data(face.0, |data, face_index| (data.to_vec(), face_index))
+    }
+
     /// Single-pass snapshot of `(ids, descriptors)` in registration order.
     fn snapshot(&self) -> (Vec<FaceId>, Vec<FaceDescriptor>) {
         let mut ids = Vec::with_capacity(self.db.len());
