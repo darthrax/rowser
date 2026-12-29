@@ -1810,6 +1810,605 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: WHITE,
             },
         ],
+        // Leg 31 (batch 5): form surfaces — the D45 intrinsic boxes and
+        // the D43 control boxes make form shapes pinnable. Every region
+        // below was probe-verified pixel-exact against the render before
+        // encoding (the D44 measure-before-derive convention).
+        "login-form" => &[
+            Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: [144, 164, 174],
+            }, // panel top-left border (#90a4ae)
+            Check::Pixel {
+                x: 281,
+                y: 50,
+                rgb: [144, 164, 174],
+            }, // panel right border
+            Check::Rect {
+                x: 1,
+                y: 1,
+                width: 280,
+                height: 32,
+                rgb: [55, 71, 79],
+            }, // head band (#37474f): unmapped title text keeps it uniform
+            Check::Ink {
+                x: 35,
+                y: 43,
+                width: 25,
+                height: 12,
+            }, // user field value "ABC" (AA fringe from x 35)
+            Check::Ink {
+                x: 35,
+                y: 59,
+                width: 16,
+                height: 12,
+            }, // pass field value "AC"
+            Check::Ink {
+                x: 11,
+                y: 75,
+                width: 16,
+                height: 12,
+            }, // submit button "AB" at the body content pen
+            Check::Rect {
+                x: 1,
+                y: 87,
+                width: 280,
+                height: 14,
+                rgb: WHITE,
+            }, // body bottom: no stray paint below the button
+            Check::Ink {
+                x: 0,
+                y: 102,
+                width: 25,
+                height: 12,
+            }, // below-panel line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 114,
+                width: 640,
+                height: CANVAS_HEIGHT - 114,
+                rgb: WHITE,
+            },
+        ],
+        "signup-form" => &[
+            Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: [189, 189, 189],
+            }, // panel top-left border (#bdbdbd)
+            Check::Pixel {
+                x: 321,
+                y: 117,
+                rgb: [189, 189, 189],
+            }, // panel bottom-right border
+            Check::Rect {
+                x: 1,
+                y: 1,
+                width: 320,
+                height: 26,
+                rgb: WHITE,
+            }, // panel top: the unmapped h1 paints nothing
+            Check::Ink {
+                x: 39,
+                y: 27,
+                width: 26,
+                height: 12,
+            }, // email field value "ABC" (after the unmapped label + space)
+            Check::Ink {
+                x: 35,
+                y: 43,
+                width: 25,
+                height: 12,
+            }, // user field value "ABC" (shorter label: pen 1 px left)
+            Check::Ink {
+                x: 35,
+                y: 59,
+                width: 25,
+                height: 12,
+            }, // pass field value "ABC"
+            Check::Pixel {
+                x: 11,
+                y: 75,
+                rgb: [0, 0, 0],
+            }, // consent checkbox top-left border (D43 box)
+            Check::Rect {
+                x: 12,
+                y: 76,
+                width: 13,
+                height: 3,
+                rgb: WHITE,
+            }, // box interior above the check-block: no stray ink
+            Check::Pixel {
+                x: 18,
+                y: 82,
+                rgb: [0, 0, 0],
+            }, // the check-block interior (checked seed)
+            Check::Ink {
+                x: 25,
+                y: 75,
+                width: 8,
+                height: 12,
+            }, // "Accept terms" leading glyph beside the box
+            Check::Ink {
+                x: 11,
+                y: 91,
+                width: 16,
+                height: 12,
+            }, // submit button "AB"
+            Check::Ink {
+                x: 0,
+                y: 118,
+                width: 25,
+                height: 12,
+            }, // below-panel line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 130,
+                width: 640,
+                height: CANVAS_HEIGHT - 130,
+                rgb: WHITE,
+            },
+        ],
+        "search-form" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 256,
+                height: 7,
+                rgb: [224, 224, 224],
+            }, // strip top padding band (#e0e0e0)
+            Check::Pixel {
+                x: 8,
+                y: 7,
+                rgb: [0, 0, 0],
+            }, // empty-input intrinsic-box ring top-left (D45)
+            Check::Pixel {
+                x: 80,
+                y: 7,
+                rgb: [0, 0, 0],
+            }, // ring top border mid (10 em = 160 px wide)
+            Check::Pixel {
+                x: 167,
+                y: 23,
+                rgb: [0, 0, 0],
+            }, // ring bottom-right corner
+            Check::Rect {
+                x: 9,
+                y: 8,
+                width: 158,
+                height: 15,
+                rgb: [224, 224, 224],
+            }, // ring interior shows the strip behind it: the box paints no fill
+            Check::Rect {
+                x: 0,
+                y: 7,
+                width: 8,
+                height: 17,
+                rgb: [224, 224, 224],
+            }, // strip left of the ring
+            Check::Rect {
+                x: 184,
+                y: 8,
+                width: 72,
+                height: 15,
+                rgb: [224, 224, 224],
+            }, // strip right of the button text
+            Check::Rect {
+                x: 0,
+                y: 24,
+                width: 256,
+                height: 8,
+                rgb: [224, 224, 224],
+            }, // strip bottom padding band
+            Check::Pixel {
+                x: 170,
+                y: 12,
+                rgb: [0, 0, 0],
+            }, // button "A" solid ink over the painted strip
+            Check::Ink {
+                x: 0,
+                y: 32,
+                width: 25,
+                height: 12,
+            }, // below-strip line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 44,
+                width: 640,
+                height: CANVAS_HEIGHT - 44,
+                rgb: WHITE,
+            },
+        ],
+        "newsletter-form" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 344,
+                height: 40,
+                rgb: [38, 50, 56],
+            }, // banner band (#263238): unmapped text keeps it uniform
+            Check::Ink {
+                x: 0,
+                y: 40,
+                width: 25,
+                height: 12,
+            }, // email field value "ABC" on white
+            Check::Rect {
+                x: 25,
+                y: 40,
+                width: 8,
+                height: 12,
+                rgb: WHITE,
+            }, // the gap space between value and button (4.8 px advance)
+            Check::Ink {
+                x: 33,
+                y: 40,
+                width: 16,
+                height: 12,
+            }, // subscribe button "AB"
+            Check::Rect {
+                x: 49,
+                y: 40,
+                width: 591,
+                height: 12,
+                rgb: WHITE,
+            }, // right of the button: no overflow paint
+            Check::Ink {
+                x: 0,
+                y: 56,
+                width: 25,
+                height: 12,
+            }, // confirmation line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 68,
+                width: 640,
+                height: CANVAS_HEIGHT - 68,
+                rgb: WHITE,
+            },
+        ],
+        "comment-form" => &[
+            Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: [188, 170, 164],
+            }, // panel top-left border (#bcaaa4)
+            Check::Pixel {
+                x: 301,
+                y: 101,
+                rgb: [188, 170, 164],
+            }, // panel bottom-right border
+            Check::Rect {
+                x: 17,
+                y: 1,
+                width: 284,
+                height: 32,
+                rgb: [93, 64, 55],
+            }, // head band (#5d4037) right of the mapped "C" ink
+            Check::Pixel {
+                x: 12,
+                y: 14,
+                rgb: [0, 0, 0],
+            }, // "Comments" C ink core over the painted band
+            Check::Rect {
+                x: 1,
+                y: 33,
+                width: 300,
+                height: 26,
+                rgb: WHITE,
+            }, // body top: the unmapped label line paints nothing
+            Check::Ink {
+                x: 11,
+                y: 59,
+                width: 25,
+                height: 12,
+            }, // textarea value "ABC"
+            Check::Ink {
+                x: 11,
+                y: 75,
+                width: 16,
+                height: 12,
+            }, // submit button "AB"
+            Check::Rect {
+                x: 1,
+                y: 87,
+                width: 300,
+                height: 14,
+                rgb: WHITE,
+            }, // body bottom
+            Check::Ink {
+                x: 0,
+                y: 102,
+                width: 25,
+                height: 12,
+            }, // below-panel line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 114,
+                width: 640,
+                height: CANVAS_HEIGHT - 114,
+                rgb: WHITE,
+            },
+        ],
+        "settings-form" => &[
+            Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: [207, 216, 220],
+            }, // panel top-left border (#cfd8dc)
+            Check::Rect {
+                x: 1,
+                y: 1,
+                width: 280,
+                height: 30,
+                rgb: WHITE,
+            }, // panel top: the unmapped h1 paints nothing
+            Check::Rect {
+                x: 35,
+                y: 31,
+                width: 232,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // row 1 band (#eceff1) right of the checkbox
+            Check::Pixel {
+                x: 19,
+                y: 35,
+                rgb: [0, 0, 0],
+            }, // checked checkbox top-left border
+            Check::Rect {
+                x: 20,
+                y: 36,
+                width: 14,
+                height: 3,
+                rgb: [236, 239, 241],
+            }, // box interior above the check-block
+            Check::Pixel {
+                x: 26,
+                y: 42,
+                rgb: [0, 0, 0],
+            }, // the check-block interior
+            Check::Rect {
+                x: 1,
+                y: 55,
+                width: 280,
+                height: 8,
+                rgb: WHITE,
+            }, // the row margin gap: no margin collapsing (4 + 4)
+            Check::Rect {
+                x: 41,
+                y: 63,
+                width: 226,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // row 2 band right of the B ink + fringe
+            Check::Pixel {
+                x: 36,
+                y: 72,
+                rgb: [0, 0, 0],
+            }, // "Bluetooth" B ink over the painted row
+            Check::Pixel {
+                x: 19,
+                y: 67,
+                rgb: [0, 0, 0],
+            }, // unchecked checkbox top-left border
+            Check::Rect {
+                x: 20,
+                y: 68,
+                width: 13,
+                height: 13,
+                rgb: [236, 239, 241],
+            }, // unchecked interior: no mark (stops short of the B fringe at x 33)
+            Check::Rect {
+                x: 35,
+                y: 95,
+                width: 232,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // row 3 band right of the checkbox
+            Check::Pixel {
+                x: 26,
+                y: 106,
+                rgb: [0, 0, 0],
+            }, // row 3 check-block interior (checked)
+            Check::Ink {
+                x: 11,
+                y: 123,
+                width: 16,
+                height: 12,
+            }, // save button "AB"
+            Check::Ink {
+                x: 0,
+                y: 150,
+                width: 25,
+                height: 12,
+            }, // below-panel line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 162,
+                width: 640,
+                height: CANVAS_HEIGHT - 162,
+                rgb: WHITE,
+            },
+        ],
+        "filter-form" => &[
+            Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: [206, 147, 216],
+            }, // panel top-left border (#ce93d8)
+            Check::Rect {
+                x: 1,
+                y: 1,
+                width: 280,
+                height: 28,
+                rgb: [123, 31, 162],
+            }, // head band (#7b1fa2): unmapped title keeps it uniform
+            Check::Pixel {
+                x: 11,
+                y: 39,
+                rgb: [0, 0, 0],
+            }, // checked radio top-left border
+            Check::Rect {
+                x: 12,
+                y: 40,
+                width: 14,
+                height: 5,
+                rgb: WHITE,
+            }, // radio interior above the dot
+            Check::Pixel {
+                x: 18,
+                y: 46,
+                rgb: [0, 0, 0],
+            }, // the checked dot (inset 3·side/8)
+            Check::Rect {
+                x: 12,
+                y: 49,
+                width: 14,
+                height: 5,
+                rgb: WHITE,
+            }, // radio interior below the dot
+            Check::Rect {
+                x: 12,
+                y: 56,
+                width: 14,
+                height: 14,
+                rgb: WHITE,
+            }, // unchecked radio interior: no dot
+            Check::Pixel {
+                x: 26,
+                y: 86,
+                rgb: [0, 0, 0],
+            }, // third radio bottom-right border
+            Check::Ink {
+                x: 11,
+                y: 87,
+                width: 25,
+                height: 12,
+            }, // select's selected option "ABC"
+            Check::Ink {
+                x: 11,
+                y: 103,
+                width: 16,
+                height: 12,
+            }, // apply button "AB"
+            Check::Rect {
+                x: 1,
+                y: 115,
+                width: 280,
+                height: 14,
+                rgb: WHITE,
+            }, // body bottom
+            Check::Ink {
+                x: 0,
+                y: 130,
+                width: 25,
+                height: 12,
+            }, // below-panel line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 142,
+                width: 640,
+                height: CANVAS_HEIGHT - 142,
+                rgb: WHITE,
+            },
+        ],
+        "survey-form" => &[
+            Check::Pixel {
+                x: 0,
+                y: 0,
+                rgb: [165, 214, 167],
+            }, // panel top-left border (#a5d6a7)
+            Check::Rect {
+                x: 1,
+                y: 1,
+                width: 340,
+                height: 26,
+                rgb: WHITE,
+            }, // panel top: the unmapped h1 paints nothing
+            Check::Pixel {
+                x: 11,
+                y: 27,
+                rgb: [0, 0, 0],
+            }, // first rating radio top-left border
+            Check::Rect {
+                x: 27,
+                y: 27,
+                width: 3,
+                height: 16,
+                rgb: WHITE,
+            }, // the gap between radios 1 and 2 (explicit values: clean 16 px boxes)
+            Check::Rect {
+                x: 31,
+                y: 28,
+                width: 14,
+                height: 5,
+                rgb: WHITE,
+            }, // checked radio interior above the dot
+            Check::Pixel {
+                x: 37,
+                y: 34,
+                rgb: [0, 0, 0],
+            }, // the checked radio's dot
+            Check::Rect {
+                x: 31,
+                y: 37,
+                width: 14,
+                height: 5,
+                rgb: WHITE,
+            }, // checked radio interior below the dot
+            Check::Rect {
+                x: 50,
+                y: 28,
+                width: 14,
+                height: 14,
+                rgb: WHITE,
+            }, // unchecked radio interior: no dot
+            Check::Pixel {
+                x: 102,
+                y: 42,
+                rgb: [0, 0, 0],
+            }, // last rating radio bottom-right border
+            Check::Ink {
+                x: 11,
+                y: 43,
+                width: 25,
+                height: 12,
+            }, // textarea value "ABC"
+            Check::Rect {
+                x: 11,
+                y: 67,
+                width: 320,
+                height: 28,
+                rgb: [46, 125, 50],
+            }, // foot band (#2e7d32): unmapped text keeps it uniform
+            Check::Ink {
+                x: 11,
+                y: 95,
+                width: 16,
+                height: 12,
+            }, // submit button "AB"
+            Check::Rect {
+                x: 1,
+                y: 107,
+                width: 340,
+                height: 14,
+                rgb: WHITE,
+            }, // panel bottom interior
+            Check::Ink {
+                x: 0,
+                y: 122,
+                width: 25,
+                height: 12,
+            }, // below-panel line "ABC"
+            Check::Rect {
+                x: 0,
+                y: 134,
+                width: 640,
+                height: CANVAS_HEIGHT - 134,
+                rgb: WHITE,
+            },
+        ],
         _ => &[],
     }
 }
@@ -2204,6 +2803,7 @@ mod tests {
             "breadcrumbs",
             "cards",
             "code-block",
+            "comment-form",
             "contact-block",
             "cookie-banner",
             "divider",
@@ -2211,6 +2811,7 @@ mod tests {
             "empty-controls",
             "error-404",
             "faq",
+            "filter-form",
             "footer",
             "footer-nav",
             "form",
@@ -2221,18 +2822,24 @@ mod tests {
             "links",
             "list-group",
             "lists",
+            "login-form",
             "nav-menu",
             "nested",
+            "newsletter-form",
             "notice",
             "pagination",
             "pricing-tiers",
             "profile-card",
             "progress",
+            "search-form",
             "search-results",
+            "settings-form",
             "sidebar",
+            "signup-form",
             "stats-row",
             "status-board",
             "styles",
+            "survey-form",
             "swatches",
             "table",
             "tabs",
