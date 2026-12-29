@@ -35,7 +35,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > baseline), so the suite's ≥80% parity metric measures content, not just
 > lifecycle; `rowser-layout` carries inline content as styled runs with
 > interaction identity and per-run hit geometry (leg 20 D39 — the recorded
-> prerequisite for link hit-testing, pixels unchanged), and the
+> prerequisite for link hit-testing, pixels unchanged), and
+> `rowse-app` turns windowed clicks into interaction over that geometry
+> (leg 21 D40 — pure hit-testing + focus state, a painted focus ring on
+> the focused link, default pixels unchanged), while the
 > `scripts/verify.sh` Rust gate is green. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
