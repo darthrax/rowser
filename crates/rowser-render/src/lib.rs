@@ -1,4 +1,15 @@
-//! wgpu renderer, paint display-list, CPU rasterizer fallback, HiDPI support.
+//! Rendering backend for rowser: a CPU rasterizer (the deterministic,
+//! GPU-free path) and, later, the wgpu backend that must match it pixel for
+//! pixel (docs/decisions.md D4).
 //!
-//! Skeleton created during Phase 0 workspace bootstrap; no implementation yet.
-//! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
+//! Phase 1 slice: the paint display list ([`paint`]) and the CPU rasterizer
+//! ([`raster`]). Both are pure logic and fully unit-testable without a
+//! window or GPU.
+//!
+//! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 1).
+
+pub mod paint;
+pub mod raster;
+
+pub use paint::{Color, DisplayList, PaintOp, Rect};
+pub use raster::Framebuffer;
