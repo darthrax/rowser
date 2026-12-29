@@ -31,7 +31,12 @@ Deliberate choices:
   Style::Normal / Weight 400 / Stretch::Normal from it.
 - Tables follow the layout verified against ttf-parser 0.25.1 and real v1/v4
   system fonts (fsSelection at offset 62, typographic metrics at 68-72,
-  Windows metrics at 74-76, xHeight/capHeight at 86/88).
+  Windows metrics at 74-76, xHeight/capHeight at 86/88; hhea's tableVersion
+  is a 4-byte Fixed, so its FWord fields start at offset 4 — leg 10 fixed
+  the original -2 shift after the raster seam surfaced it).
+- glyf point data is flag-array / x-array / y-array (leg 10 fixed the
+  interleaved per-point variant the same way: outlines are only read by the
+  raster seam, nothing before it parsed points).
 - Table checksums are computed per table; head.checksumAdjustment is left 0
   (ttf-parser/fontdb do not validate checksums; whole-font checksum
   verification is not a requirement for these consumers).
@@ -80,17 +85,29 @@ def table_checksum(data: bytes) -> int:
 
 
 def glyph_simple_rect() -> bytes:
-    """One-contour rectangle glyph: header + bbox + endPts + no instructions."""
+    """One-contour rectangle glyph: header + bbox + endPts + no instructions.
+
+    Point data layout (TrueType simple glyph): ALL flags first, then ALL x
+    deltas, then ALL y deltas — separate arrays, not interleaved per point
+    (leg 10 caught the interleaved variant: ttf-parser parsed garbage points
+    out of it because no earlier consumer read outline points).
+    """
     x_min, y_min, x_max, y_max = BBOX
     out = i16(1)  # numberOfContours
     out += i16(x_min) + i16(y_min) + i16(x_max) + i16(y_max)
     out += u16(len(RECT_POINTS) - 1)  # endPtsOfIndices (last point index)
     out += u16(0)  # instructionLength
-    # Points: flag byte (0x01 = on-curve) + int16 x delta + int16 y delta.
-    prev_x = prev_y = 0
-    for x, y in RECT_POINTS:
-        out += b"\x01" + i16(x - prev_x) + i16(y - prev_y)
-        prev_x, prev_y = x, y
+    # Flags: 0x01 = on-curve; no short-vector/repeat bits, so each delta is
+    # a full int16 in the x- then y-array.
+    out += b"\x01" * len(RECT_POINTS)
+    prev = 0
+    for x, _y in RECT_POINTS:
+        out += i16(x - prev)
+        prev = x
+    prev = 0
+    for _x, y in RECT_POINTS:
+        out += i16(y - prev)
+        prev = y
     return out
 
 
@@ -244,19 +261,22 @@ def build():
     struct.pack_into(">h", head, 52, 0)            # glyphDataFormat
     head = bytes(head)
 
-    # hhea (36 bytes)
+    # hhea (36 bytes). tableVersion is a 4-byte Fixed at offset 0, so the
+    # FWord fields start at offset 4 (leg 10 caught the original -2 shift:
+    # ascender was packed at @2, clobbering the version's low half, and
+    # ttf-parser read ascender@4 = the descender value).
     hhea = bytearray(36)
     struct.pack_into(">I", hhea, 0, 0x00010000)    # version 1.0
-    struct.pack_into(">h", hhea, 2, 800)           # ascender
-    struct.pack_into(">h", hhea, 4, -200)          # descender
-    struct.pack_into(">h", hhea, 6, 0)             # lineGap
-    struct.pack_into(">H", hhea, 8, 700)           # advanceWidthMax
-    struct.pack_into(">h", hhea, 10, 0)            # minLeftSideBearing
-    struct.pack_into(">h", hhea, 12, 50)           # minRightSideBearing
-    struct.pack_into(">h", hhea, 14, 450)          # xMaxExtent
-    struct.pack_into(">h", hhea, 16, 1)            # caretSlopeRise
-    struct.pack_into(">h", hhea, 18, 0)            # caretSlopeRun
-    struct.pack_into(">h", hhea, 20, 0)            # caretOffset
+    struct.pack_into(">h", hhea, 4, 800)           # ascender
+    struct.pack_into(">h", hhea, 6, -200)          # descender
+    struct.pack_into(">h", hhea, 8, 0)             # lineGap
+    struct.pack_into(">H", hhea, 10, 700)          # advanceWidthMax
+    struct.pack_into(">h", hhea, 12, 0)            # minLeftSideBearing
+    struct.pack_into(">h", hhea, 14, 50)           # minRightSideBearing
+    struct.pack_into(">h", hhea, 16, 450)          # xMaxExtent
+    struct.pack_into(">h", hhea, 18, 1)            # caretSlopeRise
+    struct.pack_into(">h", hhea, 20, 0)            # caretSlopeRun
+    struct.pack_into(">h", hhea, 22, 0)            # caretOffset
     struct.pack_into(">h", hhea, 32, 0)            # metricDataFormat
     struct.pack_into(">H", hhea, 34, len(GLYPHS))  # numberOfHMetrics (all glyphs)
     hhea = bytes(hhea)
