@@ -2409,6 +2409,411 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: WHITE,
             },
         ],
+        // Batch 6 (leg 32): semantic-tag shapes. Every region below was
+        // pre-verified pixel-exact against the renders before encoding
+        // (the leg-31 Check-semantics verification pass).
+        "figure-caption" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 "ABC" over white
+            Check::Rect {
+                x: 10,
+                y: 26,
+                width: 96,
+                height: 64,
+                rgb: [144, 164, 174],
+            }, // photo 1 placeholder band (#90a4ae)
+            Check::Rect {
+                x: 39,
+                y: 94,
+                width: 179,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // caption 1 band right of the ink (#eceff1)
+            Check::Pixel {
+                x: 17,
+                y: 104,
+                rgb: [0, 0, 0],
+            }, // caption 1 "A" core over the band
+            Check::Rect {
+                x: 10,
+                y: 138,
+                width: 96,
+                height: 64,
+                rgb: [144, 164, 174],
+            }, // photo 2 placeholder band
+            Check::Rect {
+                x: 10,
+                y: 206,
+                width: 208,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // caption 2 band (unmapped text, uniform)
+        ],
+        "details-summary" => &[
+            Check::Pixel {
+                x: 27,
+                y: 30,
+                rgb: [0, 0, 0],
+            }, // summary 1 "A" core over the band
+            Check::Rect {
+                x: 50,
+                y: 18,
+                width: 572,
+                height: 28,
+                rgb: [232, 240, 254],
+            }, // summary 1 band right of the ink (#e8f0fe)
+            Check::Rect {
+                x: 18,
+                y: 54,
+                width: 604,
+                height: 24,
+                rgb: [224, 224, 224],
+            }, // item 1 (#e0e0e0)
+            Check::Rect {
+                x: 18,
+                y: 86,
+                width: 604,
+                height: 24,
+                rgb: [224, 224, 224],
+            }, // item 2
+            Check::Rect {
+                x: 6,
+                y: 110,
+                width: 628,
+                height: 12,
+                rgb: [250, 250, 250],
+            }, // details 1 foot padding (#fafafa)
+            Check::Rect {
+                x: 18,
+                y: 146,
+                width: 604,
+                height: 28,
+                rgb: [232, 240, 254],
+            }, // summary 2 band (unmapped text, uniform)
+            Check::Rect {
+                x: 18,
+                y: 182,
+                width: 604,
+                height: 24,
+                rgb: [224, 224, 224],
+            }, // item 3
+            Check::Rect {
+                x: 6,
+                y: 206,
+                width: 628,
+                height: 12,
+                rgb: [250, 250, 250],
+            }, // details 2 foot padding
+        ],
+        "fieldset-box" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 "ABC" over white
+            Check::Rect {
+                x: 10,
+                y: 26,
+                width: 620,
+                height: 1,
+                rgb: [120, 144, 156],
+            }, // fieldset top border (#78909c)
+            Check::Pixel {
+                x: 10,
+                y: 90,
+                rgb: [120, 144, 156],
+            }, // left border
+            Check::Pixel {
+                x: 629,
+                y: 90,
+                rgb: [120, 144, 156],
+            }, // right border
+            Check::Pixel {
+                x: 100,
+                y: 143,
+                rgb: [120, 144, 156],
+            }, // bottom border
+            Check::Rect {
+                x: 54,
+                y: 41,
+                width: 561,
+                height: 24,
+                rgb: [245, 245, 245],
+            }, // row 1 right of the ink (#f5f5f5)
+            Check::Pixel {
+                x: 32,
+                y: 50,
+                rgb: [0, 0, 0],
+            }, // row 1 "A" core over the row
+            Check::Rect {
+                x: 25,
+                y: 73,
+                width: 590,
+                height: 24,
+                rgb: [245, 245, 245],
+            }, // row 2 (unmapped text, uniform)
+            Check::Rect {
+                x: 54,
+                y: 105,
+                width: 561,
+                height: 24,
+                rgb: [245, 245, 245],
+            }, // row 3 right of the ink
+            Check::Pixel {
+                x: 32,
+                y: 114,
+                rgb: [0, 0, 0],
+            }, // row 3 "A" core over the row
+        ],
+        "dialog-box" => &[
+            Check::Rect {
+                x: 14,
+                y: 14,
+                width: 280,
+                height: 6,
+                rgb: [69, 90, 100],
+            }, // head band top strip (#455a64)
+            Check::Rect {
+                x: 45,
+                y: 14,
+                width: 249,
+                height: 28,
+                rgb: [69, 90, 100],
+            }, // head band right of the ink
+            Check::Pixel {
+                x: 23,
+                y: 26,
+                rgb: [0, 0, 0],
+            }, // head "A" core over the band
+            Check::Rect {
+                x: 14,
+                y: 42,
+                width: 280,
+                height: 64,
+                rgb: WHITE,
+            }, // body unpainted (unmapped text)
+            Check::Pixel {
+                x: 12,
+                y: 60,
+                rgb: [69, 90, 100],
+            }, // left border
+            Check::Pixel {
+                x: 295,
+                y: 60,
+                rgb: [69, 90, 100],
+            }, // right border
+            Check::Rect {
+                x: 12,
+                y: 106,
+                width: 284,
+                height: 2,
+                rgb: [69, 90, 100],
+            }, // bottom border (2 px)
+        ],
+        "hgroup-header" => &[
+            Check::Rect {
+                x: 8,
+                y: 8,
+                width: 624,
+                height: 14,
+                rgb: [227, 242, 253],
+            }, // hgroup top strip (#e3f2fd)
+            Check::Rect {
+                x: 8,
+                y: 22,
+                width: 14,
+                height: 28,
+                rgb: [227, 242, 253],
+            }, // hgroup left of the h1 band
+            Check::Rect {
+                x: 53,
+                y: 22,
+                width: 565,
+                height: 28,
+                rgb: [21, 101, 192],
+            }, // h1 band right of the ink (#1565c0)
+            Check::Pixel {
+                x: 31,
+                y: 34,
+                rgb: [0, 0, 0],
+            }, // h1 "A" core over the band
+            Check::Rect {
+                x: 8,
+                y: 50,
+                width: 624,
+                height: 38,
+                rgb: [227, 242, 253],
+            }, // hgroup foot region (subtitle unmapped)
+            Check::Ink {
+                x: 0,
+                y: 96,
+                width: 25,
+                height: 12,
+            }, // trailing paragraph "ABC" over white
+        ],
+        "ordered-steps" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 "ABC" over white
+            Check::Rect {
+                x: 6,
+                y: 22,
+                width: 628,
+                height: 10,
+                rgb: [255, 243, 224],
+            }, // step 1 top strip (#fff3e0)
+            Check::Rect {
+                x: 16,
+                y: 32,
+                width: 12,
+                height: 12,
+                rgb: [239, 108, 0],
+            }, // step square 1 (#ef6c00)
+            Check::Rect {
+                x: 28,
+                y: 32,
+                width: 606,
+                height: 12,
+                rgb: [255, 243, 224],
+            }, // step 1 right of the square
+            Check::Pixel {
+                x: 17,
+                y: 55,
+                rgb: [0, 0, 0],
+            }, // label 1 "A" core over the step band
+            Check::Rect {
+                x: 16,
+                y: 96,
+                width: 12,
+                height: 12,
+                rgb: [239, 108, 0],
+            }, // step square 2
+            Check::Rect {
+                x: 6,
+                y: 108,
+                width: 628,
+                height: 30,
+                rgb: [255, 243, 224],
+            }, // step 2 foot region (label unmapped)
+        ],
+        "chat-thread" => &[
+            Check::Rect {
+                x: 6,
+                y: 6,
+                width: 128,
+                height: 4,
+                rgb: [200, 230, 201],
+            }, // from 1 top strip (#c8e6c9)
+            Check::Pixel {
+                x: 13,
+                y: 15,
+                rgb: [0, 0, 0],
+            }, // from 1 "A" core over the strip
+            Check::Rect {
+                x: 6,
+                y: 30,
+                width: 232,
+                height: 6,
+                rgb: [232, 245, 233],
+            }, // bubble 1 top strip (#e8f5e9)
+            Check::Rect {
+                x: 37,
+                y: 36,
+                width: 201,
+                height: 22,
+                rgb: [232, 245, 233],
+            }, // bubble 1 right of the ink
+            Check::Pixel {
+                x: 15,
+                y: 40,
+                rgb: [0, 0, 0],
+            }, // bubble 1 "A" core over the bubble
+            Check::Rect {
+                x: 6,
+                y: 70,
+                width: 128,
+                height: 24,
+                rgb: [200, 230, 201],
+            }, // from 2 strip (unmapped text, uniform)
+            Check::Rect {
+                x: 6,
+                y: 94,
+                width: 232,
+                height: 6,
+                rgb: [215, 236, 216],
+            }, // bubble 2 top strip (.alt #d7ecd8)
+            Check::Rect {
+                x: 37,
+                y: 100,
+                width: 201,
+                height: 22,
+                rgb: [215, 236, 216],
+            }, // bubble 2 right of the ink
+            Check::Pixel {
+                x: 15,
+                y: 104,
+                rgb: [0, 0, 0],
+            }, // bubble 2 "A" core over the bubble
+        ],
+        "address-block" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 "ABC" over white
+            Check::Rect {
+                x: 10,
+                y: 26,
+                width: 282,
+                height: 1,
+                rgb: [176, 190, 197],
+            }, // address top border (#b0bec5)
+            Check::Rect {
+                x: 10,
+                y: 119,
+                width: 282,
+                height: 1,
+                rgb: [176, 190, 197],
+            }, // address bottom border
+            Check::Pixel {
+                x: 10,
+                y: 70,
+                rgb: [176, 190, 197],
+            }, // left border
+            Check::Pixel {
+                x: 291,
+                y: 70,
+                rgb: [176, 190, 197],
+            }, // right border
+            Check::Rect {
+                x: 11,
+                y: 27,
+                width: 280,
+                height: 38,
+                rgb: [250, 250, 250],
+            }, // interior above the ink line (#fafafa)
+            Check::Rect {
+                x: 11,
+                y: 77,
+                width: 280,
+                height: 42,
+                rgb: [250, 250, 250],
+            }, // interior below the ink line
+            Check::Pixel {
+                x: 28,
+                y: 70,
+                rgb: [0, 0, 0],
+            }, // line 2 "A" core over the interior
+        ],
         _ => &[],
     }
 }
@@ -2795,6 +3200,7 @@ mod tests {
         // table entry (the suite is fixture-aware; silent gaps hide
         // regressions). Keep in sync when fixtures are added.
         for id in [
+            "address-block",
             "article",
             "banner",
             "basic",
@@ -2802,21 +3208,26 @@ mod tests {
             "blockquote",
             "breadcrumbs",
             "cards",
+            "chat-thread",
             "code-block",
             "comment-form",
             "contact-block",
             "cookie-banner",
+            "details-summary",
+            "dialog-box",
             "divider",
             "empty",
             "empty-controls",
             "error-404",
             "faq",
+            "fieldset-box",
             "filter-form",
             "footer",
             "footer-nav",
             "form",
             "hero",
             "hero-badge",
+            "hgroup-header",
             "image",
             "layout-flex",
             "links",
@@ -2827,6 +3238,7 @@ mod tests {
             "nested",
             "newsletter-form",
             "notice",
+            "ordered-steps",
             "pagination",
             "pricing-tiers",
             "profile-card",
