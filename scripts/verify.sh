@@ -45,17 +45,21 @@ PY
 bash -n bench/make_video.sh
 echo "bench shell syntax OK"
 
-if [[ -f Cargo.toml ]]; then
-  echo "== cargo fmt =="
-  cargo fmt --all -- --check
-  echo "== cargo clippy =="
-  cargo clippy --workspace --all-targets -- -D warnings
-  echo "== cargo test =="
-  cargo test --workspace
-  echo "== cargo build =="
-  cargo build --workspace
-else
-  echo "SKIP: no Cargo.toml yet (Rust workspace not created)"
-fi
+echo "== cargo fmt =="
+cargo fmt --all -- --check
+
+# Workspace lints (unsafe_code/missing_docs deny) are enforced by clippy below.
+echo "== cargo clippy =="
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "== cargo test =="
+cargo test --workspace
+
+echo "== cargo build =="
+cargo build --workspace
+
+# Headless smoke: the app binary must run without a display (Phase 0 exit).
+echo "== smoke =="
+cargo run --quiet -p rowser-app -- --smoke
 
 echo "verify: OK"
