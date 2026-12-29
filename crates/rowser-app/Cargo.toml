@@ -11,6 +11,8 @@ workspace = true
 # Tier-A windowing/input crate (docs/decisions.md D5). x11/wayland features are
 # cfg-gated no-ops on macOS/Windows; explicit so Linux backends are never silent.
 winit = { version = "0.30", features = ["x11", "wayland"] }
+# Our own render crate (Tier C paint + CPU rasterizer + PNG screenshot output).
+rowser-render = { path = "../rowser-render" }
 
 [[bin]]
 name = "rowser-app"

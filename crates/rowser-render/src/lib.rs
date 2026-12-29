@@ -10,6 +10,8 @@
 
 pub mod paint;
 pub mod raster;
+pub mod screenshot;
 
 pub use paint::{Color, DisplayList, PaintOp, Rect};
 pub use raster::Framebuffer;
+pub use screenshot::{PngError, encode_png};

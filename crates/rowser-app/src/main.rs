@@ -1,13 +1,17 @@
 //! Browser binary entry point.
 //!
-//! Phase 0 scope: a headless-safe smoke entry (`--smoke`), `--version`, and the
+//! Modes: a headless-safe smoke entry (`--smoke`), `--version`, the
 //! empty-window event loop (default mode, `--exit-after <ms>` for headless/CI
-//! runs). The winit loop lives in [`window`]; rendering arrives in Phase 1
+//! runs), and a headless screenshot (`--screenshot <path>`, docs/decisions.md
+//! D24). The winit loop lives in [`window`]; rendering arrives in Phase 1
 //! (docs/from-scratch-plan.md §4).
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+mod sample;
+mod screenshot;
 mod window;
 
 /// Command-line mode selected by the arguments passed to the binary.
@@ -20,6 +24,9 @@ enum Mode {
     /// Open the empty window and run the event loop; `exit_after` optionally
     /// bounds the run for headless/CI use (`None` = run until the window closes).
     Window { exit_after: Option<Duration> },
+    /// Render the placeholder page headlessly to a PNG at `path` (no window,
+    /// no display needed; docs/decisions.md D24).
+    Screenshot { path: PathBuf },
     /// Print usage to stderr and exit with a usage error code.
     Usage,
 }
@@ -35,6 +42,9 @@ fn parse(args: &[String]) -> Mode {
                 exit_after: Some(Duration::from_millis(ms)),
             },
             _ => Mode::Usage,
+        },
+        [flag, value] if flag == "--screenshot" && !value.is_empty() => Mode::Screenshot {
+            path: PathBuf::from(value),
         },
         _ => Mode::Usage,
     }
@@ -58,8 +68,17 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Mode::Screenshot { path } => match screenshot::run(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("rowser-app: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Mode::Usage => {
-            eprintln!("usage: rowser-app [--smoke | --version | --exit-after <ms>]");
+            eprintln!(
+                "usage: rowser-app [--smoke | --version | --exit-after <ms> | --screenshot <path>]"
+            );
             ExitCode::from(2)
         }
     }
@@ -68,6 +87,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{Mode, parse};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     #[test]
@@ -132,6 +152,36 @@ mod tests {
         assert_eq!(parse(&["--nope".to_string()]), Mode::Usage);
         assert_eq!(
             parse(&["extra".to_string(), "args".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_screenshot_path() {
+        assert_eq!(
+            parse(&["--screenshot".to_string(), "/tmp/shot.png".to_string()]),
+            Mode::Screenshot {
+                path: PathBuf::from("/tmp/shot.png")
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_empty_screenshot_path() {
+        assert_eq!(
+            parse(&["--screenshot".to_string(), String::new()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_screenshot_with_extra_arguments() {
+        assert_eq!(
+            parse(&[
+                "--screenshot".to_string(),
+                "/tmp/shot.png".to_string(),
+                "extra".to_string()
+            ]),
             Mode::Usage
         );
     }
