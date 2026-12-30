@@ -141,7 +141,15 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > (parse/resolve/serialize, WHATWG-inspired subset) and the cookie jar
 > (`Set-Cookie` parsing + domain/path matching + expiry + the secure policy,
 > RFC 6265-inspired subset) — the hermetic ground the HTTP transport
-> (hyper/rustls, D11) and fetch/XHR ride on. This repository holds
+> (hyper/rustls, D11) and fetch/XHR ride on. **Net transport v0 landed at
+> leg 58 (D66):** `rowser-net` adds the HTTP/1.1 wire codec (request
+> serialization, fail-closed head parsing, Content-Length/chunked/
+> read-until-close framing), the synchronous `Send + Sync` `Connector` seam
+> (the hyper/rustls connector rides it per D11), the redirect policy
+> (301/302/303/307/308 with the POST→GET shape and the 20-hop cap), and
+> the cookie-jar integration (attach/store per hop) — the
+> offline-deterministic transport core that fetch/XHR and link navigation
+> ride on. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
