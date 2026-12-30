@@ -24,7 +24,8 @@
 //! - [`client`]: the transport client — the [`Connector`] seam, the
 //!   redirect policy, and the cookie-jar integration.
 //! - [`socket`]: the socket connector — [`SocketConnector`], the real
-//!   TCP/TLS transport over the seam (D67).
+//!   TCP/TLS transport over the seam (D67), plus [`bundled_roots`], the
+//!   production trust-anchor set (the roots-source decision, D69).
 //!
 //! The transport landed at leg 58 (D66) as a **pure, offline core**: the
 //! v0 [`Connector`] is synchronous and connector-independent, so the codec,
@@ -53,5 +54,5 @@ pub use client::{Client, Connector};
 pub use cookies::{Cookie, CookieError, CookieJar, SameSite, parse_set_cookie};
 pub use http1::{ResponseHead, decode_chunked, frame_body, parse_response_head, serialize_request};
 pub use message::{Method, NetError, Request, Response};
-pub use socket::SocketConnector;
+pub use socket::{SocketConnector, bundled_roots};
 pub use url::{Url, UrlError};

@@ -15,8 +15,9 @@
 //! - One connection per exchange: no connection reuse, no keep-alive, no
 //!   HTTP/2 (the hyper leg), no compression, no cache, no body size limits.
 //! - Trust anchors are caller-injected ([`rustls::RootCertStore`]); the
-//!   roots-source choice (system store vs bundled) is a recorded later
-//!   decision. An empty store fails every `https:` exchange closed.
+//!   production default is [`bundled_roots`] — Mozilla's bundled root set
+//!   (the roots-source decision, docs/decisions.md D69). An explicitly
+//!   empty store still fails every `https:` exchange closed (D67).
 //! - Timeouts: a connect deadline plus per-read/write I/O deadlines; DNS
 //!   resolution is blocking without a deadline (std limitation — recorded).
 //! - The head read is bounded ([`HEAD_LIMIT`]); a head beyond it fails
@@ -58,6 +59,24 @@ const READ_CHUNK: usize = 8 * 1024;
 #[allow(deprecated)]
 fn ring_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// The production TLS trust anchors: Mozilla's bundled root certificate
+/// set (the `webpki-roots` crate), compiled into the binary.
+///
+/// This is the roots-source decision (docs/decisions.md D69): bundled
+/// Mozilla roots — deterministic across every tier-1 platform and
+/// architecture, no system-store dependency, the posture Firefox takes
+/// with its own bundled root program. The system store is a recorded
+/// refinement. An explicitly empty store ([`RootCertStore::empty`])
+/// still fails every `https:` exchange closed (the D67 posture).
+#[must_use]
+pub fn bundled_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots
+        .roots
+        .extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
 }
 
 /// A [`Connector`] over real sockets: plain TCP for `http:`, rustls TLS for
@@ -270,6 +289,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::SocketConnector;
+    use crate::bundled_roots;
     use crate::client::{Client, Connector};
     use crate::cookies::CookieJar;
     use crate::message::{NetError, Request};
@@ -502,6 +522,41 @@ mod tests {
         let port = spawn_tls_server(response, test_cert);
         let connector =
             empty_connector().with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        let mut client = Client::new(Arc::new(connector), CookieJar::new());
+        let request = Request::get(Url::parse(&format!("https://localhost:{port}/")).unwrap());
+        let result = client.fetch(&request, 0);
+        assert!(matches!(result, Err(NetError::Connector(_))), "{result:?}");
+    }
+
+    #[test]
+    fn should_bundle_a_nonempty_mozilla_root_store() {
+        // The roots-source decision (docs/decisions.md D69): the
+        // production trust anchors are Mozilla's bundled root set,
+        // compiled in — deterministic across every tier-1 platform and
+        // architecture, with no system-store dependency.
+        let roots = bundled_roots();
+        assert!(
+            !roots.is_empty(),
+            "the bundled root store must not be empty"
+        );
+        assert!(
+            roots.len() >= 100,
+            "Mozilla's root set spans well over a hundred roots (got {})",
+            roots.len()
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_an_untrusted_ca_even_with_bundled_roots() {
+        // The bundled Mozilla roots must not trust throwaway test CAs:
+        // the D67 untrusted shape, now against the production store. The
+        // handshake reaching certificate verification proves the store
+        // is wired into a real TLS exchange (not merely constructed).
+        let test_cert = test_cert();
+        let response = response(200, &[("Content-Length", "2")], b"hi");
+        let port = spawn_tls_server(response, test_cert);
+        let connector = SocketConnector::new(bundled_roots())
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
         let mut client = Client::new(Arc::new(connector), CookieJar::new());
         let request = Request::get(Url::parse(&format!("https://localhost:{port}/")).unwrap());
         let result = client.fetch(&request, 0);
