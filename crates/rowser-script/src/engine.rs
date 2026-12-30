@@ -15,7 +15,7 @@
 use boa_engine::{Context, JsError, JsValue, Source};
 use std::fmt;
 
-use crate::{events, timers};
+use crate::{dom, events, timers};
 
 /// A persistent JavaScript evaluation realm behind the typed seam (D55).
 ///
@@ -35,17 +35,28 @@ impl JsEngine {
     /// Builds the engine with the vendored engine's default realm (builtins,
     /// globals), plus the surfaces the shell drives: the timer globals
     /// `setTimeout`/`clearTimeout` over a hidden realm store and the
-    /// host-driven virtual clock (D56), and the event-model globals
-    /// `Event`/`CustomEvent`/`addEventListener`/`removeEventListener`/
-    /// `dispatchEvent` over per-target listener stores (D57). Fail-closed: a
+    /// host-driven virtual clock (D56), the event-model globals
+    /// `Event`/`CustomEvent`/`addEventListener`/
+    /// `removeEventListener`/`dispatchEvent` over per-target listener stores
+    /// (D57), and the DOM-bridge globals `document`/`window` over the
+    /// script-side DOM surface (D58). Fail-closed: a
     /// construction failure is a [`ScriptError::Engine`], never a panic.
     ///
     /// # Examples
     ///
     /// ```
-    /// use rowser_script::JsEngine;
+    /// use rowser_script::{JsEngine, ScriptValue};
     ///
-    /// let engine = JsEngine::new().expect("the engine builds");
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .evaluate("document.body.appendChild(document.createTextNode('hi'));")
+    ///     .expect("the DOM bridge is installed");
+    /// assert_eq!(
+    ///     engine
+    ///         .evaluate("document.body.textContent")
+    ///         .expect("valid source"),
+    ///     ScriptValue::String("hi".to_owned()),
+    /// );
     /// ```
     pub fn new() -> Result<Self, ScriptError> {
         let mut context = Context::builder()
@@ -53,6 +64,7 @@ impl JsEngine {
             .map_err(|error| ScriptError::Engine(error.to_string()))?;
         timers::install(&mut context)?;
         events::install(&mut context)?;
+        dom::install(&mut context)?;
         Ok(Self { context })
     }
 

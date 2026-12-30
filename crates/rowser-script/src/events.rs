@@ -165,11 +165,30 @@ fn build_event(context: &mut Context, args: &[JsValue], with_detail: bool) -> Js
     let cancelable = read_init_bool(options_object.as_ref(), context, "cancelable")?;
     let composed = read_init_bool(options_object.as_ref(), context, "composed")?;
     let detail = if with_detail {
-        read_init_value(options_object.as_ref(), context, "detail")?.unwrap_or_else(JsValue::null)
+        Some(
+            read_init_value(options_object.as_ref(), context, "detail")?
+                .unwrap_or_else(JsValue::null),
+        )
     } else {
-        JsValue::null()
+        None
     };
+    make_event(context, event_type, bubbles, cancelable, composed, detail)
+}
 
+/// Builds one event object from already-parsed fields. Crate-visible: the
+/// DOM bridge's `click()` builds the same event shape without a constructor
+/// call (D58).
+///
+/// `detail` is `None` for a plain `Event` (no `detail` property) and `Some`
+/// for a `CustomEvent` (the property lands, defaulting to the caller's value).
+pub(crate) fn make_event(
+    context: &mut Context,
+    event_type: String,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    detail: Option<JsValue>,
+) -> JsResult<JsObject> {
     // The methods are stateless shims over `this` — built before the
     // initializer borrows the context mutably.
     let prevent_default = FunctionObjectBuilder::new(
@@ -233,7 +252,7 @@ fn build_event(context: &mut Context, args: &[JsValue], with_detail: bool) -> Js
             stop_immediate,
             Attribute::all(),
         );
-    if with_detail {
+    if let Some(detail) = detail {
         initializer.property(JsString::from("detail"), detail, Attribute::all());
     }
     Ok(initializer.build())
@@ -331,7 +350,10 @@ fn stop_immediate_propagation_shim(
 /// form); the options argument (`capture`/`once`/`passive`) is ignored in v0
 /// (recorded — capture ordering needs a tree). Identical registrations are
 /// not deduplicated (recorded refinement).
-fn add_event_listener_shim(
+///
+/// Crate-visible: the DOM bridge attaches the same shim to every element so
+/// elements work as event targets (D58).
+pub(crate) fn add_event_listener_shim(
     this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
@@ -371,7 +393,10 @@ fn add_event_listener_shim(
 /// matching registration (type + callback identity, registration order). A
 /// non-callable callback removes nothing (the browser behaviour); an absent
 /// store or an unknown pair is a no-op.
-fn remove_event_listener_shim(
+///
+/// Crate-visible: the DOM bridge attaches the same shim to every element
+/// (D58).
+pub(crate) fn remove_event_listener_shim(
     this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
@@ -406,23 +431,39 @@ fn remove_event_listener_shim(
 
 /// The `dispatchEvent(event)` method: runs the event over `this`'s
 /// listeners. The event must be an object with a string `type` (fail-closed
-/// otherwise); `target`/`currentTarget` are set to the target before the
-/// listeners run; the matching registrations fire in registration order;
-/// `stopImmediatePropagation` skips the rest; a throwing listener ends the
-/// dispatch without consuming the registration (recorded); promise jobs
-/// queued by listeners drain when the dispatch completes (the microtask
-/// checkpoint); the return is `!(cancelable && defaultPrevented)` (the spec
-/// dispatch result).
-fn dispatch_event_shim(
+/// otherwise); the dispatch itself rides [`dispatch_event_object`].
+///
+/// Crate-visible: the DOM bridge attaches the same shim to every element
+/// (D58).
+pub(crate) fn dispatch_event_shim(
     this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let target = resolve_target(this, context, "dispatchEvent")?;
-    let event_value = args.get_or_undefined(0).clone();
-    let event = event_value
+    let event = args
+        .get_or_undefined(0)
         .as_object()
         .ok_or_else(|| type_error("dispatchEvent expects an event object"))?;
+    let result = dispatch_event_object(context, &target, &event)?;
+    Ok(JsValue::from(result))
+}
+
+/// The dispatch core over an already-resolved target and event object.
+///
+/// `target`/`currentTarget` are set to the target before the listeners run;
+/// the matching registrations fire in registration order;
+/// `stopImmediatePropagation` skips the rest; a throwing listener ends the
+/// dispatch without consuming the registration (recorded); promise jobs
+/// queued by listeners drain when the dispatch completes (the microtask
+/// checkpoint); the return is `!(cancelable && defaultPrevented)` (the spec
+/// dispatch result). Crate-visible: the `dispatchEvent` shim and the DOM
+/// bridge's `click()` share it (D58).
+pub(crate) fn dispatch_event_object(
+    context: &mut Context,
+    target: &JsObject,
+    event: &JsObject,
+) -> JsResult<bool> {
     let type_value = event.get(JsString::from("type"), context)?;
     if !type_value.is_string() {
         return Err(type_error("the dispatched event has no string type"));
@@ -445,7 +486,8 @@ fn dispatch_event_shim(
         context,
     )?;
 
-    let mut registrations = match listeners_store(&target, context)? {
+    let event_value = JsValue::from(event.clone());
+    let mut registrations = match listeners_store(target, context)? {
         Some(store) => {
             let entries = entries_object(&store, context)?;
             collect_registrations(&entries, context)?
@@ -458,7 +500,7 @@ fn dispatch_event_shim(
     registrations.sort_by_key(|registration| registration.0);
 
     for (_id, _stored_type, callback) in registrations {
-        if read_flag(&event, STOP_IMMEDIATE_PROPAGATION_FLAG, context)? {
+        if read_flag(event, STOP_IMMEDIATE_PROPAGATION_FLAG, context)? {
             break;
         }
         let callable = callback
@@ -475,9 +517,9 @@ fn dispatch_event_shim(
     // dispatch completes (the DOM event-loop order).
     context.run_jobs()?;
 
-    let cancelable = read_flag(&event, "cancelable", context)?;
-    let prevented = read_flag(&event, "defaultPrevented", context)?;
-    Ok(JsValue::from(!(cancelable && prevented)))
+    let cancelable = read_flag(event, "cancelable", context)?;
+    let prevented = read_flag(event, "defaultPrevented", context)?;
+    Ok(!(cancelable && prevented))
 }
 
 /// The target's hidden listener store, if present. Fail-closed on a

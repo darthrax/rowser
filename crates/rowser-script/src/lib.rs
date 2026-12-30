@@ -7,12 +7,14 @@
 //! ([`JsEngine`], D55), then the event-loop surface (promise-job flushing and the
 //! `setTimeout`/`clearTimeout` timer queue over a host-driven virtual clock, D56),
 //! then the event model (`Event`/`CustomEvent` + `addEventListener`/
-//! `removeEventListener`/`dispatchEvent` over per-target listener stores, D57).
-//! DOM bridging and `fetch`/XHR ride later slices; the engine type never leaks past
-//! this crate's public API.
+//! `removeEventListener`/`dispatchEvent` over per-target listener stores, D57),
+//! then the DOM bridge (`document`/`window` + element/text nodes as event
+//! targets, D58). `fetch`/XHR ride later slices; the engine type never leaks
+//! past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
+mod dom;
 mod engine;
 mod events;
 mod timers;
