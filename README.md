@@ -110,8 +110,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > registration-order dispatch with a microtask checkpoint. **DOM bridge v0
 > landed at leg 50 (D58):** `document`/`window` + element/text nodes as
 > per-element event targets — `createElement`/`appendChild`/`textContent`/
-> `getElementById`/`click()` over hidden per-node state; fetch and
-> parsed-document hydration ride later Phase 3 slices. This repository holds
+> `getElementById`/`click()` over hidden per-node state. **Hydration v0
+> landed at leg 51 (D59):** `JsEngine::hydrate` mirrors a parsed
+> `rowser-dom` document into the realm body — the layout's content
+> convention (the first `<body>` element, else the top-level nodes), so
+> `getElementById`/`textContent`/events see the parsed page; fetch and the
+> windowed click→dispatch wiring ride later Phase 3 slices. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
