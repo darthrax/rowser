@@ -1,7 +1,8 @@
-//! Windowed mode: the winit event loop presenting a page — the placeholder,
-//! or the real content of an HTML file given as a positional argument (leg
-//! 17, docs/decisions.md D36) — through the wgpu backend (D4, D26), with
-//! the D4 empty-window fallback when no usable GPU exists.
+//! Windowed mode: the winit event loop presenting a page — the embedded
+//! default start page (leg 42, docs/decisions.md D50), or the real content
+//! of an HTML file given as a positional argument (leg 17, D36) — through
+//! the wgpu backend (D4, D26), with the D4 empty-window fallback when no
+//! usable GPU exists.
 //!
 //! Lifecycle (D26): [`GpuBackend::probe`] runs first and never touches the
 //! window — its failure means "no usable GPU" and the window stays as the
@@ -24,22 +25,23 @@
 //! boxes paint in document coordinates and translate with the list),
 //! re-layouts it on a form edit, a select navigation, or a window resize
 //! (leg 40, D48) — a caret-only move re-presents without re-layout
-//! (leg 33). The placeholder page fits the canvas, so input is a no-op on
-//! it.
+//! (leg 33).
 //!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
 //! new width (viewport-width-dependent geometry follows the window) and
 //! re-rasterizes at the new canvas, and the scroll offset re-clamps to
 //! the re-laid-out content and the new viewport. A degenerate size (e.g.
-//! minimized) keeps the last frame. The placeholder keeps its fixed
-//! [`SAMPLE_WIDTH`] x [`SAMPLE_HEIGHT`] sample raster stretched to the
-//! surface (v0 — it remains the D24 reference until consciously replaced).
-//! Clicks map the last [`WindowEvent::CursorMoved`] position through the
+//! minimized) keeps the last frame. The D24 placeholder page is no longer
+//! presented windowed (D50 — the windowed entry always presents real
+//! content); it remains the `--screenshot` reference, and the `None`-page
+//! machinery below stays as the recorded placeholder state. Clicks map
+//! the last [`WindowEvent::CursorMoved`] position through the
 //! surface-to-canvas stretch and the scroll offset onto document
 //! coordinates before hit-testing ([`crate::hit::window_to_document`]);
 //! the scale factor is ignored (the surface is sized in physical pixels).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -57,9 +59,10 @@ use rowser_layout::TextContext;
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 
 use crate::content::{self, ContentError, Page};
+use crate::default_page;
 use crate::form::{FormKey, FormState, ToggleKind};
 use crate::hit::{self, FocusState, RunPath};
-use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH, sample_page};
+use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 use crate::scroll::{ScrollInput, ScrollState};
 
 /// Title of the window.
@@ -117,8 +120,9 @@ struct WindowApp {
     /// window (D26 degrade-once policy).
     degraded: bool,
     /// The built page to present: the real content's display list (scroll
-    /// re-rasterizes it, D37) or `None` for the placeholder, which fits the
-    /// canvas and never scrolls.
+    /// re-rasterizes it, D37). `None` is the recorded placeholder state
+    /// (D24) — the windowed entry no longer constructs it (D50), but the
+    /// machinery stays: the placeholder fits the canvas and never scrolls.
     page: Option<Page>,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
@@ -140,11 +144,11 @@ struct WindowApp {
     surface: (u32, u32),
     /// The raster canvas size in physical px: the size a real content page
     /// is laid out and rasterized at — the surface size (leg 40, D48), or
-    /// the fixed sample size for the placeholder and a degenerate resize.
+    /// the fixed sample size for a degenerate resize.
     canvas: (u32, u32),
-    /// The page to present: the placeholder raster (no `html` argument) or
-    /// the real content raster at the current scroll offset (leg 17, D36;
-    /// leg 18, D37), stretched to the surface (D26 v0 semantics).
+    /// The page to present: the real content raster at the current scroll
+    /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
+    /// semantics).
     framebuffer: Framebuffer,
 }
 
@@ -720,55 +724,63 @@ impl ApplicationHandler for WindowApp {
 /// Run the windowed mode until the window closes, or until `exit_after`
 /// elapses (bounded exit for headless/CI runs).
 ///
-/// Presents the placeholder page, or the real content of the HTML file at
-/// `html` when given (leg 17, D36), through the wgpu backend when a usable
-/// GPU exists; otherwise keeps the plain empty window (D4 fallback).
-/// `initial_scroll` (px) is the starting scroll offset, clamped to the
-/// page's scrollable range (leg 18, D37); keyboard and wheel events scroll
-/// the real content page from there.
+/// Resolves the page to present before the event loop starts (D36): the
+/// real content of the HTML file at `html`, or the embedded default start
+/// page ([`crate::default_page`], D50) when no file is given. The page is
+/// built at the D24 gate canvas width, the initial scroll clamps to the
+/// scrollable range (D37), and the first raster is taken at the current
+/// offset.
 ///
 /// # Errors
 ///
-/// Returns [`WindowError::Read`] or [`WindowError::Content`] if `html` is
-/// given but cannot be read or rendered — resolved before the event loop
-/// starts, so no window is created — [`WindowError::EventLoop`] if the
-/// event loop cannot be created or run, [`WindowError::Window`] if window
-/// creation fails, and [`WindowError::Gpu`] if wgpu rendering fails after
-/// the window was consumed (the window cannot be shown afterwards).
+/// Returns [`WindowError::Read`] when `html` names an unreadable file and
+/// [`WindowError::Content`] when the pipeline fails (font-seam layout or
+/// glyph rasterization) — resolved before the event loop starts, so a bad
+/// page never consumes a window (D36 fail-fast).
+pub(crate) fn resolve_initial_page(
+    html: Option<&Path>,
+    initial_scroll: f32,
+) -> Result<(Page, ScrollState, Framebuffer), WindowError> {
+    let html_text = match html {
+        Some(path) => Cow::Owned(fs::read_to_string(path).map_err(WindowError::Read)?),
+        None => Cow::Borrowed(default_page::HTML),
+    };
+    let text = TextContext {
+        font_data: SAMPLE_FONT,
+        face_index: 0,
+    };
+    let page = content::build(&html_text, SAMPLE_WIDTH, &text).map_err(WindowError::Content)?;
+    let mut scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
+    scroll.scroll_to(initial_scroll);
+    let framebuffer = content::raster(&page, scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
+    Ok((page, scroll, framebuffer))
+}
+
+/// Presents the embedded default start page (D50), or the real content of
+/// the HTML file at `html` when given (leg 17, D36), through the wgpu
+/// backend when a usable GPU exists; otherwise keeps the plain empty
+/// window (D4 fallback). `initial_scroll` (px) is the starting scroll
+/// offset, clamped to the page's scrollable range (leg 18, D37);
+/// keyboard and wheel events scroll the page from there.
+///
+/// # Errors
+///
+/// Returns [`WindowError::Read`] or [`WindowError::Content`] if the page
+/// cannot be read or rendered — resolved before the event loop starts, so
+/// no window is created ([`resolve_initial_page`]) —
+/// [`WindowError::EventLoop`] if the event loop cannot be created or run,
+/// [`WindowError::Window`] if window creation fails, and
+/// [`WindowError::Gpu`] if wgpu rendering fails after the window was
+/// consumed (the window cannot be shown afterwards).
 pub(crate) fn run(
     exit_after: Option<Duration>,
     html: Option<&Path>,
     initial_scroll: f32,
 ) -> Result<(), WindowError> {
-    // Resolve the page before the event loop starts (D36): a missing or
-    // invalid file fails fast with a clear error instead of opening a
-    // window that cannot show the requested content.
-    let (page, scroll, framebuffer) = match html {
-        Some(path) => {
-            let html_text = fs::read_to_string(path).map_err(WindowError::Read)?;
-            let text = TextContext {
-                font_data: SAMPLE_FONT,
-                face_index: 0,
-            };
-            let page =
-                content::build(&html_text, SAMPLE_WIDTH, &text).map_err(WindowError::Content)?;
-            let mut scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
-            scroll.scroll_to(initial_scroll);
-            let framebuffer = content::raster(&page, scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
-            (Some(page), scroll, framebuffer)
-        }
-        None => {
-            // The placeholder fits the canvas exactly: no scrollable range
-            // (D37), so input is a no-op on it.
-            let mut fb = Framebuffer::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
-            sample_page(SAMPLE_WIDTH, SAMPLE_HEIGHT).rasterize(&mut fb);
-            (
-                None,
-                ScrollState::new(SAMPLE_HEIGHT as f32, SAMPLE_HEIGHT as f32),
-                fb,
-            )
-        }
-    };
+    // Resolve the page before the event loop starts (D36/D50): a missing,
+    // unreadable, or invalid page fails fast with a clear error instead of
+    // opening a window that cannot show it.
+    let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
     let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
     let mut app = WindowApp {
         deadline: exit_after.map(|duration| Instant::now() + duration),
@@ -777,7 +789,7 @@ pub(crate) fn run(
         window_id: None,
         renderer: None,
         degraded: false,
-        page,
+        page: Some(page),
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -813,6 +825,41 @@ mod tests {
         let err = run(None, Some(Path::new("/nonexistent/rowser-page.html")), 0.0)
             .expect_err("a missing HTML file must fail the run");
         assert!(matches!(err, WindowError::Read(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn should_resolve_the_embedded_default_page_when_no_html_is_given() {
+        // Leg 42 (D50): the windowed entry presents the embedded start
+        // page through the real content pipeline when no HTML file is
+        // given — the D36-recorded "deliberate default-render switch".
+        // The page is scrollable (taller than the gate canvas) and
+        // rasterizes at the D24 gate canvas size.
+        let (page, scroll, framebuffer) =
+            resolve_initial_page(None, 0.0).expect("the embedded default page must resolve");
+        assert!(
+            page.content_height() > SAMPLE_HEIGHT as f32,
+            "the default page must be taller than the canvas (content height {})",
+            page.content_height()
+        );
+        assert_eq!(scroll.offset(), 0.0);
+        assert_eq!(
+            (framebuffer.width(), framebuffer.height()),
+            (SAMPLE_WIDTH, SAMPLE_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn should_clamp_the_initial_scroll_on_the_default_page() {
+        // The default page is a real content page: its initial scroll
+        // clamps to the scrollable range exactly like a file page (D37).
+        let (_, scroll, _) =
+            resolve_initial_page(None, 100_000.0).expect("the embedded default page must resolve");
+        assert!(
+            scroll.offset() < 100_000.0,
+            "an out-of-range initial scroll must clamp (got {})",
+            scroll.offset()
+        );
+        assert_eq!(scroll.offset(), scroll.max_offset());
     }
 
     /// Builds a windowed app over `html` at the fixed canvas (no GPU,

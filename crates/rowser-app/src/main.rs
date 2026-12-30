@@ -1,19 +1,21 @@
 //! Browser binary entry point.
 //!
 //! Modes: a headless-safe smoke entry (`--smoke`), `--version`, the windowed
-//! event loop (default mode) which presents the placeholder page — or the
-//! real content of an HTML file given as a positional argument (leg 17,
-//! D36) — through the wgpu backend when a usable GPU exists and falls back
-//! to the empty window otherwise (docs/decisions.md D4/D26); `--exit-after
-//! <ms>` bounds the run for headless/CI use, a headless screenshot of the
-//! placeholder page (`--screenshot <path>`, D24), and a headless real-content
-//! render of an HTML file (`--render <html> <png>`, D35).
+//! event loop (default mode) which presents the embedded default start page
+//! (leg 42, docs/decisions.md D50) — or the real content of an HTML file
+//! given as a positional argument (leg 17, D36) — through the wgpu backend
+//! when a usable GPU exists and falls back to the empty window otherwise
+//! (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run for
+//! headless/CI use, a headless screenshot of the placeholder page
+//! (`--screenshot <path>`, D24), and a headless real-content render of an
+//! HTML file (`--render <html> <png>`, D35).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 mod content;
+mod default_page;
 mod form;
 mod hit;
 mod page;
@@ -30,11 +32,11 @@ enum Mode {
     Smoke,
     /// Print the binary version and exit successfully.
     Version,
-    /// Open the window — presenting the placeholder page, or the real
-    /// content of the HTML file at `html` when given (leg 17, D36), through
-    /// wgpu when possible — and run the event loop; `exit_after` optionally
-    /// bounds the run for headless/CI use (`None` = run until the window
-    /// closes).
+    /// Open the window — presenting the embedded default start page (D50),
+    /// or the real content of the HTML file at `html` when given (leg 17,
+    /// D36), through wgpu when possible — and run the event loop;
+    /// `exit_after` optionally bounds the run for headless/CI use (`None` =
+    /// run until the window closes).
     Window {
         html: Option<PathBuf>,
         exit_after: Option<Duration>,
