@@ -283,6 +283,21 @@ struct Entry {
     created_seq: u64,
 }
 
+/// The slot key an insert computes (leg 76, D84 — the script-write guard
+/// reads the same shape): the effective (domain, host-only, path) tuple
+/// the replace-or-append lookup keys on, from the cookie and the setting
+/// host (RFC 6265 §5.3, the jar's v0 subset).
+fn slot_key(cookie: &Cookie, origin_host: &str) -> (String, bool, String) {
+    let origin_host = origin_host.to_ascii_lowercase();
+    let host_only = cookie.domain.is_none();
+    let domain = cookie.domain.clone().unwrap_or(origin_host);
+    let effective_path = match &cookie.path {
+        Some(path) if path.starts_with('/') => path.clone(),
+        _ => "/".to_string(),
+    };
+    (domain, host_only, effective_path)
+}
+
 /// Does `host` domain-match the entry's domain (RFC 6265 §5.1.3, v0 subset)?
 fn domain_match(host: &str, entry: &Entry) -> bool {
     if entry.host_only {
@@ -342,13 +357,7 @@ impl CookieJar {
     /// is replaced, keeping its creation order (RFC 6265 §5.3).
     pub fn insert(&mut self, origin_host: &str, cookie: Cookie) {
         self.revision += 1;
-        let origin_host = origin_host.to_ascii_lowercase();
-        let host_only = cookie.domain.is_none();
-        let domain = cookie.domain.clone().unwrap_or(origin_host);
-        let effective_path = match &cookie.path {
-            Some(p) if p.starts_with('/') => p.clone(),
-            _ => "/".to_string(),
-        };
+        let (domain, host_only, effective_path) = slot_key(&cookie, origin_host);
         if let Some(entry) = self.entries.iter_mut().find(|e| {
             e.domain == domain
                 && e.host_only == host_only
@@ -366,6 +375,46 @@ impl CookieJar {
             effective_path,
             created_seq: self.next_seq,
         });
+    }
+
+    /// Stores a cookie the page set through `document.cookie` (leg 76,
+    /// D84): the script-write shape of [`CookieJar::insert`](Self::insert)
+    /// carrying the browser rules the script-visibility enforcement needs
+    /// — the `HttpOnly` attribute never rides a script write (the flag is
+    /// cleared; browsers ignore it from script), a write targeting a slot
+    /// that already holds an `HttpOnly` cookie is ignored (returns
+    /// `false` — script cannot overwrite HttpOnly cookies), and a write
+    /// whose `Domain` attribute does not suffix-match the setting host is
+    /// ignored (returns `false` — script cannot inject cookies into an
+    /// unrelated origin; the RFC 6265bis request-host suffix rule, the v0
+    /// subset: equality or a dot-boundary parent suffix). A write that
+    /// lands replaces or appends exactly like `insert` (the revision
+    /// bumps — the D80 save gate sees it).
+    pub fn insert_script(&mut self, origin_host: &str, cookie: Cookie) -> bool {
+        let mut cookie = cookie;
+        cookie.http_only = false;
+        if let Some(domain) = &cookie.domain {
+            let origin_host = origin_host.to_ascii_lowercase();
+            let domain = domain.to_ascii_lowercase();
+            let suffix_matches =
+                origin_host == domain || origin_host.ends_with(&format!(".{domain}"));
+            if !suffix_matches {
+                return false;
+            }
+        }
+        let (domain, host_only, effective_path) = slot_key(&cookie, origin_host);
+        let blocked = self.entries.iter().any(|entry| {
+            entry.domain == domain
+                && entry.host_only == host_only
+                && entry.effective_path == effective_path
+                && entry.cookie.name == cookie.name
+                && entry.cookie.http_only
+        });
+        if blocked {
+            return false;
+        }
+        self.insert(origin_host, cookie);
+        true
     }
 
     /// The cookies that match `url` at clock `now_ms`, in outgoing order
@@ -395,16 +444,38 @@ impl CookieJar {
     /// cookies serialized as `name=value` pairs joined by `"; "`), or `None`
     /// when no cookie matches.
     pub fn header(&self, url: &Url, now_ms: u64) -> Option<String> {
-        let cookies = self.matching(url, now_ms);
+        Self::serialize_header(&self.matching(url, now_ms))
+    }
+
+    /// The cookies script may see for `url` at clock `now_ms` (leg 76,
+    /// D84): the matching cookies minus the `HttpOnly` ones — the
+    /// script-visibility rule (HttpOnly cookies ride request headers but
+    /// never the `document.cookie` read) — serialized in the
+    /// outgoing-header shape. `None` when nothing is visible.
+    pub fn visible_header(&self, url: &Url, now_ms: u64) -> Option<String> {
+        let visible: Vec<&Cookie> = self
+            .matching(url, now_ms)
+            .into_iter()
+            .filter(|cookie| !cookie.http_only)
+            .collect();
+        Self::serialize_header(&visible)
+    }
+
+    /// Serializes matching cookies as `name=value` pairs joined by `"; "`
+    /// (the outgoing-header shape, D65), or `None` when the list is
+    /// empty — shared by [`CookieJar::header`] and
+    /// [`CookieJar::visible_header`].
+    fn serialize_header(cookies: &[&Cookie]) -> Option<String> {
         if cookies.is_empty() {
             return None;
         }
-        let header = cookies
-            .iter()
-            .map(|c| format!("{}={}", c.name, c.value))
-            .collect::<Vec<String>>()
-            .join("; ");
-        Some(header)
+        Some(
+            cookies
+                .iter()
+                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                .collect::<Vec<String>>()
+                .join("; "),
+        )
     }
 
     /// The change counter (leg 72, D80): bumped on every insert — a new
@@ -1203,6 +1274,121 @@ mod tests {
         assert_eq!(
             reloaded.header(&url, NOW_MS).as_deref(),
             Some("first=1; second=2; third=3")
+        );
+    }
+
+    // --- The script-visibility surface (leg 76, D84) -------------------------
+
+    #[test]
+    fn should_exclude_http_only_cookies_from_the_visible_header() {
+        // D84: the `document.cookie` read never sees HttpOnly cookies —
+        // the request header still carries them (the D65/D66 ride).
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("a=1"));
+        jar.insert("example.test", cookie("h=secret; HttpOnly"));
+        let page = url("http://example.test/");
+        assert_eq!(
+            jar.visible_header(&page, NOW_MS).as_deref(),
+            Some("a=1"),
+            "the HttpOnly cookie stays out of the script-visible header"
+        );
+        assert_eq!(
+            jar.header(&page, NOW_MS).as_deref(),
+            Some("a=1; h=secret"),
+            "the request header still carries both"
+        );
+    }
+
+    #[test]
+    fn should_report_no_visible_header_when_only_http_only_cookies_match() {
+        // The all-HttpOnly jar: the request header rides, the script read
+        // sees nothing.
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("h=secret; HttpOnly"));
+        assert_eq!(
+            jar.visible_header(&url("http://example.test/"), NOW_MS),
+            None
+        );
+    }
+
+    #[test]
+    fn should_apply_a_plain_script_write_and_bump_the_revision() {
+        // The script write lands like any insert (the slot semantics ride
+        // `insert`) — the revision moves so the D80 save gate sees it.
+        let mut jar = CookieJar::new();
+        let before = jar.revision();
+        assert!(
+            jar.insert_script("example.test", cookie("n=v")),
+            "a plain script write applies"
+        );
+        assert_eq!(jar.revision(), before + 1, "the insert bumps the revision");
+        assert_eq!(
+            jar.header(&url("http://example.test/"), NOW_MS).as_deref(),
+            Some("n=v")
+        );
+    }
+
+    #[test]
+    fn should_ignore_the_http_only_attribute_on_a_script_write() {
+        // D84: browsers never let script set HttpOnly — the flag is
+        // cleared on the script-write path (the cookie lands visible).
+        let mut jar = CookieJar::new();
+        assert!(jar.insert_script("example.test", cookie("n=v; HttpOnly")));
+        assert_eq!(
+            jar.visible_header(&url("http://example.test/"), NOW_MS)
+                .as_deref(),
+            Some("n=v"),
+            "the write landed without the HttpOnly flag (the read sees it)"
+        );
+    }
+
+    #[test]
+    fn should_block_a_script_write_that_targets_an_http_only_slot() {
+        // D84: script cannot overwrite an HttpOnly cookie — the write is
+        // ignored (the browser shape) and the original stands; a write to
+        // a different name still applies.
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("secret=1; HttpOnly"));
+        assert!(
+            !jar.insert_script("example.test", cookie("secret=2")),
+            "the write targeting the HttpOnly slot is blocked"
+        );
+        assert_eq!(
+            jar.header(&url("http://example.test/"), NOW_MS).as_deref(),
+            Some("secret=1"),
+            "the original HttpOnly cookie stands"
+        );
+        assert!(
+            jar.insert_script("example.test", cookie("other=2")),
+            "a write to a different name applies"
+        );
+    }
+
+    #[test]
+    fn should_block_a_script_write_whose_domain_does_not_suffix_match_the_setting_host() {
+        // D84: the browser shape — a script-set cookie's Domain attribute
+        // must suffix-match the setting host; a write naming an unrelated
+        // domain is blocked (script cannot inject cookies into another
+        // origin), and a write naming a parent domain applies (the
+        // suffix rule — the domain rides, host-only false).
+        let mut jar = CookieJar::new();
+        assert!(
+            !jar.insert_script("nav.test", cookie("sess=evil; Domain=other.test")),
+            "the unrelated-domain write is blocked"
+        );
+        assert_eq!(
+            jar.header(&url("http://other.test/"), NOW_MS),
+            None,
+            "the unrelated origin carries no cookie"
+        );
+        assert!(
+            jar.insert_script("nav.test", cookie("sess=ok; Domain=test")),
+            "the parent-domain write applies"
+        );
+        assert_eq!(
+            jar.header(&url("http://nav.test/"), NOW_MS).as_deref(),
+            Some("sess=ok"),
+            "the parent-domain cookie rides the subdomain (the suffix rule)"
         );
     }
 }

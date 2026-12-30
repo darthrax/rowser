@@ -93,7 +93,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use rowser_layout::TextContext;
 use rowser_net::{
     CookieJar, CspPolicy, Method, Request, SocketConnector, Url, bundled_roots,
-    cors_response_check, csp_connect_check, is_mixed_content, is_simple_request,
+    cors_response_check, csp_connect_check, is_mixed_content, is_simple_request, parse_set_cookie,
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
@@ -241,6 +241,11 @@ struct WindowApp {
     /// realm restarts per navigation, the map does not). Never persisted
     /// (the session map rides memory only).
     session_storage: BTreeMap<String, Vec<(String, String)>>,
+    /// The host the current realm's cookie surface is bound to (leg 76,
+    /// D84): the setting origin the realm's `document.cookie` writes
+    /// drain under. `None` while the realm carries no cookie binding
+    /// (the file/default-page posture — no URL, no origin).
+    cookie_host: Option<String>,
     /// The profile cookie-file path (D80): `None` for the file/default
     /// entries (no navigation surface) or when no profile directory
     /// resolves (the load already reported) — cookie persistence degrades
@@ -304,9 +309,11 @@ impl WindowApp {
     }
 
     /// One windowed event-loop tick (leg 66, D74 + leg 67, D75 + leg 71,
-    /// D79): advance the realm's virtual clock to the wall time since the
-    /// surface was built, fire the due timers, drain the queued fetch
-    /// requests, drain the queued storage writes, and drain microtasks.
+    /// D79 + leg 76, D84): advance the realm's virtual clock to the wall
+    /// time since the surface was built, fire the due timers, drain the
+    /// queued fetch requests, drain the queued storage writes, apply the
+    /// queued `document.cookie` writes and re-push the jar's visible
+    /// header, and drain microtasks.
     /// Report-and-continue (the D26/D73 posture): each failing step
     /// reports and the window survives — a throwing timer's pass ends at
     /// the D56 semantics (its entry is consumed; the remaining due timers
@@ -346,6 +353,12 @@ impl WindowApp {
         // localStorage/sessionStorage writes to the profile store and
         // the per-run session map.
         self.drain_storage();
+        // D84: the cookie drain — the tick applies the realm's queued
+        // `document.cookie` writes to the jar and re-pushes the jar's
+        // script-visible header into the realm's mirror (the fetch
+        // drain's Set-Cookie headers land host-side; the mirror tracks
+        // the jar).
+        self.drain_cookies();
         if let Some(script) = self.script.as_mut()
             && let Err(err) = script.run_jobs()
         {
@@ -608,6 +621,26 @@ impl WindowApp {
             &mut self.storage,
             self.storage_origin.as_deref(),
             &mut self.session_storage,
+        );
+        self.script = Some(script);
+    }
+
+    /// One windowed cookie drain pass (leg 76, D84): the tick takes the
+    /// realm's queued `document.cookie` writes and applies them to the
+    /// navigation surface's jar, then re-pushes the jar's script-visible
+    /// header into the realm's mirror ([`drain_cookie_writes`]). The
+    /// realm surface goes through a take for the pass (the drain borrows
+    /// the navigation surface alongside the script) and is restored after.
+    fn drain_cookies(&mut self) {
+        let Some(mut script) = self.script.take() else {
+            return;
+        };
+        drain_cookie_writes(
+            &mut script,
+            self.navigation.as_mut(),
+            self.cookie_host.as_deref(),
+            self.base_url.as_ref(),
+            wall_now_ms(),
         );
         self.script = Some(script);
     }
@@ -1517,6 +1550,16 @@ impl WindowApp {
                 self.storage_origin.as_deref(),
                 &mut self.session_storage,
             );
+            // D84: the outgoing realm's queued cookie writes drain
+            // under its host before the swap (the same pre-replacement
+            // posture as storage).
+            drain_cookie_writes(
+                script,
+                self.navigation.as_mut(),
+                self.cookie_host.as_deref(),
+                self.base_url.as_ref(),
+                wall_now_ms(),
+            );
         }
         let mut script = match JsEngine::new() {
             Ok(script) => script,
@@ -1536,6 +1579,14 @@ impl WindowApp {
             Some(&result.final_url),
             &mut self.storage,
             &mut self.session_storage,
+        );
+        // D84: the fresh realm's cookie binding — the final URL's jar
+        // visible header preloads into the realm's mirror (the D66
+        // Set-Cookie ride lands in the jar before this point).
+        let cookie_host = bind_page_cookies(
+            &mut script,
+            Some(&result.final_url),
+            self.navigation.as_ref().map(Navigation::jar),
         );
         // D74: the fresh realm's wall-clock origin — its virtual clock
         // restarts with the surface (the D59 page-load semantics).
@@ -1574,6 +1625,14 @@ impl WindowApp {
             bound_origin.as_deref(),
             &mut self.session_storage,
         );
+        // D84: the fresh realm's page-load cookie drain.
+        drain_cookie_writes(
+            &mut script,
+            self.navigation.as_mut(),
+            cookie_host.as_deref(),
+            Some(&result.final_url),
+            wall_now_ms(),
+        );
         let content_height = page.content_height();
         // D82: the per-document CSP delivery — the response headers carry
         // the document's policies (enforce + report-only); a document
@@ -1588,6 +1647,7 @@ impl WindowApp {
         self.script_epoch = script_epoch;
         self.realm_signature = Some(realm_signature);
         self.storage_origin = bound_origin;
+        self.cookie_host = cookie_host;
         self.scroll = ScrollState::new(content_height, height as f32);
         self.focus = FocusState::new();
         self.form = FormState::new();
@@ -2050,6 +2110,30 @@ fn bind_page_storage(
     Some(origin)
 }
 
+/// Binds the realm's `document.cookie` surface (leg 76, D84): the jar's
+/// script-visible header for the page URL (HttpOnly excluded — the
+/// script-visibility rule) preloads into the realm's mirror. Returns the
+/// setting host the realm's writes drain under (the page URL's host —
+/// the realm never guesses an origin), or `None` when the page carries
+/// no URL (the file/default posture — no cookie binding; the D79
+/// rationale extends). A bind failure degrades with a report (the D26
+/// posture — the page binds without cookies, the window survives).
+fn bind_page_cookies(
+    script: &mut JsEngine,
+    url: Option<&Url>,
+    jar: Option<&CookieJar>,
+) -> Option<String> {
+    let url = url?;
+    let visible = jar
+        .and_then(|jar| jar.visible_header(url, wall_now_ms()))
+        .unwrap_or_default();
+    if let Err(err) = script.bind_cookies(&visible) {
+        eprintln!("rowser-app: the cookie binding failed ({err})");
+        return None;
+    }
+    Some(url.host.clone())
+}
+
 /// One storage-drain pass (D79): take the realm's queued writes and apply
 /// them — local writes to the store under the bound origin, session
 /// writes to the app's per-run session map (origin-keyed). The tick
@@ -2134,25 +2218,101 @@ fn apply_session_write(
     }
 }
 
-/// Builds the page's script surface (D60 + D73 + D79 + D83): a fresh
-/// engine, the storage binding when the document URL carries an origin
-/// (the preload rides the store + the session map — [`bind_page_storage`]),
-/// hydration, the baseline realm signature (the realm state the presented
-/// layout represents — captured between hydration and the page-load
-/// script pass), the page-load script pass, and the page-load storage
-/// drain. Returns the engine, the bound origin (`None` while the page
-/// carries no storage binding), and the baseline signature. Fail-fast at
-/// the realm level (the D36 discipline — the callers map it onto their
-/// own failure paths); the storage side degrades with a report (D26).
+/// One cookie-drain pass (leg 76, D84): take the realm's queued
+/// `document.cookie` writes, parse each raw string with the D65
+/// `parse_set_cookie` (the cookie policy stays in rowser-net), and store
+/// it through the jar's script-write path (the HttpOnly rules ride
+/// there — a write targeting an HttpOnly slot is the browser shape:
+/// silently ignored). Then re-push the jar's script-visible header into
+/// the realm's mirror (the fetch drain's `Set-Cookie` headers land
+/// host-side; the mirror tracks the jar, not the optimistic writes).
+/// The tick rides it after the storage drain; the page-load checkpoint,
+/// the pre-replacement drain, and the exit flush ride it too.
+///
+/// Report-and-continue (the D26 posture): a seam or parse failure
+/// reports and the run survives — the realm's mirror stays authoritative
+/// for reads until the next re-push.
+fn drain_cookie_writes(
+    script: &mut JsEngine,
+    navigation: Option<&mut Navigation>,
+    host: Option<&str>,
+    url: Option<&Url>,
+    now_ms: u64,
+) {
+    let writes = match script.take_cookie_writes() {
+        Ok(writes) => writes,
+        Err(err) => {
+            eprintln!("rowser-app: the script tick could not read pending cookie writes ({err})");
+            return;
+        }
+    };
+    // The jar materializes once (the writes insert through it; the
+    // re-push reads the same borrow immutably).
+    let mut jar = navigation.map(|navigation| navigation.client_mut().jar_mut());
+    for write in &writes {
+        let Some(host) = host else {
+            // Unreachable through the binding (writes exist only while
+            // the realm is bound): report rather than guess.
+            eprintln!("rowser-app: a queued cookie write arrived without a bound host");
+            continue;
+        };
+        let cookie = match parse_set_cookie(write, now_ms) {
+            Ok(cookie) => cookie,
+            Err(err) => {
+                eprintln!("rowser-app: a queued cookie write could not be parsed ({err})");
+                continue;
+            }
+        };
+        match jar.as_deref_mut() {
+            Some(jar) => {
+                if !jar.insert_script(host, cookie) {
+                    // The browser shape: a write targeting an HttpOnly
+                    // slot is ignored — script cannot overwrite HttpOnly
+                    // cookies (the jar's script-write guard, D84).
+                }
+            }
+            None => {
+                eprintln!("rowser-app: a queued cookie write arrived without a jar");
+            }
+        }
+    }
+    // Re-push the jar's script-visible header into the realm's mirror.
+    if let (Some(url), Some(jar)) = (url, jar.as_deref()) {
+        let visible = jar.visible_header(url, now_ms).unwrap_or_default();
+        if let Err(err) = script.sync_cookie_visibility(&visible) {
+            eprintln!("rowser-app: the cookie visibility re-push failed ({err})");
+        }
+    }
+}
+
+/// Builds the page's script surface (D60 + D73 + D79 + D83 + D84): a
+/// fresh engine, the storage binding when the document URL carries an
+/// origin (the preload rides the store + the session map —
+/// [`bind_page_storage`]), the cookie binding (the jar's visible header
+/// preloads into the realm's mirror — [`bind_page_cookies`]), hydration,
+/// the baseline realm signature (the realm state the presented layout
+/// represents — captured between hydration and the page-load script
+/// pass), the page-load script pass, the page-load storage drain, and
+/// the page-load cookie drain. Returns the engine, the bound origin
+/// (`None` while the page carries no storage binding), the bound cookie
+/// host (`None` while the realm carries no cookie binding), and the
+/// baseline signature. Fail-fast at the realm level (the D36 discipline
+/// — the callers map it onto their own failure paths); the storage and
+/// cookie sides degrade with a report (D26).
 fn build_script_surface(
     document: &rowser_dom::Document,
     origin_label: &str,
     url: Option<&Url>,
+    navigation: Option<&mut Navigation>,
     storage: &mut Option<Storage>,
     session: &mut BTreeMap<String, Vec<(String, String)>>,
-) -> Result<(JsEngine, Option<String>, String), WindowError> {
+) -> Result<(JsEngine, Option<String>, Option<String>, String), WindowError> {
     let mut script = JsEngine::new().map_err(WindowError::Script)?;
     let bound_origin = bind_page_storage(&mut script, url, storage, session);
+    // D84: the cookie binding — the jar's visible header preloads into
+    // the realm's mirror; the setting host rides the return.
+    let cookie_host =
+        bind_page_cookies(&mut script, url, navigation.as_deref().map(Navigation::jar));
     script.hydrate(document).map_err(WindowError::Script)?;
     // D83: the baseline signature — the realm state the presented layout
     // represents (the hydrated mirror). The page-load script writes that
@@ -2161,7 +2321,15 @@ fn build_script_surface(
     let realm_signature = script.realm_signature().map_err(WindowError::Script)?;
     execute_page_scripts(&mut script, document, origin_label);
     drain_storage_writes(&mut script, storage, bound_origin.as_deref(), session);
-    Ok((script, bound_origin, realm_signature))
+    // D84: the fresh realm's page-load cookie drain.
+    drain_cookie_writes(
+        &mut script,
+        navigation,
+        cookie_host.as_deref(),
+        url,
+        wall_now_ms(),
+    );
+    Ok((script, bound_origin, cookie_host, realm_signature))
 }
 
 /// Builds the net request for one queued fetch (leg 67, D75; leg 73, D81
@@ -2244,7 +2412,7 @@ pub(crate) fn run(
         page,
         scroll,
         framebuffer,
-        navigation,
+        mut navigation,
         base_url,
         cookie_path,
         cookies_saved_revision,
@@ -2280,13 +2448,16 @@ pub(crate) fn run(
             (page, scroll, framebuffer, None, None, None, 0, None, None)
         }
     };
-    // D60 + D73 + D79: the page's script surface — the fresh engine, the
-    // storage binding when the document URL carries an origin (the store
+    // D60 + D73 + D79 + D84: the page's script surface — the fresh engine,
+    // the storage binding when the document URL carries an origin (the store
     // opens on the first http(s) page — a file/default page binds
-    // nothing), hydration, the page-load script pass, and the page-load
-    // storage drain ([`build_script_surface`]). Fail-fast (the D36
+    // nothing), the cookie binding (the jar's visible header preloads —
+    // the file/default page carries no URL and binds nothing), hydration,
+    // the page-load script pass, and the page-load storage + cookie
+    // drains ([`build_script_surface`]). Fail-fast (the D36
     // discipline): a page whose script surface cannot be built never
-    // consumes a window; the storage side degrades with a report (D26).
+    // consumes a window; the storage and cookie sides degrade with a
+    // report (D26).
     let origin = match (url, html) {
         (Some(url), _) => url.to_string(),
         (None, Some(path)) => path.display().to_string(),
@@ -2294,8 +2465,14 @@ pub(crate) fn run(
     };
     let mut storage = None;
     let mut session = BTreeMap::new();
-    let (script, bound_origin, realm_signature) =
-        build_script_surface(page.document(), &origin, url, &mut storage, &mut session)?;
+    let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
+        page.document(),
+        &origin,
+        url,
+        navigation.as_mut(),
+        &mut storage,
+        &mut session,
+    )?;
     // D74: the realm's wall-clock origin — the realm's virtual clock
     // (D56) counts milliseconds from the surface's build.
     let script_epoch = Instant::now();
@@ -2318,6 +2495,7 @@ pub(crate) fn run(
         storage,
         storage_origin: bound_origin,
         session_storage: session,
+        cookie_host,
         cookie_path,
         cookies_saved_revision,
         scroll,
@@ -2332,15 +2510,26 @@ pub(crate) fn run(
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
     let run_result = event_loop.run_app(&mut app);
-    // D79: the exit flush — the final realm's queued writes drain before
-    // the realm dies (the browser's periodic-flush posture's exit-time
-    // end; report-and-continue — the flush runs on both exit paths).
+    // D79 + D84: the exit flush — the final realm's queued storage and
+    // cookie writes drain before the realm dies (the browser's
+    // periodic-flush posture's exit-time end; report-and-continue — the
+    // flush runs on both exit paths).
     if let Some(mut script) = app.script.take() {
         drain_storage_writes(
             &mut script,
             &mut app.storage,
             app.storage_origin.as_deref(),
             &mut app.session_storage,
+        );
+        // D84: the cookie exit flush — the final realm's queued cookie
+        // writes reach the jar before it dies (the D80 cookie-file save
+        // below sees the revision the drain bumped).
+        drain_cookie_writes(
+            &mut script,
+            app.navigation.as_mut(),
+            app.cookie_host.as_deref(),
+            app.base_url.as_ref(),
+            wall_now_ms(),
         );
     }
     // D80: the cookie flush — the jar's persistent cookies reach the
@@ -2450,10 +2639,11 @@ mod tests {
         let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
         let mut storage = storage;
         let mut session = session;
-        let (script, bound_origin, realm_signature) = build_script_surface(
+        let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
             page.document(),
             "the test page",
             url,
+            None,
             &mut storage,
             &mut session,
         )
@@ -2476,6 +2666,7 @@ mod tests {
             storage,
             storage_origin: bound_origin,
             session_storage: session,
+            cookie_host,
             cookie_path: None,
             cookies_saved_revision: 0,
             scroll,
@@ -3282,6 +3473,202 @@ mod tests {
         assert_eq!(
             app.cookies_saved_revision, 0,
             "no cookie path: the save gate skips the write"
+        );
+    }
+
+    // --- The document.cookie surface (leg 76, D84) ---------------------------
+    //
+    // The realm-side cookie accessor over the jar: the bind preload
+    // carries the jar's visible header (HttpOnly excluded), the setter
+    // enqueues raw strings for the drain (the host parses with the D65
+    // parser and stores through the script-write guard), and the tick's
+    // drain re-pushes the authoritative header. The tests ride the
+    // navigation surface's jar (the D66 Set-Cookie ride) and the request
+    // recorder (the D71 facts shape).
+
+    #[test]
+    fn should_read_the_jar_visible_cookies_when_a_navigated_page_binds() {
+        // D84: the navigated page's realm binds with the jar's visible
+        // header — the document fetch's Set-Cookie landed in the jar
+        // (the D66 ride) and the bind preload carries it (HttpOnly
+        // excluded — the script-visibility rule).
+        let (mock, _captured) = NavMock::new_raw(&[(
+            "http://nav.test/b.html",
+            cookie_response(
+                "<body><script>window.__c = document.cookie;</script></body>",
+                &["sess=abc"],
+            ),
+        )]);
+        let mut app = app_navigating("<body>AB</body>", mock, None);
+        app.navigate_to_link("http://nav.test/b.html");
+        assert_eq!(
+            realm_flag(&mut app, "__c"),
+            rowser_script::ScriptValue::String("sess=abc".to_owned()),
+            "the page reads the jar's visible cookie at bind"
+        );
+    }
+
+    #[test]
+    fn should_drain_a_page_load_cookie_write_into_the_jar_and_ride_the_next_navigation() {
+        // D84: the page-load cookie write drains into the jar (the
+        // page-load checkpoint) and the next navigation's request carries
+        // it (the jar attaches per host — the D66 ride).
+        let (mock, captured) = NavMock::new(&[
+            (
+                "http://nav.test/b.html",
+                "<body><script>document.cookie = 'fromjs=1';</script></body>",
+            ),
+            ("http://nav.test/c.html", "<b>BC</b>"),
+        ]);
+        let mut app = app_navigating("<body>AB</body>", mock, None);
+        app.navigate_to_link("http://nav.test/b.html");
+        app.navigate_to_link("http://nav.test/c.html");
+        let facts = recorded(&captured);
+        let c_request = facts
+            .iter()
+            .find(|(url, _, _, _, _, _)| url == "http://nav.test/c.html")
+            .expect("the c request was recorded");
+        assert_eq!(
+            c_request.1.as_deref(),
+            Some("fromjs=1"),
+            "the page-load cookie write rode the next navigation"
+        );
+    }
+
+    #[test]
+    fn should_read_back_a_cookie_write_in_the_same_script() {
+        // D84: the optimistic mirror upsert — the read-after-write shape
+        // works within the same script execution (the host's drain
+        // re-pushes the authoritative header at the next drain point).
+        let (mock, _captured) = NavMock::new(&[(
+            "http://nav.test/b.html",
+            "<body><script>document.cookie = 'x=1'; \
+             window.__c = document.cookie;</script></body>",
+        )]);
+        let mut app = app_navigating("<body>AB</body>", mock, None);
+        app.navigate_to_link("http://nav.test/b.html");
+        assert_eq!(
+            realm_flag(&mut app, "__c"),
+            rowser_script::ScriptValue::String("x=1".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_re_push_a_fetch_set_cookie_into_the_mirror_at_the_tick() {
+        // D84: the fetch drain's Set-Cookie lands in the jar host-side;
+        // the tick's cookie drain re-pushes the jar's visible header
+        // into the realm's mirror — the handler (running at the job
+        // checkpoint, after the drain) reads the new cookie.
+        let (mock, _captured) = NavMock::new_raw(&[
+            (
+                "http://nav.test/b.html",
+                http_response(
+                    "<body><script>fetch('http://nav.test/api').then(function () { \
+                     window.__c = document.cookie; });</script></body>",
+                ),
+            ),
+            (
+                "http://nav.test/api",
+                cookie_response("API-OK", &["viafetch=2"]),
+            ),
+        ]);
+        let mut app = app_navigating("<body>AB</body>", mock, None);
+        app.navigate_to_link("http://nav.test/b.html");
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__c"),
+            rowser_script::ScriptValue::String("viafetch=2".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_block_a_script_write_over_an_http_only_cookie_and_keep_it_out_of_reads() {
+        // D84: the HttpOnly rules — the read never sees the HttpOnly
+        // cookie (the bind mirror excludes it), and the script write
+        // targeting its slot is ignored (the jar's script-write guard);
+        // the next request still carries the original (the request
+        // header rides HttpOnly — the D66 shape).
+        let (mock, captured) = NavMock::new_raw(&[
+            (
+                "http://nav.test/b.html",
+                cookie_response(
+                    "<body><script>window.__read = document.cookie; \
+                     document.cookie = 'secret=2';</script></body>",
+                    &["secret=1; HttpOnly"],
+                ),
+            ),
+            ("http://nav.test/c.html", http_response("<b>BC</b>")),
+        ]);
+        let mut app = app_navigating("<body>AB</body>", mock, None);
+        app.navigate_to_link("http://nav.test/b.html");
+        assert_eq!(
+            realm_flag(&mut app, "__read"),
+            rowser_script::ScriptValue::String(String::new()),
+            "the HttpOnly cookie stays out of the script read"
+        );
+        app.navigate_to_link("http://nav.test/c.html");
+        let facts = recorded(&captured);
+        let c_request = facts
+            .iter()
+            .find(|(url, _, _, _, _, _)| url == "http://nav.test/c.html")
+            .expect("the c request was recorded");
+        assert_eq!(
+            c_request.1.as_deref(),
+            Some("secret=1"),
+            "the blocked write left the original HttpOnly cookie standing"
+        );
+    }
+
+    #[test]
+    fn should_drain_a_timer_cookie_write_at_the_tick() {
+        // D84: the timer-write shape — the tick's cookie drain applies
+        // the queued write (the drain rides after the timer pass), and
+        // the next navigation carries it.
+        let (mock, captured) = NavMock::new(&[
+            (
+                "http://nav.test/b.html",
+                "<body><script>setTimeout(function () { \
+                 document.cookie = 't=1'; }, 0);</script></body>",
+            ),
+            ("http://nav.test/c.html", "<b>BC</b>"),
+        ]);
+        let mut app = app_navigating("<body>AB</body>", mock, None);
+        app.navigate_to_link("http://nav.test/b.html");
+        app.tick_scripts_at(0);
+        app.navigate_to_link("http://nav.test/c.html");
+        let facts = recorded(&captured);
+        let c_request = facts
+            .iter()
+            .find(|(url, _, _, _, _, _)| url == "http://nav.test/c.html")
+            .expect("the c request was recorded");
+        assert_eq!(
+            c_request.1.as_deref(),
+            Some("t=1"),
+            "the timer-write cookie rode the next navigation"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_cookie_surface_unbound_without_an_origin() {
+        // D84: the file/default-page posture — no URL means no cookie
+        // binding: the accessor reads "" and writes are inert (no
+        // file-origin policy is invented — the D79 rationale extends).
+        let mut app = app_over("<body>AB</body>");
+        let value = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("document.cookie = 'x=1'; document.cookie")
+            .expect("valid source");
+        assert_eq!(value, rowser_script::ScriptValue::String(String::new()));
+        assert!(
+            app.script
+                .as_mut()
+                .expect("the windowed app owns a script surface")
+                .take_cookie_writes()
+                .expect("the drain resolves")
+                .is_empty(),
+            "the unbound write enqueued nothing"
         );
     }
 

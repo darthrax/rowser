@@ -54,7 +54,8 @@ impl JsEngine {
     /// `Event`/`CustomEvent`/`addEventListener`/
     /// `removeEventListener`/`dispatchEvent` over per-target listener stores
     /// (D57), the DOM-bridge globals `document`/`window` over the
-    /// script-side DOM surface (D58), the fetch global `fetch` over a
+    /// script-side DOM surface (D58 — including the `document.cookie`
+    /// accessor, D84), the fetch global `fetch` over a
     /// hidden fetch queue with the typed drain/settle seam (D75 — the
     /// windowed tick bridges it to the net stack's synchronous
     /// `Client::fetch`), and the `XMLHttpRequest` global over the same

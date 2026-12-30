@@ -35,6 +35,7 @@
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
 mod class_list;
+mod cookie;
 mod dom;
 mod engine;
 mod events;

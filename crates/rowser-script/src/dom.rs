@@ -2,10 +2,12 @@
 //! (docs/decisions.md D58, leg 50).
 //!
 //! The `document` global (with `body`, `createElement`, `createTextNode`,
-//! `getElementById`, and — since D63 — the `addEventListener`/
-//! `removeEventListener`/`dispatchEvent` trio that makes it a first-class
-//! event target), element and text nodes, the `window` alias, and — since
-//! D78 — the element `classList` surface (its own module: [`crate::class_list`])
+//! `getElementById`, the `cookie` accessor — since D84, its own module:
+//! [`crate::cookie`] — and — since D63 — the `addEventListener`/
+//! `removeEventListener`/`dispatchEvent` trio that makes it a
+//! first-class event target), element and text nodes, the `window`
+//! alias, and — since D78 — the element `classList` surface (its own
+//! module: [`crate::class_list`])
 //! land atop the D56/D57 binding pattern: safe function-pointer shims (the
 //! workspace denies `unsafe_code`), state riding the node object itself (a
 //! hidden `__rowser_script_dom` property per node — the D57 per-target
@@ -480,6 +482,8 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         events::remove_event_listener_shim,
     );
     let dispatch_event = native_function(context, "dispatchEvent", events::dispatch_event_shim);
+    let cookie_get = native_function(context, "cookie", crate::cookie::cookie_get_shim);
+    let cookie_set = native_function(context, "cookie", crate::cookie::cookie_set_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 9u32, Attribute::all())
@@ -522,6 +526,12 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from("dispatchEvent"),
             dispatch_event,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("cookie"),
+            Some(cookie_get),
+            Some(cookie_set),
             Attribute::all(),
         );
     let document = initializer.build();
