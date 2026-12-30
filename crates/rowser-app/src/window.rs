@@ -91,7 +91,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
-use rowser_net::{Method, Request, SocketConnector, Url, bundled_roots};
+use rowser_net::{CookieJar, Method, Request, SocketConnector, Url, bundled_roots};
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
     FetchOutcome, JsEngine, PendingFetch, ScriptError, StorageWriteKind, StorageWriteOp,
@@ -219,6 +219,15 @@ struct WindowApp {
     /// realm restarts per navigation, the map does not). Never persisted
     /// (the session map rides memory only).
     session_storage: BTreeMap<String, Vec<(String, String)>>,
+    /// The profile cookie-file path (D80): `None` for the file/default
+    /// entries (no navigation surface) or when no profile directory
+    /// resolves (the load already reported) — cookie persistence degrades
+    /// to memory only (the D26 posture).
+    cookie_path: Option<PathBuf>,
+    /// The jar revision the cookie file last reflected (D80 — the save
+    /// gate: the jar's `revision` counts inserts; the save points write
+    /// only when it moved past this value).
+    cookies_saved_revision: u64,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
     scroll: ScrollState,
@@ -385,6 +394,10 @@ impl WindowApp {
                 );
             }
         }
+        // D80: the drained responses may have set cookies (the client
+        // stores them per hop); the revision gate keeps an unchanged jar
+        // off the file — the tick must not rewrite it per pass.
+        self.persist_cookies();
     }
 
     /// One windowed storage drain pass (leg 71, D79): the tick takes the
@@ -404,6 +417,23 @@ impl WindowApp {
             &mut self.session_storage,
         );
         self.script = Some(script);
+    }
+
+    /// Persists the cookie file when the jar changed (D80): the save
+    /// points (link navigation, form submission, the fetch drain, the
+    /// exit flush) ride it. Without a navigation surface (the
+    /// file/default entries) or without a cookie path (no profile
+    /// directory — the load already reported) it is a no-op.
+    fn persist_cookies(&mut self) {
+        let Some(navigation) = self.navigation.as_ref() else {
+            return;
+        };
+        let revision = save_cookies_if_changed(
+            navigation.jar(),
+            self.cookies_saved_revision,
+            self.cookie_path.as_deref(),
+        );
+        self.cookies_saved_revision = revision;
     }
 
     /// The earliest pending timer deadline in realm milliseconds, for
@@ -817,6 +847,8 @@ impl WindowApp {
             Ok(result) => self.apply_navigated_result(result),
             Err(err) => eprintln!("rowser-app: form submission to {action_url} failed ({err})"),
         }
+        // D80: the submission's Set-Cookie headers ride the same gate.
+        self.persist_cookies();
     }
 
     /// Activates a focused link (leg 62, D70): the keyboard shape of the
@@ -1223,6 +1255,10 @@ impl WindowApp {
             Ok(result) => self.apply_navigated_result(result),
             Err(err) => eprintln!("rowser-app: navigation to {url} failed ({err})"),
         }
+        // D80: the jar may have picked up Set-Cookie headers (the client
+        // stores them per hop — even a failed navigation's hops count);
+        // the revision gate decides whether the file writes.
+        self.persist_cookies();
     }
 
     /// Resolves a clicked link's href against the document's base URL
@@ -1579,6 +1615,10 @@ fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, 
 /// The profile directory's database file name (leg 71, D79).
 const PROFILE_STORAGE_FILE: &str = "storage.sqlite3";
 
+/// The profile cookie-file name (leg 72, D80): lives beside the storage
+/// database in the profile directory.
+const PROFILE_COOKIES_FILE: &str = "cookies.txt";
+
 /// Resolves the profile directory (D79): the `ROUSER_PROFILE_DIR`
 /// override, else `$HOME/.local/share/rowser` (the XDG-style shape on
 /// every tier-1 platform — platform-native directories are a recorded
@@ -1636,6 +1676,62 @@ fn open_profile_storage() -> Option<Storage> {
                 "rowser-app: the profile store failed ({err}); the page will have no web storage"
             );
             None
+        }
+    }
+}
+
+/// The production profile cookie-file path (D80): beside the profile
+/// directory's resolution ([`profile_storage_dir`]); `None` when no
+/// profile directory resolves (the run proceeds without cookie
+/// persistence — the D26 degrade).
+fn profile_cookies_path() -> Option<PathBuf> {
+    profile_storage_dir().map(|dir| dir.join(PROFILE_COOKIES_FILE))
+}
+
+/// Loads the profile cookie jar (D80): `None` path — reported — an empty
+/// jar (no profile directory; the run survives without cookie
+/// persistence); a missing file is the normal first-run shape (empty
+/// jar, no report); a foreign or malformed file reports and degrades to
+/// an empty jar (the D26 posture — the sites re-set the cookies).
+fn load_profile_cookies(path: Option<&Path>) -> CookieJar {
+    let Some(path) = path else {
+        eprintln!(
+            "rowser-app: no profile directory (set ROUSER_PROFILE_DIR or HOME); \
+             cookies will not persist"
+        );
+        return CookieJar::new();
+    };
+    match CookieJar::load_from_file(path) {
+        Ok(jar) => jar,
+        Err(err) => {
+            eprintln!(
+                "rowser-app: the cookie file failed ({err}); starting with an empty cookie jar"
+            );
+            CookieJar::new()
+        }
+    }
+}
+
+/// Saves the cookie file when the jar changed since `saved_revision`
+/// (D80 — the revision gate: the fetch-drain tick must not rewrite the
+/// file per pass). `None` path skips quietly (the load already reported
+/// the missing directory). A failed save reports and returns
+/// `saved_revision` — the next change retries (the D26 posture — the
+/// cookies stay in memory meanwhile).
+fn save_cookies_if_changed(jar: &CookieJar, saved_revision: u64, path: Option<&Path>) -> u64 {
+    if jar.revision() == saved_revision {
+        return saved_revision;
+    }
+    let Some(path) = path else {
+        return saved_revision;
+    };
+    match jar.save_to_file(path) {
+        Ok(()) => jar.revision(),
+        Err(err) => {
+            eprintln!(
+                "rowser-app: the cookie file save failed ({err}); the cookies stay in memory"
+            );
+            saved_revision
         }
     }
 }
@@ -1860,18 +1956,36 @@ pub(crate) fn run(
     // SocketConnector over the bundled roots, D69) and hands the surface
     // plus the document's base URL to the windowed state — the D68
     // click→navigate wiring goes live for URL-loaded pages.
-    let (page, scroll, framebuffer, navigation, base_url) = match url {
-        Some(url) => {
-            let mut nav = Navigation::new(Arc::new(SocketConnector::new(bundled_roots())));
-            let (page, scroll, framebuffer, final_url) =
-                resolve_url_page(url, &mut nav, initial_scroll)?;
-            (page, scroll, framebuffer, Some(nav), Some(final_url))
-        }
-        None => {
-            let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
-            (page, scroll, framebuffer, None, None)
-        }
-    };
+    let (page, scroll, framebuffer, navigation, base_url, cookie_path, cookies_saved_revision) =
+        match url {
+            Some(url) => {
+                // D80: the profile cookie file loads before the first
+                // fetch — persistent cookies ride across restarts; the
+                // revision the load left is the save gate's starting
+                // point (the first fetch's cookies save at the first save
+                // point or the exit flush).
+                let cookie_path = profile_cookies_path();
+                let jar = load_profile_cookies(cookie_path.as_deref());
+                let saved_revision = jar.revision();
+                let mut nav =
+                    Navigation::with_jar(Arc::new(SocketConnector::new(bundled_roots())), jar);
+                let (page, scroll, framebuffer, final_url) =
+                    resolve_url_page(url, &mut nav, initial_scroll)?;
+                (
+                    page,
+                    scroll,
+                    framebuffer,
+                    Some(nav),
+                    Some(final_url),
+                    cookie_path,
+                    saved_revision,
+                )
+            }
+            None => {
+                let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
+                (page, scroll, framebuffer, None, None, None, 0)
+            }
+        };
     // D60 + D73 + D79: the page's script surface — the fresh engine, the
     // storage binding when the document URL carries an origin (the store
     // opens on the first http(s) page — a file/default page binds
@@ -1907,6 +2021,8 @@ pub(crate) fn run(
         storage,
         storage_origin: bound_origin,
         session_storage: session,
+        cookie_path,
+        cookies_saved_revision,
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -1929,6 +2045,20 @@ pub(crate) fn run(
             app.storage_origin.as_deref(),
             &mut app.session_storage,
         );
+    }
+    // D80: the cookie flush — the jar's persistent cookies reach the
+    // profile file before the process ends (the revision gate skips an
+    // unchanged jar; report-and-continue — the flush runs on both exit
+    // paths).
+    let cookie_revision = app.navigation.as_ref().map(|navigation| {
+        save_cookies_if_changed(
+            navigation.jar(),
+            app.cookies_saved_revision,
+            app.cookie_path.as_deref(),
+        )
+    });
+    if let Some(revision) = cookie_revision {
+        app.cookies_saved_revision = revision;
     }
     run_result.map_err(WindowError::EventLoop)?;
     match app.failure {
@@ -2046,6 +2176,8 @@ mod tests {
             storage,
             storage_origin: bound_origin,
             session_storage: session,
+            cookie_path: None,
+            cookies_saved_revision: 0,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -2583,6 +2715,78 @@ mod tests {
         assert!(
             app.next_wake().is_none(),
             "the queue is empty — the loop falls back to idle"
+        );
+    }
+
+    // --- The cookie save points (leg 72, D80) --------------------------------
+    //
+    // The jar's save points ride the navigation surface's client: a link
+    // navigation, a form submission, and the fetch drain all exchange
+    // through the same jar (the D68/D75 rides). The tests drive the two
+    // hot save points with a `Set-Cookie`-serving mock and the path-less
+    // gate (no cookie path in the test apps — the memory-only degrade).
+
+    #[test]
+    fn should_keep_navigated_cookies_in_memory_without_a_cookie_path() {
+        // D80: the navigation save point fires — the mock's Set-Cookie
+        // lands in the jar (the D68 ride) and the revision gate holds
+        // without a cookie path (the write skips; the run survives).
+        let (mock, _captured) = NavMock::new_raw(&[(
+            "http://nav.test/b.html",
+            cookie_response("<b>BC</b>", &["sess=1"]),
+        )]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://nav.test/b.html"),
+            "the click navigated"
+        );
+        let jar = app
+            .navigation
+            .as_ref()
+            .expect("the navigation surface exists")
+            .jar();
+        assert_eq!(
+            jar.revision(),
+            1,
+            "the navigated Set-Cookie landed in the jar"
+        );
+        assert_eq!(
+            app.cookies_saved_revision, 0,
+            "no cookie path: the save gate skips the write"
+        );
+    }
+
+    #[test]
+    fn should_keep_fetch_cookies_in_memory_through_the_drain() {
+        // D80: the fetch-drain save point fires — the drained Set-Cookie
+        // lands in the jar and the revision gate holds without a path
+        // (the tick's drain must not rewrite a missing file per pass).
+        let (mock, _captured) = NavMock::new_raw(&[(
+            "http://nav.test/api",
+            cookie_response("API-OK", &["sess=1"]),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/api');</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        let jar = app
+            .navigation
+            .as_ref()
+            .expect("the navigation surface exists")
+            .jar();
+        assert_eq!(
+            jar.revision(),
+            1,
+            "the drained Set-Cookie landed in the jar"
+        );
+        assert_eq!(
+            app.cookies_saved_revision, 0,
+            "no cookie path: the save gate skips the write"
         );
     }
 
@@ -3523,14 +3727,35 @@ mod tests {
         captured: NavCaptured,
     }
 
+    /// Builds a 200 response carrying `Set-Cookie` headers (the
+    /// cookie-persistence test shape — D80).
+    fn cookie_response(body: &str, cookies: &[&str]) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for cookie in cookies {
+            out.extend_from_slice(format!("Set-Cookie: {cookie}\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        out
+    }
+
     impl NavMock {
         /// Builds the mock; the second element is the recorder handle.
         fn new(pages: &[(&str, &str)]) -> (Arc<Self>, NavCaptured) {
+            let raw: Vec<(&str, Vec<u8>)> = pages
+                .iter()
+                .map(|(url, body)| (*url, http_response(body)))
+                .collect();
+            Self::new_raw(&raw)
+        }
+
+        /// Builds the mock over raw response bytes (the cookie-persistence
+        /// tests serve `Set-Cookie` headers — D80).
+        fn new_raw(pages: &[(&str, Vec<u8>)]) -> (Arc<Self>, NavCaptured) {
             let captured: NavCaptured = Arc::new(Mutex::new(Vec::new()));
             let mock = Arc::new(Self {
                 responses: pages
                     .iter()
-                    .map(|(url, body)| ((*url).to_string(), http_response(body)))
+                    .map(|(url, bytes)| ((*url).to_string(), bytes.clone()))
                     .collect(),
                 captured: captured.clone(),
             });
@@ -4300,5 +4525,50 @@ mod tests {
         );
         assert_eq!(resolve_profile_dir(None, None), None);
         assert_eq!(resolve_profile_dir(None, Some("")), None);
+    }
+
+    // --- Cookie disk persistence (leg 72, D80) -------------------------------
+    //
+    // The jar's file shape on the app side: the URL entry loads the
+    // profile cookie file before the first fetch; the save points (link
+    // navigation, form submission, the fetch drain, the exit flush) ride
+    // the revision gate — an unchanged jar (or a missing cookie path)
+    // skips the write. The tests stay FS-free (AGENTS.md): the path-less
+    // branches are pure; the file boundary rides rowser-net's integration
+    // test.
+
+    #[test]
+    fn should_skip_the_cookie_save_without_a_path() {
+        // D80: the save gate — a changed jar without a cookie path skips
+        // the write quietly (the load already reported the missing
+        // directory); an unchanged jar skips regardless.
+        let mut jar = CookieJar::new();
+        jar.insert(
+            "a.test",
+            rowser_net::parse_set_cookie("p=1; Max-Age=100", 1_000).expect("parses"),
+        );
+        assert_eq!(jar.revision(), 1);
+        assert_eq!(
+            save_cookies_if_changed(&jar, 0, None),
+            0,
+            "a changed jar without a path skips the save"
+        );
+        assert_eq!(
+            save_cookies_if_changed(&jar, 1, None),
+            1,
+            "an unchanged jar skips the save"
+        );
+    }
+
+    #[test]
+    fn should_load_an_empty_cookie_jar_without_a_profile_directory() {
+        // D80: no profile directory degrades to an empty jar (reported —
+        // the run survives; the D26 posture).
+        let jar = load_profile_cookies(None);
+        assert_eq!(jar.revision(), 0);
+        assert!(
+            jar.header(&Url::parse("http://a.test/").expect("parses"), 0)
+                .is_none()
+        );
     }
 }

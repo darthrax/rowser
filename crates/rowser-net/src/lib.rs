@@ -15,7 +15,9 @@
 //!   serialization (WHATWG-inspired subset).
 //! - [`cookies`]: the cookie policy — `Set-Cookie` parsing and the jar
 //!   (RFC 6265-inspired subset): domain/path matching, expiry, the secure
-//!   policy, and `Cookie`-header serialization.
+//!   policy, `Cookie`-header serialization, and the profile-file
+//!   persistence (leg 72, D80 — persistent cookies ride the file across
+//!   restarts; session cookies stay memory-only).
 //! - [`message`]: the HTTP message model — methods, requests, responses,
 //!   and the net error taxonomy.
 //! - [`http1`]: the HTTP/1.1 wire codec — request serialization,
@@ -51,7 +53,7 @@ mod socket;
 mod url;
 
 pub use client::{Client, Connector};
-pub use cookies::{Cookie, CookieError, CookieJar, SameSite, parse_set_cookie};
+pub use cookies::{Cookie, CookieError, CookieFileError, CookieJar, SameSite, parse_set_cookie};
 pub use http1::{ResponseHead, decode_chunked, frame_body, parse_response_head, serialize_request};
 pub use message::{Method, NetError, Request, Response};
 pub use socket::{SocketConnector, bundled_roots};

@@ -5,9 +5,17 @@
 //! host-driven clock (the D56 virtual-clock posture): expiry is judged
 //! against the `now_ms` argument, so tests are deterministic and the shell
 //! owns the wall clock later.
+//!
+//! The jar also carries its file shape (leg 72, D80): persistent cookies
+//! (those carrying an expiry) ride a percent-encoded record file in the
+//! profile directory across restarts, while session cookies stay
+//! memory-only (the browser shape). The format is the jar's own — the
+//! policy stays in this crate.
 
 use crate::url::Url;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 
 /// The `SameSite` attribute values (stored in v0; enforcement is a recorded
 /// refinement — docs/decisions.md D65).
@@ -315,6 +323,10 @@ fn path_match(p: &str, cp: &str) -> bool {
 pub struct CookieJar {
     entries: Vec<Entry>,
     next_seq: u64,
+    /// The change counter (leg 72, D80): bumped on every insert — the
+    /// app's save gate writes the cookie file only when it moved since
+    /// the last save (the fetch-drain tick must not rewrite per pass).
+    revision: u64,
 }
 
 impl CookieJar {
@@ -329,6 +341,7 @@ impl CookieJar {
     /// host exactly. An existing cookie with the same (domain, path, name)
     /// is replaced, keeping its creation order (RFC 6265 §5.3).
     pub fn insert(&mut self, origin_host: &str, cookie: Cookie) {
+        self.revision += 1;
         let origin_host = origin_host.to_ascii_lowercase();
         let host_only = cookie.domain.is_none();
         let domain = cookie.domain.clone().unwrap_or(origin_host);
@@ -392,6 +405,283 @@ impl CookieJar {
             .collect::<Vec<String>>()
             .join("; ");
         Some(header)
+    }
+
+    /// The change counter (leg 72, D80): bumped on every insert — a new
+    /// cookie or a replace. Reads never bump it. The app's save gate
+    /// writes the cookie file only when the revision moved since the last
+    /// save (the fetch-drain tick must not rewrite the file per pass).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The file text for the jar's persistent cookies (leg 72, D80): the
+    /// marker line plus one record per persistent cookie, in insertion
+    /// order. Session cookies (no expiry) are memory-only — the browser
+    /// shape — and never ride the file. Each record is nine
+    /// [`COOKIE_FIELD_SEPARATOR`]-joined fields, percent-encoded where
+    /// variable: the setting host, the `Domain` attribute, the name, the
+    /// value, the `Path` attribute, the expiry (epoch ms), the secure
+    /// flag, the HttpOnly flag, and the SameSite token.
+    ///
+    /// ```
+    /// use rowser_net::{CookieJar, Url, parse_set_cookie};
+    ///
+    /// let mut jar = CookieJar::new();
+    /// jar.insert(
+    ///     "example.test",
+    ///     parse_set_cookie("sid=xyz; Max-Age=100", 1_000).unwrap(),
+    /// );
+    /// let reloaded = CookieJar::from_file_text(&jar.to_file_text()).unwrap();
+    /// let url = Url::parse("http://example.test/").unwrap();
+    /// assert_eq!(reloaded.header(&url, 2_000).as_deref(), Some("sid=xyz"));
+    /// ```
+    pub fn to_file_text(&self) -> String {
+        let mut out = String::from(COOKIE_FILE_MARKER);
+        out.push('\n');
+        for entry in &self.entries {
+            // Session cookies are memory-only (D80): only the persistent
+            // cookies ride the file.
+            let Some(expires) = entry.cookie.expires_at_ms else {
+                continue;
+            };
+            let same_site = match entry.cookie.same_site {
+                Some(SameSite::Strict) => "strict",
+                Some(SameSite::Lax) => "lax",
+                Some(SameSite::None) => "none",
+                None => "",
+            };
+            out.push_str(&format!(
+                "{host}{sep}{domain}{sep}{name}{sep}{value}{sep}{path}{sep}{expires}{sep}{secure}{sep}{http_only}{sep}{same_site}\n",
+                // The setting host rides the entry's domain: for a
+                // host-only cookie that IS the setting host; for a Domain
+                // cookie the attribute field carries the match domain and
+                // the reload ignores this one.
+                host = encode_cookie_field(&entry.domain),
+                domain = encode_cookie_field(entry.cookie.domain.as_deref().unwrap_or("")),
+                name = encode_cookie_field(&entry.cookie.name),
+                value = encode_cookie_field(&entry.cookie.value),
+                path = encode_cookie_field(entry.cookie.path.as_deref().unwrap_or("")),
+                secure = if entry.cookie.secure { '1' } else { '0' },
+                http_only = if entry.cookie.http_only { '1' } else { '0' },
+                sep = COOKIE_FIELD_SEPARATOR,
+            ));
+        }
+        out
+    }
+
+    /// Parses the jar from the file text (leg 72, D80): the empty file
+    /// and the marker-only file are both the empty jar (the first-run
+    /// shape); a foreign marker or a malformed record fails closed
+    /// ([`CookieFileError`]). The records re-insert in file order, so the
+    /// insertion order (and the outgoing order it drives) survives.
+    pub fn from_file_text(text: &str) -> Result<CookieJar, CookieFileError> {
+        let mut jar = CookieJar::new();
+        let mut lines = text.lines();
+        let Some(first) = lines.next() else {
+            // The empty file is the empty jar (the first-run shape).
+            return Ok(jar);
+        };
+        if first != COOKIE_FILE_MARKER {
+            return Err(CookieFileError::BadMarker);
+        }
+        for (index, line) in lines.enumerate() {
+            let line_number = index + 2; // 1-based; the marker is line 1.
+            if line.is_empty() {
+                continue; // blank lines carry no record
+            }
+            let fields: Vec<&str> = line.split(COOKIE_FIELD_SEPARATOR).collect();
+            if fields.len() != 9 {
+                return Err(CookieFileError::MalformedRecord { line: line_number });
+            }
+            let malformed = || CookieFileError::MalformedRecord { line: line_number };
+            let setting_host = decode_cookie_field(fields[0]).ok_or_else(malformed)?;
+            let domain = decode_cookie_field(fields[1]).ok_or_else(malformed)?;
+            let name = decode_cookie_field(fields[2]).ok_or_else(malformed)?;
+            let value = decode_cookie_field(fields[3]).ok_or_else(malformed)?;
+            let path = decode_cookie_field(fields[4]).ok_or_else(malformed)?;
+            // An empty Domain/Path attribute rides as None (the parser
+            // never produces `Some("")` — the empty field is lossless).
+            let domain = if domain.is_empty() {
+                None
+            } else {
+                Some(domain)
+            };
+            let path = if path.is_empty() { None } else { Some(path) };
+            let expires = match fields[5] {
+                "" => None,
+                _ if fields[5].bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(fields[5].parse::<u64>().map_err(|_| malformed())?)
+                }
+                _ => return Err(malformed()),
+            };
+            let secure = parse_flag(fields[6], line_number)?;
+            let http_only = parse_flag(fields[7], line_number)?;
+            let same_site = match fields[8] {
+                "" => None,
+                "strict" => Some(SameSite::Strict),
+                "lax" => Some(SameSite::Lax),
+                "none" => Some(SameSite::None),
+                _ => return Err(malformed()),
+            };
+            let cookie = Cookie {
+                name,
+                value,
+                domain,
+                path,
+                expires_at_ms: expires,
+                secure,
+                http_only,
+                same_site,
+            };
+            jar.insert(&setting_host, cookie);
+        }
+        Ok(jar)
+    }
+
+    /// Writes the jar's file text to `path` (leg 72, D80 — the save side
+    /// of the profile cookie file; the app's revision gate decides when).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CookieFileError::Io`] when the file cannot be written.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), CookieFileError> {
+        fs::write(path, self.to_file_text()).map_err(CookieFileError::Io)
+    }
+
+    /// Loads the jar from `path` (leg 72, D80 — the load side). A missing
+    /// file is the normal first-run shape: an empty jar, not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CookieFileError::Io`] when the file cannot be read (other
+    /// than a missing file), and [`CookieFileError::BadMarker`] /
+    /// [`CookieFileError::MalformedRecord`] when the content fails the
+    /// format (fail-closed — the caller degrades to an empty jar).
+    pub fn load_from_file(path: &Path) -> Result<CookieJar, CookieFileError> {
+        match fs::read_to_string(path) {
+            Ok(text) => CookieJar::from_file_text(&text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CookieJar::new()),
+            Err(err) => Err(CookieFileError::Io(err)),
+        }
+    }
+}
+
+/// The cookie-file format marker (leg 72, D80): the first line of every
+/// cookie file. A file without it fails closed (a foreign or future-shape
+/// file must not silently load as an empty jar).
+const COOKIE_FILE_MARKER: &str = "# rowser cookie file v1";
+
+/// The record-field separator (leg 72, D80): U+001F (unit separator).
+/// Percent-encoding never leaves it raw in a field (bytes outside the
+/// unreserved set ride as `%XX`), so the record's field split is
+/// unambiguous.
+const COOKIE_FIELD_SEPARATOR: char = '\u{1f}';
+
+/// Percent-encodes one record field (leg 72, D80): the unreserved set
+/// (ALPHA / DIGIT / `-` / `.` / `_` / `~`) rides verbatim; every other
+/// byte rides as `%XX` (uppercase hex — the D71 urlencoded posture). The
+/// encoded field never carries the record separator, so the file's field
+/// split is unambiguous.
+fn encode_cookie_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Decodes one percent-encoded record field (leg 72, D80): `%XX` rides
+/// both cases (the writer emits uppercase); every other byte rides
+/// verbatim. The decoded bytes must be valid UTF-8 — a lone invalid byte
+/// (e.g. `%FF`) fails closed (`None`).
+fn decode_cookie_field(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.len() - i < 3 {
+                return None;
+            }
+            let hex = &bytes[i + 1..i + 3];
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let text = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(text, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses a `0`/`1` flag field (leg 72, D80 — fail-closed on anything
+/// else: the writer emits only these two).
+fn parse_flag(field: &str, line: usize) -> Result<bool, CookieFileError> {
+    match field {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(CookieFileError::MalformedRecord { line }),
+    }
+}
+
+/// Why the cookie file could not be loaded or saved (leg 72, D80 — the
+/// fail-closed taxonomy; the caller degrades to an empty jar and reports).
+#[derive(Debug)]
+pub enum CookieFileError {
+    /// The file could not be read or written (the IO error rides through).
+    Io(std::io::Error),
+    /// The file's first line is not the format marker — a foreign or
+    /// future-shape file (fail-closed: the jar loads empty, reported).
+    BadMarker,
+    /// A record line is malformed (wrong field count, bad percent escape,
+    /// invalid token, or invalid UTF-8).
+    MalformedRecord {
+        /// The 1-based line number within the file.
+        line: usize,
+    },
+}
+
+impl fmt::Display for CookieFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "the cookie file IO failed: {err}"),
+            Self::BadMarker => f.write_str("the cookie file is missing the format marker"),
+            Self::MalformedRecord { line } => {
+                write!(f, "the cookie file record on line {line} is malformed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CookieFileError {}
+
+// `io::Error` carries no `PartialEq`, so the derive is out: the Io
+// variant compares by message (the tests never compare Io variants — the
+// format variants compare structurally).
+impl PartialEq for CookieFileError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Io(a), Self::Io(b)) => a.to_string() == b.to_string(),
+            (Self::BadMarker, Self::BadMarker) => true,
+            (Self::MalformedRecord { line: a }, Self::MalformedRecord { line: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl From<std::io::Error> for CookieFileError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
     }
 }
 
@@ -676,5 +966,243 @@ mod tests {
         let jar = CookieJar::new();
         assert_eq!(jar.header(&url("http://a.com/"), NOW_MS), None);
         assert!(jar.matching(&url("http://a.com/"), NOW_MS).is_empty());
+    }
+
+    // --- The cookie-file persistence (leg 72, D80) ----------------------------
+    //
+    // The jar's file shape: a revision counter gates the app's saves; the
+    // pure `to_file_text`/`from_file_text` pair carries the record format
+    // (percent-encoded fields, no FS — the unit tests stay pure per
+    // AGENTS.md; the file boundary rides the crate's integration test).
+
+    /// Builds a jar from `(setting_host, header)` pairs (the file-format
+    /// tests' seed shape).
+    fn jar_with(pairs: &[(&str, &str)]) -> CookieJar {
+        let mut jar = CookieJar::new();
+        for (host, header) in pairs {
+            jar.insert(host, cookie(header));
+        }
+        jar
+    }
+
+    /// Joins the record fields with the file's separator (the malformed-
+    /// record tests' seed shape).
+    fn record(fields: &[&str]) -> String {
+        fields.join("\u{1f}")
+    }
+
+    #[test]
+    fn jar_should_count_a_revision_that_every_insert_bumps() {
+        let mut jar = CookieJar::new();
+        assert_eq!(jar.revision(), 0, "a fresh jar's revision is zero");
+        jar.insert("a.test", cookie("a=1"));
+        assert_eq!(jar.revision(), 1, "a new insert bumps");
+        jar.insert("a.test", cookie("a=2"));
+        assert_eq!(jar.revision(), 2, "a replace bumps too");
+        // Reads never bump — the revision counts jar changes only.
+        let _ = jar.header(&url("http://a.test/"), NOW_MS);
+        let _ = jar.matching(&url("http://a.test/"), NOW_MS);
+        assert_eq!(jar.revision(), 2, "reads leave the revision");
+    }
+
+    #[test]
+    fn should_serialize_an_empty_jar_to_the_marker_only() {
+        let jar = CookieJar::new();
+        assert_eq!(jar.to_file_text(), "# rowser cookie file v1\n");
+    }
+
+    #[test]
+    fn should_skip_session_cookies_when_serializing() {
+        // Session cookies (no expiry) are memory-only (the browser shape):
+        // only the persistent cookie rides the file.
+        let jar = jar_with(&[("a.test", "sess=1"), ("a.test", "p=1; Max-Age=100")]);
+        let text = jar.to_file_text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "the marker plus one record line");
+        assert!(
+            lines[1].contains("p"),
+            "the persistent cookie's record rides"
+        );
+        assert!(
+            !text.contains("sess"),
+            "the session cookie stays memory-only"
+        );
+    }
+
+    #[test]
+    fn should_round_trip_a_fully_attributed_cookie() {
+        // Every attribute rides the file: the Domain suffix-match, the
+        // path-match, the expiry, the secure policy, HttpOnly, and the
+        // SameSite token all survive the text round trip.
+        let jar = jar_with(&[(
+            "sub.example.test",
+            "sid=xyz; Domain=example.com; Path=/docs; Max-Age=100; Secure; HttpOnly; SameSite=Strict",
+        )]);
+        let reloaded = CookieJar::from_file_text(&jar.to_file_text()).expect("the text re-parses");
+        let https_url = url("https://other.example.com/docs");
+        assert_eq!(
+            reloaded.header(&https_url, NOW_MS).as_deref(),
+            jar.header(&https_url, NOW_MS).as_deref(),
+            "the reloaded jar serializes the same header"
+        );
+        assert_eq!(
+            reloaded.header(&https_url, NOW_MS).as_deref(),
+            Some("sid=xyz")
+        );
+        // The secure policy survives: an http URL matches nothing.
+        assert_eq!(
+            reloaded.header(&url("http://other.example.com/docs"), NOW_MS),
+            None
+        );
+        // The expiry survives: past the deadline the cookie stops matching.
+        assert_eq!(reloaded.header(&https_url, NOW_MS + 100_001), None);
+    }
+
+    #[test]
+    fn should_keep_host_only_and_domain_cookies_distinct_across_a_round_trip() {
+        // The host-only/domain distinction rides the file (the setting
+        // host + the Domain attribute together): host-only stays exact,
+        // the Domain cookie keeps its suffix match. Both cookies carry
+        // an expiry — session cookies stay memory-only (D80).
+        let jar = jar_with(&[
+            ("a.test", "h=1; Max-Age=100"),
+            ("a.test", "d=2; Domain=a.test; Max-Age=100"),
+        ]);
+        let reloaded = CookieJar::from_file_text(&jar.to_file_text()).expect("the text re-parses");
+        for jar in [&jar, &reloaded] {
+            assert_eq!(
+                jar.header(&url("http://a.test/"), NOW_MS).as_deref(),
+                Some("h=1; d=2"),
+                "both cookies match the setting host"
+            );
+            assert_eq!(
+                jar.header(&url("http://sub.a.test/"), NOW_MS).as_deref(),
+                Some("d=2"),
+                "only the Domain cookie suffix-matches the subdomain"
+            );
+        }
+    }
+
+    #[test]
+    fn should_percent_encode_awkward_cookie_values_across_a_round_trip() {
+        // The value carries quotes, spaces, a literal percent escape, the
+        // field separator byte, and non-ASCII: percent-encoding keeps the
+        // record shape unambiguous and the round trip lossless.
+        let awkward = "a=\"b c\"%\u{1f}\u{fc}".to_string();
+        let jar = jar_with(&[("a.test", &format!("{awkward}; Max-Age=100"))]);
+        let text = jar.to_file_text();
+        let reloaded = CookieJar::from_file_text(&text).expect("the text re-parses");
+        let url = url("http://a.test/");
+        assert_eq!(
+            reloaded.header(&url, NOW_MS).as_deref(),
+            jar.header(&url, NOW_MS).as_deref(),
+            "the awkward value rides losslessly"
+        );
+        assert_eq!(
+            reloaded.header(&url, NOW_MS).as_deref(),
+            Some(awkward.as_str())
+        );
+    }
+
+    #[test]
+    fn should_reject_a_file_without_the_marker() {
+        assert_eq!(
+            CookieJar::from_file_text("nonsense\n").expect_err("a foreign file fails closed"),
+            CookieFileError::BadMarker
+        );
+        assert_eq!(
+            CookieJar::from_file_text("# rowser cookie file v2\n")
+                .expect_err("a future-shape marker fails closed"),
+            CookieFileError::BadMarker,
+            "a future-shape marker fails closed"
+        );
+    }
+
+    #[test]
+    fn should_reject_a_malformed_record() {
+        // The wrong field count.
+        assert_eq!(
+            CookieJar::from_file_text(&format!(
+                "{}\n{}\n",
+                COOKIE_FILE_MARKER,
+                record(&["a", "b", "c"])
+            ))
+            .expect_err("a three-field record fails closed"),
+            CookieFileError::MalformedRecord { line: 2 }
+        );
+        // A bad percent escape.
+        assert_eq!(
+            CookieJar::from_file_text(&format!(
+                "{}\n{}\n",
+                COOKIE_FILE_MARKER,
+                record(&["h", "", "n", "%GG", "v", "", "100", "0", ""])
+            ))
+            .expect_err("a bad escape fails closed"),
+            CookieFileError::MalformedRecord { line: 2 }
+        );
+        // A non-decimal expiry.
+        assert_eq!(
+            CookieJar::from_file_text(&format!(
+                "{}\n{}\n",
+                COOKIE_FILE_MARKER,
+                record(&["h", "", "n", "v", "", "abc", "0", "0", ""])
+            ))
+            .expect_err("a non-decimal expiry fails closed"),
+            CookieFileError::MalformedRecord { line: 2 }
+        );
+        // A non-token flag value.
+        assert_eq!(
+            CookieJar::from_file_text(&format!(
+                "{}\n{}\n",
+                COOKIE_FILE_MARKER,
+                record(&["h", "", "n", "v", "", "100", "7", "0", ""])
+            ))
+            .expect_err("a non-token flag fails closed"),
+            CookieFileError::MalformedRecord { line: 2 }
+        );
+    }
+
+    #[test]
+    fn should_reject_an_invalid_utf8_percent_escape() {
+        // "%FF" decodes to a lone invalid UTF-8 byte — fail closed.
+        assert_eq!(
+            CookieJar::from_file_text(&format!(
+                "{}\n{}\n",
+                COOKIE_FILE_MARKER,
+                record(&["h", "", "n", "%FF", "v", "", "100", "0", ""])
+            ))
+            .expect_err("an invalid UTF-8 escape fails closed"),
+            CookieFileError::MalformedRecord { line: 2 }
+        );
+    }
+
+    #[test]
+    fn should_load_an_empty_file_as_an_empty_jar() {
+        // The empty file and the marker-only file are both the empty jar
+        // (the first-run / empty-jar shapes); blank lines carry no record.
+        let empty = CookieJar::from_file_text("").expect("the empty file loads");
+        assert_eq!(empty.revision(), 0);
+        assert_eq!(empty.header(&url("http://a.test/"), NOW_MS), None);
+        let marker_only =
+            CookieJar::from_file_text(&format!("{COOKIE_FILE_MARKER}\n\n\n")).expect("it loads");
+        assert_eq!(marker_only.revision(), 0);
+    }
+
+    #[test]
+    fn should_keep_insertion_order_across_a_round_trip() {
+        // The file order is the insertion order — the reload re-inserts in
+        // file order, so the outgoing order (equal paths → insertion
+        // order) survives.
+        let jar = jar_with(&[
+            ("a.test", "first=1; Max-Age=100"),
+            ("a.test", "second=2; Max-Age=100"),
+            ("a.test", "third=3; Max-Age=100"),
+        ]);
+        let reloaded = CookieJar::from_file_text(&jar.to_file_text()).expect("the text re-parses");
+        let url = url("http://a.test/");
+        assert_eq!(
+            reloaded.header(&url, NOW_MS).as_deref(),
+            Some("first=1; second=2; third=3")
+        );
     }
 }
