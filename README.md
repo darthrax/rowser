@@ -149,7 +149,14 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > (301/302/303/307/308 with the POST→GET shape and the 20-hop cap), and
 > the cookie-jar integration (attach/store per hop) — the
 > offline-deterministic transport core that fetch/XHR and link navigation
-> ride on. This repository holds
+> ride on. **Socket connector v0 landed at leg 59 (D67):** `rowser-net`'s
+> `SocketConnector` rides the D66 seam with real sockets — `http:` over
+> `std::net` TCP (connect + I/O deadlines, multi-address fallback), `https:`
+> over rustls TLS (ring provider; caller-injected trust anchors, fail-closed
+> verification) — the D66 codec stays the single wire-format source, so
+> `Client::fetch` now exchanges over the wire (offline-verified against
+> localhost mock servers); link navigation and the fetch/XHR glue ride next.
+> This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
