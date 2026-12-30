@@ -31,7 +31,9 @@
 //! surface (leg 52, D60 — the windowed click→dispatch wiring; button
 //! activation, D43). Enter/Space on a focused `<button>` dispatch the same
 //! `click` (leg 56, D64 — keyboard button activation over the same identity
-//! path). A left-click on a link navigates (leg 60, D68): the shell's
+//! path). Enter on a focused link dispatches its `click` and navigates
+//! (leg 62, D70 — the keyboard shape of the D68 link navigation over the
+//! same identity path). A left-click on a link navigates (leg 60, D68): the shell's
 //! navigation surface fetches the href resolved against the document's base
 //! URL and the windowed state rebuilds over the fetched document (the v0
 //! file/default-page entries have no URL — absolute links navigate, relative
@@ -333,10 +335,12 @@ impl WindowApp {
     /// a focused text-editable control captures the key (form editing);
     /// Space toggles a focused checkbox/radio; Enter/Space activate a
     /// focused `<button>` (leg 56, D64 — the keyboard shape of the D60
-    /// windowed click dispatch); otherwise the navigation keys scroll the
-    /// page (D37). The focused-control checks read the laid-out tree
-    /// through [`hit::run_at`], so the placeholder (no page) and plain
-    /// text never capture.
+    /// windowed click dispatch); Enter activates a focused link (leg 62,
+    /// D70 — the keyboard shape of the D68 windowed link navigation);
+    /// otherwise the navigation keys scroll the page (D37). The
+    /// focused-control checks read the laid-out tree through
+    /// [`hit::run_at`], so the placeholder (no page) and plain text never
+    /// capture.
     fn apply_key(&mut self, key: &Key) {
         if self.focused_is_text_editable() {
             self.apply_form_key(key);
@@ -354,6 +358,14 @@ impl WindowApp {
             // Leg 56 (D64): Enter/Space activate a focused `<button>` —
             // the keyboard shape of the windowed click dispatch (D60).
             self.dispatch_focused_button();
+        } else if matches!(key, Key::Named(NamedKey::Enter)) && self.focused_is_link() {
+            // Leg 62 (D70): Enter activates a focused link — the keyboard
+            // shape of the D68 windowed link navigation: the link's
+            // `click` dispatches first (the D60 identity path, the
+            // D64/D68 ordering posture), then the href navigates. Space is
+            // not a link activation key — parity: Space scrolls the page
+            // on a focused link in Firefox/Chrome (recorded refinement).
+            self.activate_focused_link();
         } else if let Some(input) = Self::scroll_input(key) {
             self.apply_scroll(input);
         }
@@ -385,6 +397,22 @@ impl WindowApp {
         hit::run_at(page.result(), path)
             .and_then(|run| run.identity.as_ref())
             .is_some_and(|identity| identity.tag == "button")
+    }
+
+    /// Whether the focused run is a link target (leg 62, D70): an `<a>`
+    /// run whose identity carries an `href` (the D39 focusability shape —
+    /// hit.rs's `is_focusable` reads the same predicate, so a focused run
+    /// is a link target exactly when this holds).
+    fn focused_is_link(&self) -> bool {
+        let Some(page) = self.page.as_ref() else {
+            return false;
+        };
+        let Some(path) = self.focus.focused() else {
+            return false;
+        };
+        hit::run_at(page.result(), path)
+            .and_then(|run| run.identity.as_ref())
+            .is_some_and(|identity| identity.tag == "a" && identity.href.is_some())
     }
 
     /// Dispatches the focused button's `click` (leg 56, D64): the event
@@ -422,6 +450,56 @@ impl WindowApp {
             ),
             Err(err) => eprintln!("rowser-app: button activation dispatch failed ({err})"),
         }
+    }
+
+    /// Activates a focused link (leg 62, D70): the keyboard shape of the
+    /// D68 windowed link navigation. The link's element index and href
+    /// are extracted before any mutation (the [`Self::apply_click`]
+    /// owned-extraction precedent — the run's borrow ends here); the
+    /// `click` dispatches through the D60 identity path first (a page
+    /// script sees the click — the D64/D68 ordering posture), then the
+    /// href navigates through the shell's navigation surface. A dispatch
+    /// failure is reported and the navigation still rides (the D26
+    /// degrade policy — the mouse-click posture); without a navigation
+    /// surface the activation is focus-only (the D68 recorded v0 state —
+    /// `navigate_to_link` fail-closes there). No repaint — the focus does
+    /// not move, and a successful navigation re-presents over the new
+    /// document.
+    fn activate_focused_link(&mut self) {
+        let (index, href) = {
+            let Some(page) = self.page.as_ref() else {
+                return;
+            };
+            let Some(path) = self.focus.focused() else {
+                return;
+            };
+            let Some(run) = hit::run_at(page.result(), path) else {
+                return;
+            };
+            match run.identity.as_ref() {
+                Some(identity) => (Some(identity.index), identity.href.clone()),
+                None => (None, None),
+            }
+        };
+        let Some(href) = href else {
+            return;
+        };
+        // The click dispatches first (the D68 ordering posture); a missing
+        // index is unreachable via the app path (the D64 note — a focused
+        // run carries an identity), and failures are reported with the
+        // window surviving.
+        if let Some(index) = index
+            && let Some(script) = self.script.as_mut()
+        {
+            match script.dispatch_click(index) {
+                Ok(true) => {}
+                Ok(false) => eprintln!(
+                    "rowser-app: link activation hit no realm surface at element index {index}"
+                ),
+                Err(err) => eprintln!("rowser-app: link activation dispatch failed ({err})"),
+            }
+        }
+        self.navigate_to_link(&href);
     }
 
     /// Whether the pressed key steps a select's selection (leg 34): the
@@ -1430,10 +1508,14 @@ mod tests {
     }
 
     #[test]
-    fn should_not_dispatch_a_link_click_when_enter_is_pressed_while_the_link_is_focused() {
-        // Link keyboard activation is navigation (the net stack — the
-        // Phase 3 remainder); Enter on a focused link dispatches nothing
-        // in v0 (the recorded refinement).
+    fn should_dispatch_a_link_click_when_enter_is_pressed_while_the_link_is_focused() {
+        // The keyboard shape of the D68 windowed link navigation (leg 62,
+        // D70): Enter on a focused link dispatches its `click` through the
+        // D60 identity path — the same ordering the mouse click rides (a
+        // page script sees the click first) — then attempts the navigation.
+        // Without a navigation surface the attempt is focus-only (the D68
+        // recorded v0 state — the file/default entries carry no URL), and
+        // the surviving script surface keeps the counter readable.
         let mut app = app_over("<body><a id=\"l\" href=\"basic.html\">AB</a></body>");
         register_click_counter(&mut app, "l");
         app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
@@ -1446,8 +1528,104 @@ mod tests {
         app.apply_key(&Key::Named(NamedKey::Enter));
         assert_eq!(
             script_hits(&mut app),
+            rowser_script::ScriptValue::Number(2.0),
+            "Enter dispatched the focused link's click"
+        );
+        assert_eq!(
+            app.base_url, None,
+            "focus-only without a navigation surface"
+        );
+    }
+
+    #[test]
+    fn should_navigate_when_enter_is_pressed_while_a_link_is_focused() {
+        // The keyboard shape rides the D68 navigation surface end-to-end
+        // (leg 62, D70): the focused state rides the D68 fail-closed path
+        // (a relative href with no base — the click focuses, the
+        // resolution fail-closes without fetching, the focus survives),
+        // then the document's base URL appears and Enter resolves the
+        // href against it and navigates. The Enter dispatch itself is
+        // pinned by the no-surface test above — a successful navigation
+        // rebuilds the script surface, so the assertions here ride the
+        // fetch record, the presented document, and the base URL.
+        let (mock, captured) = NavMock::new(&[("http://nav.test/dir/b.html", "<b>BC</b>")]);
+        let mut app = app_navigating("<a id=\"l\" href=\"b.html\">AB</a>", mock, None);
+        register_click_counter(&mut app, "l");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            script_hits(&mut app),
             rowser_script::ScriptValue::Number(1.0),
-            "Enter on a link dispatches nothing (navigation waits on the net stack)"
+            "the focusing click dispatched"
+        );
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert!(
+            requests.is_empty(),
+            "the relative href fail-closed without fetching (no base)"
+        );
+        // The base URL appears (the entry posture); Enter now resolves.
+        app.base_url = Some(Url::parse("http://nav.test/dir/a.html").unwrap());
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://nav.test/dir/b.html"),
+            "Enter navigated and the base URL tracks the page"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "BC", "page B is presented");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0, "http://nav.test/dir/b.html",
+            "the relative href resolved against the base"
+        );
+    }
+
+    #[test]
+    fn should_not_activate_a_link_when_space_is_pressed_while_the_link_is_focused() {
+        // Parity posture (leg 62, D70): links activate on Enter. Space on
+        // a focused link scrolls the page in Firefox/Chrome — v0's scroll
+        // keys do not include Space yet (a recorded refinement) — so
+        // Space leaves the focused link alone: no dispatch, no navigation.
+        let mut app = app_over("<body><a id=\"l\" href=\"basic.html\">AB</a></body>");
+        register_click_counter(&mut app, "l");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Character(" ".into()));
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "Space on a focused link dispatches nothing"
+        );
+        assert_eq!(
+            app.base_url, None,
+            "Space on a focused link never navigates"
+        );
+    }
+
+    #[test]
+    fn should_not_activate_a_link_when_other_keys_are_pressed_while_the_link_is_focused() {
+        // Only Enter activates the focused link: a character, Backspace,
+        // and the scroll keys leave it alone (the scroll keys move the
+        // page — D37 — and focus survives scrolling, the D64 precedent).
+        let mut app = app_over("<body><a id=\"l\" href=\"basic.html\">AB</a></body>");
+        register_click_counter(&mut app, "l");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Character("C".into()));
+        app.apply_key(&Key::Named(NamedKey::Backspace));
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        app.apply_key(&Key::Named(NamedKey::Home));
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "non-activation keys leave the focused link alone"
         );
     }
 
