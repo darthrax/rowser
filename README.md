@@ -21,7 +21,7 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > `rowser-layout` builds the box tree from DOM + cascade and lays out the
 > CSS box model with block/inline flow (v0, pinned over the fixture pages;
 > tables lay out since leg 43 — D51; flex rows since leg 44 — D52;
-> grid rows since leg 45 — D53; position follows), and
+> grid rows since leg 45 — D53; positioning since leg 46 — D54), and
 > `rowser-app` renders real HTML files
 > headlessly through the full pipeline (`--render <html> <png>`: parse →
 > style → layout → display-list glue → rasterize, leg 16 D35), gated by a
