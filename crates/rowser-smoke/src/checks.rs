@@ -255,6 +255,52 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   (16x16 at (4, 20/76/132)) alternating with #fafafa note bands
 ///   (632x24 at (4, 44/100/156)) — the 8 px dot-to-note gaps are the
 ///   dot's 4 px bottom margin plus the note's 4 px top margin.
+///
+/// Batch 7 (leg 35) commerce shapes — the same discipline (measure
+/// before derive, unmapped text inside painted regions, every candidate
+/// region pre-verified pixel-exact by the Check-semantics verification
+/// script before encoding: 50/50 in one cycle). New measurement notes
+/// join the record: per-side `border-bottom` paints nothing in v0 (the
+/// leg-28 refinement — the dividers are `hr` bands); the stacked-block
+/// gap lesson repeats (promo-strip's 20 px code-box gap is the strip's
+/// 12 px bottom margin plus the code's 8 px top margin); and a radio's
+/// label pen carries the gap space (the radio run owns it: "on " =
+/// 14.4 px, so the label ink starts at pen + 15 — the D43 box overlaps
+/// the label's first pixel column, the recorded refinement).
+///
+/// - `product-card`: the 1 px #b0bec5 card ring (border box (12, 12,
+///   242, 184)) with a 200x80 #90a4ae photo band at (23, 23), the
+///   mapped-glyph title ink at y 111, a 104x24 #e8f5e9 price band at
+///   (23, 133) (unmapped price text keeps it uniform), and a 72x20
+///   #1a73e8 CTA band at (23, 165).
+/// - `product-row`: two #ffcc80 40x40 thumbs at (8, 8/107) under
+///   mapped-glyph name ink at y 54/153, separated by a 1 px #e0e0e0
+///   `hr` rule (300x1 at y 98).
+/// - `cart-line`: two #b39ddb 32x32 thumbs at (8, 8/99) under
+///   mapped-glyph name ink at y 46/137, separated by a 1 px #eeeeee
+///   `hr` rule (300x1 at y 90).
+/// - `cart-summary`: the mapped-glyph head ink at y 12 over two white
+///   unmapped lines (240x24 at y 32/57) bracketing 1 px #e0e0e0 `hr`
+///   rules (y 56/81), then a 240x28 #e8f5e9 total band at y 88.
+/// - `order-confirmed`: the mapped-glyph h1 ink at y 0 over a #2e7d32
+///   ring's #e8f5e9 band (border box (0, 24, 298, 34) — 280 px
+///   content + 16 px padding + 2 px border; the unmapped text keeps
+///   the interior uniform), then a 168x24 #fff8e1 num band at (0, 66)
+///   (unmapped digits).
+/// - `shipping-options`: the 1 px #bdbdbd panel ring (border box
+///   (12, 12, 302, 94)) with three 16x16 D43 radio boxes at
+///   (23, 23/39/55) — the first checked (4x4 dot at (29, 29)); the
+///   label ink starts at x 39 (the radio run owns the gap space:
+///   "on " = 14.4 px from pen 23 — measured).
+/// - `promo-strip`: the #37474f strip (384x40 at (12, 12) — 360 px
+///   content + 24 px padding, unmapped text) over a 20 px gap to the
+///   #ffb300-ring code box (border box (0, 72, 106, 26) — 96 px
+///   content + 8 px padding + 2 px border, unmapped digits), then the
+///   mapped-glyph fine-print ink at y 106.
+/// - `review-card`: the 1 px #e0e0e0 card ring (border box (12, 12,
+///   322, 76)) with the mapped-glyph name ink at y 23, an 80x8
+///   #ffc107 stars band at (23, 47), and a white unmapped body line
+///   at y 61.
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -2814,6 +2860,322 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: [0, 0, 0],
             }, // line 2 "A" core over the interior
         ],
+        "product-card" => &[
+            Check::Rect {
+                x: 23,
+                y: 23,
+                width: 200,
+                height: 80,
+                rgb: [144, 164, 174],
+            }, // photo band (#90a4ae)
+            Check::Ink {
+                x: 24,
+                y: 111,
+                width: 23,
+                height: 12,
+            }, // title "ABC" (unmapped words advance past it)
+            Check::Rect {
+                x: 23,
+                y: 133,
+                width: 104,
+                height: 24,
+                rgb: [232, 245, 233],
+            }, // price band (#e8f5e9): unmapped text keeps it uniform
+            Check::Rect {
+                x: 23,
+                y: 165,
+                width: 72,
+                height: 20,
+                rgb: [26, 115, 232],
+            }, // CTA band (#1a73e8)
+            Check::Pixel {
+                x: 12,
+                y: 12,
+                rgb: [176, 190, 197],
+            }, // card border top-left (#b0bec5)
+            Check::Pixel {
+                x: 253,
+                y: 195,
+                rgb: [176, 190, 197],
+            }, // card border bottom-right
+        ],
+        "product-row" => &[
+            Check::Rect {
+                x: 8,
+                y: 8,
+                width: 40,
+                height: 40,
+                rgb: [255, 204, 128],
+            }, // thumb 1 (#ffcc80)
+            Check::Ink {
+                x: 9,
+                y: 54,
+                width: 23,
+                height: 12,
+            }, // name 1 "ABC" (unmapped words advance past it)
+            Check::Rect {
+                x: 0,
+                y: 98,
+                width: 300,
+                height: 1,
+                rgb: [224, 224, 224],
+            }, // hr divider (#e0e0e0)
+            Check::Rect {
+                x: 8,
+                y: 107,
+                width: 40,
+                height: 40,
+                rgb: [255, 204, 128],
+            }, // thumb 2
+            Check::Ink {
+                x: 9,
+                y: 153,
+                width: 23,
+                height: 12,
+            }, // name 2 "ABC"
+        ],
+        "cart-line" => &[
+            Check::Rect {
+                x: 8,
+                y: 8,
+                width: 32,
+                height: 32,
+                rgb: [179, 157, 219],
+            }, // thumb 1 (#b39ddb)
+            Check::Ink {
+                x: 9,
+                y: 46,
+                width: 23,
+                height: 12,
+            }, // name 1 "ABC"
+            Check::Rect {
+                x: 0,
+                y: 90,
+                width: 300,
+                height: 1,
+                rgb: [238, 238, 238],
+            }, // hr divider (#eeeeee)
+            Check::Rect {
+                x: 8,
+                y: 99,
+                width: 32,
+                height: 32,
+                rgb: [179, 157, 219],
+            }, // thumb 2
+            Check::Ink {
+                x: 9,
+                y: 137,
+                width: 23,
+                height: 12,
+            }, // name 2 "ABC"
+        ],
+        "cart-summary" => &[
+            Check::Ink {
+                x: 13,
+                y: 12,
+                width: 23,
+                height: 12,
+            }, // head "ABC summary"
+            Check::Rect {
+                x: 12,
+                y: 32,
+                width: 240,
+                height: 24,
+                rgb: WHITE,
+            }, // line 1: unmapped text paints nothing
+            Check::Rect {
+                x: 12,
+                y: 56,
+                width: 240,
+                height: 1,
+                rgb: [224, 224, 224],
+            }, // hr 1 (#e0e0e0)
+            Check::Rect {
+                x: 12,
+                y: 57,
+                width: 240,
+                height: 24,
+                rgb: WHITE,
+            }, // line 2: unmapped text paints nothing
+            Check::Rect {
+                x: 12,
+                y: 81,
+                width: 240,
+                height: 1,
+                rgb: [224, 224, 224],
+            }, // hr 2
+            Check::Rect {
+                x: 12,
+                y: 88,
+                width: 240,
+                height: 28,
+                rgb: [232, 245, 233],
+            }, // total band (#e8f5e9): unmapped text keeps it uniform
+        ],
+        "order-confirmed" => &[
+            Check::Ink {
+                x: 1,
+                y: 0,
+                width: 23,
+                height: 12,
+            }, // h1 "ABC order"
+            Check::Pixel {
+                x: 0,
+                y: 24,
+                rgb: [46, 125, 50],
+            }, // band border top-left (#2e7d32)
+            Check::Pixel {
+                x: 297,
+                y: 57,
+                rgb: [46, 125, 50],
+            }, // band border bottom-right
+            Check::Rect {
+                x: 1,
+                y: 25,
+                width: 296,
+                height: 32,
+                rgb: [232, 245, 233],
+            }, // band interior (#e8f5e9): unmapped text keeps it uniform
+            Check::Rect {
+                x: 0,
+                y: 66,
+                width: 168,
+                height: 24,
+                rgb: [255, 248, 225],
+            }, // num band (#fff8e1): unmapped digits
+        ],
+        "shipping-options" => &[
+            Check::Pixel {
+                x: 12,
+                y: 12,
+                rgb: [189, 189, 189],
+            }, // panel border top-left (#bdbdbd)
+            Check::Pixel {
+                x: 313,
+                y: 105,
+                rgb: [189, 189, 189],
+            }, // panel border bottom-right
+            Check::Pixel {
+                x: 23,
+                y: 23,
+                rgb: [0, 0, 0],
+            }, // radio 1 box top-left corner (D43)
+            Check::Pixel {
+                x: 38,
+                y: 38,
+                rgb: [0, 0, 0],
+            }, // radio 1 box bottom-right corner
+            Check::Pixel {
+                x: 30,
+                y: 30,
+                rgb: [0, 0, 0],
+            }, // radio 1 checked dot (inset 6, 4x4)
+            Check::Pixel {
+                x: 26,
+                y: 26,
+                rgb: WHITE,
+            }, // radio 1 interior: no stray ink
+            Check::Pixel {
+                x: 23,
+                y: 39,
+                rgb: [0, 0, 0],
+            }, // radio 2 box top-left corner
+            Check::Pixel {
+                x: 38,
+                y: 54,
+                rgb: [0, 0, 0],
+            }, // radio 2 box bottom-right corner
+            Check::Pixel {
+                x: 26,
+                y: 44,
+                rgb: WHITE,
+            }, // radio 2 interior: unchecked, no dot
+            Check::Pixel {
+                x: 23,
+                y: 55,
+                rgb: [0, 0, 0],
+            }, // radio 3 box top-left corner
+            Check::Pixel {
+                x: 38,
+                y: 70,
+                rgb: [0, 0, 0],
+            }, // radio 3 box bottom-right corner
+            Check::Pixel {
+                x: 26,
+                y: 60,
+                rgb: WHITE,
+            }, // radio 3 interior: unchecked, no dot
+            Check::Ink {
+                x: 39,
+                y: 23,
+                width: 23,
+                height: 12,
+            }, // label 1 "ABC" (pen 38: the radio run owns the gap space)
+        ],
+        "promo-strip" => &[
+            Check::Rect {
+                x: 12,
+                y: 12,
+                width: 384,
+                height: 40,
+                rgb: [55, 71, 79],
+            }, // strip band (#37474f): unmapped text keeps it uniform
+            Check::Pixel {
+                x: 0,
+                y: 72,
+                rgb: [255, 179, 0],
+            }, // code border top-left (#ffb300)
+            Check::Pixel {
+                x: 105,
+                y: 97,
+                rgb: [255, 179, 0],
+            }, // code border bottom-right
+            Check::Rect {
+                x: 1,
+                y: 73,
+                width: 104,
+                height: 24,
+                rgb: WHITE,
+            }, // code interior: unmapped digits paint nothing
+            Check::Ink {
+                x: 1,
+                y: 106,
+                width: 23,
+                height: 12,
+            }, // fine print "ABC ..."
+        ],
+        "review-card" => &[
+            Check::Pixel {
+                x: 12,
+                y: 12,
+                rgb: [224, 224, 224],
+            }, // card border top-left (#e0e0e0)
+            Check::Pixel {
+                x: 333,
+                y: 87,
+                rgb: [224, 224, 224],
+            }, // card border bottom-right
+            Check::Ink {
+                x: 24,
+                y: 23,
+                width: 23,
+                height: 12,
+            }, // name "ABC reviewer"
+            Check::Rect {
+                x: 23,
+                y: 47,
+                width: 80,
+                height: 8,
+                rgb: [255, 193, 7],
+            }, // stars band (#ffc107): empty fixed-size band
+            Check::Rect {
+                x: 23,
+                y: 61,
+                width: 300,
+                height: 16,
+                rgb: WHITE,
+            }, // body line: unmapped text paints nothing
+        ],
         _ => &[],
     }
 }
@@ -3208,6 +3570,8 @@ mod tests {
             "blockquote",
             "breadcrumbs",
             "cards",
+            "cart-line",
+            "cart-summary",
             "chat-thread",
             "code-block",
             "comment-form",
@@ -3238,14 +3602,20 @@ mod tests {
             "nested",
             "newsletter-form",
             "notice",
+            "order-confirmed",
             "ordered-steps",
             "pagination",
             "pricing-tiers",
+            "product-card",
+            "product-row",
             "profile-card",
             "progress",
+            "promo-strip",
+            "review-card",
             "search-form",
             "search-results",
             "settings-form",
+            "shipping-options",
             "sidebar",
             "signup-form",
             "stats-row",
