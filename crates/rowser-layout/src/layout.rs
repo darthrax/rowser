@@ -95,6 +95,12 @@ pub struct LaidLine {
 
 /// One content slot of a [`LaidBox`], mirroring [`BoxChild`] with geometry
 /// attached.
+// The size difference between the variants comes from `LaidBox`'s growth
+// with `BoxStyle` (leg 45's grid track list pushed it past clippy's 200-byte
+// `large_enum_variant` threshold); boxing the `Block` variant would be a
+// breaking API change for every paint/hit consumer, and this enum is
+// transient per-slot layout state — the difference is a few bytes per box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum LaidChild {
     /// A nested laid-out block box.
@@ -373,6 +379,10 @@ pub(crate) fn layout_box_at(
     } else if style.display == Display::Flex {
         // Leg 44 (D52): the flex row — grown items separated by gaps.
         crate::flex::layout_flex_flow(b, &child_containing, content_x, cursor, text)?
+    } else if style.display == Display::Grid {
+        // Leg 45 (D53): the grid flow — track-sized columns, row-major
+        // auto-flow items.
+        crate::grid::layout_grid_flow(b, &child_containing, content_x, cursor, text)?
     } else {
         layout_child_list(
             b.children.iter(),
@@ -406,6 +416,71 @@ pub(crate) fn layout_box_at(
     let margin_top = style.margin.resolve(Side::Top, containing.width);
     let margin_bottom = style.margin.resolve(Side::Bottom, containing.width);
     Ok((laid, margin_top + border_box_height + margin_bottom))
+}
+
+/// Measures an item's max-content width (leg 44, D52; shared with the grid
+/// algorithm at leg 45, D53): the widest line of its inline content, or the
+/// widest nested block's outer max-content width. The measurement shapes at
+/// an infinite line width, so wrapping never hides a wider line. Empty
+/// content measures 0.
+pub(crate) fn max_content_width(
+    item: &LayoutBox,
+    containing_width: f32,
+    text: &TextLayout<'_>,
+) -> f32 {
+    let mut widest: f32 = 0.0;
+    for child in &item.children {
+        let width = match child {
+            BoxChild::Inline(segments) => {
+                let mut width: f32 = 0.0;
+                for segment in segments {
+                    let joined: String = segment.runs.iter().map(|run| run.text.as_str()).collect();
+                    if joined.is_empty() {
+                        continue;
+                    }
+                    // An infinite max width is the seam's "no wrapping"
+                    // mode (D31): every word stays on one line.
+                    if let Ok(paragraph) = layout_lines(
+                        text.font_data,
+                        text.face_index,
+                        &joined,
+                        TextDirection::LeftToRight,
+                        item.style.font_size_px,
+                        f32::INFINITY,
+                    ) {
+                        width = width.max(
+                            paragraph
+                                .lines
+                                .iter()
+                                .map(|line| line.width_px)
+                                .fold(0.0, f32::max),
+                        );
+                    }
+                }
+                width
+            }
+            BoxChild::Block(block) => {
+                let chrome = resolve_chrome(&block.style, containing_width);
+                let margin_left = block
+                    .style
+                    .margin
+                    .resolve(Side::Left, containing_width)
+                    .max(0.0);
+                let margin_right = block
+                    .style
+                    .margin
+                    .resolve(Side::Right, containing_width)
+                    .max(0.0);
+                max_content_width(block, containing_width, text)
+                    + chrome.left
+                    + chrome.right
+                    + margin_left
+                    + margin_right
+            }
+        };
+        widest = widest.max(width);
+    }
+    widest
 }
 
 /// Lays out a list of box-tree children (blocks recursing, inline groups
@@ -1502,6 +1577,155 @@ mod tests {
         assert_close(items[0].border_box.width, 17.6, "the span's content");
         assert_close(items[1].border_box.x, 21.6, "the gap separates them");
         assert_close(items[1].border_box.width, 40.0, "the fixed width");
+    }
+
+    // ---- Grid layout v0 (leg 45, D53) ----
+
+    /// The grid container's item boxes (panicking otherwise).
+    fn grid_items(container: &LaidBox) -> Vec<&LaidBox> {
+        container
+            .children
+            .iter()
+            .map(|child| match child {
+                LaidChild::Block(item) => item,
+                other => panic!("expected grid items, found {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_lay_out_grid_items_in_tracks_and_share_fr_space() {
+        // `repeat(3, 1fr)` + gap 8: three equal tracks share
+        // 640 - 2×8 = 624 px — 208 px border boxes each (the 24 px
+        // padding rides inside the track), placed at the column origins.
+        let result = layout_html(
+            "<body><style>.g { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px }\n\
+             .g > div { padding: 12px }\n\
+             </style><div class=\"g\"><div>A</div><div>B</div><div>C</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(grid) = &result.root.children[0] else {
+            panic!("expected the grid");
+        };
+        let items = grid_items(grid);
+        assert_eq!(items.len(), 3);
+        assert_close(grid.border_box.width, 640.0, "the grid fills the viewport");
+        assert_close(
+            grid.border_box.height,
+            24.0 + line_height(16.0),
+            "padding + one line",
+        );
+        for (index, item) in items.iter().enumerate() {
+            assert_close(item.border_box.x, index as f32 * 216.0, "item x");
+            assert_close(item.border_box.width, 208.0, "the track border box");
+            assert_close(item.border_box.y, 0.0, "one horizontal row");
+        }
+    }
+
+    #[test]
+    fn should_size_fixed_auto_and_fr_grid_tracks() {
+        // `100px auto 1fr`: the auto track measures its item's content
+        // ("AB" = 17.6 px) and the fr track takes the remainder.
+        let result = layout_html(
+            "<body><style>.g { display: grid; grid-template-columns: 100px auto 1fr }</style>\n\
+             <div class=\"g\"><div>A</div><div>AB</div><div>C</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(grid) = &result.root.children[0] else {
+            panic!("expected the grid");
+        };
+        let items = grid_items(grid);
+        assert_close(items[0].border_box.width, 100.0, "the fixed track");
+        assert_close(items[1].border_box.x, 100.0, "after the fixed track");
+        assert_close(items[1].border_box.width, 17.6, "the auto track's content");
+        assert_close(items[2].border_box.x, 117.6, "after the auto track");
+        assert_close(items[2].border_box.width, 522.4, "the fr remainder");
+    }
+
+    #[test]
+    fn should_wrap_grid_items_into_implicit_rows() {
+        // Two columns, three items: the third wraps to a second row
+        // below the first row's height plus the gap.
+        let result = layout_html(
+            "<body><style>.g { display: grid; grid-template-columns: 1fr 1fr; gap: 4px }</style>\n\
+             <div class=\"g\"><div>A</div><div>B</div><div>C</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(grid) = &result.root.children[0] else {
+            panic!("expected the grid");
+        };
+        let items = grid_items(grid);
+        assert_close(items[0].border_box.y, 0.0, "the first row");
+        assert_close(items[1].border_box.x, 322.0, "the second column");
+        assert_close(items[1].border_box.y, 0.0, "the first row");
+        assert_close(items[2].border_box.x, 0.0, "the wrapped item restarts");
+        assert_close(
+            items[2].border_box.y,
+            line_height(16.0) + 4.0,
+            "row height + gap",
+        );
+    }
+
+    #[test]
+    fn should_keep_anonymous_inline_content_as_a_grid_item() {
+        // Inline children become anonymous grid items (the CSS
+        // anonymous-item rule) instead of disappearing.
+        let result = layout_html(
+            "<body><style>.g { display: grid; grid-template-columns: 1fr 1fr }</style>\n\
+             <div class=\"g\"><span>AB</span><div>C</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(grid) = &result.root.children[0] else {
+            panic!("expected the grid");
+        };
+        let items = grid_items(grid);
+        assert_eq!(items.len(), 2);
+        assert_close(items[0].border_box.width, 320.0, "the track fill");
+        assert_close(items[1].border_box.x, 320.0, "the second column");
+        assert_close(items[1].border_box.width, 320.0, "the track fill");
+    }
+
+    #[test]
+    fn should_stack_a_templateless_grid_in_one_implicit_column() {
+        // No `grid-template-columns`: a single implicit column fills the
+        // content width and the items stack one per row (recorded v0).
+        let result = layout_html(
+            "<body><style>.g { display: grid }</style>\n\
+             <div class=\"g\"><div>A</div><div>B</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(grid) = &result.root.children[0] else {
+            panic!("expected the grid");
+        };
+        let items = grid_items(grid);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_close(item.border_box.width, 640.0, "the implicit column fills");
+        }
+        assert_close(items[0].border_box.y, 0.0, "the first row");
+        assert_close(items[1].border_box.y, line_height(16.0), "stacked rows");
+    }
+
+    #[test]
+    fn should_fail_closed_on_an_empty_grid() {
+        // An empty grid container lays out no children and advances
+        // nothing (the D34 fail-closed posture).
+        let result = layout_html(
+            "<body><style>.g { display: grid; grid-template-columns: 1fr 1fr }</style>\n\
+             <div class=\"g\"></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(grid) = &result.root.children[0] else {
+            panic!("expected the grid");
+        };
+        assert!(grid.children.is_empty());
+        assert_close(grid.border_box.height, 0.0, "no content, no height");
     }
 
     // ---- Table layout v0 (leg 43, D51) ----

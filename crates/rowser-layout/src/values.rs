@@ -279,6 +279,119 @@ fn non_negative_grow(value: f32) -> Option<f32> {
     finite(Some(value)).filter(|value| *value >= 0.0)
 }
 
+/// One grid track: a `grid-template-columns` entry (leg 45, D53).
+///
+/// v0 vocabulary: an absolute or percentage [`Length`] (resolved against
+/// the container's content width), an `auto` track (sized to its items'
+/// max-content widths), or a flexible `<number>fr` track (the remaining
+/// space split by factor — the flex-grow distribution posture, D52).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Track {
+    /// An absolute track width in px.
+    Px(f32),
+    /// A track width as a percentage of the container's content width.
+    Percent(f32),
+    /// An `auto` track: the widest item's max-content width in the column.
+    Auto,
+    /// A flexible track: a share of the remaining space by factor.
+    Fr(f32),
+}
+
+/// Parses one grid track token: `auto`, `<number>fr`, or a [`parse_length`]
+/// (`px`/`%`/lenient unitless). A negative factor, a non-finite number, or
+/// an unknown token rejects (the declaration then drops — the recovery
+/// posture).
+#[must_use]
+pub fn parse_track(text: &str) -> Option<Track> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("auto") {
+        return Some(Track::Auto);
+    }
+    if let Some(number) = text.strip_suffix("fr") {
+        let factor = finite(number.trim().parse().ok())?;
+        return (factor >= 0.0).then_some(Track::Fr(factor));
+    }
+    match parse_length(text)? {
+        Length::Px(value) => Some(Track::Px(value)),
+        Length::Percent(percent) => Some(Track::Percent(percent)),
+        Length::Auto => Some(Track::Auto),
+    }
+}
+
+/// The `repeat()` expansion cap: a list may not expand beyond this many
+/// tracks (bounded resources; oversized lists reject — recorded v0 limit).
+const MAX_TRACK_EXPANSION: usize = 1000;
+
+/// Parses a whitespace-separated `grid-template-columns` track list, where
+/// each entry is a [`parse_track`] or `repeat(<integer>, <track-list>)`
+/// (expanded in place; the inner list may itself hold tracks and repeats).
+/// Returns `None` for an empty list, a malformed `repeat()`, a non-positive
+/// or oversized repeat count, or any unparseable track.
+#[must_use]
+pub fn parse_track_list(text: &str) -> Option<Vec<Track>> {
+    let mut tracks = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut index = 0;
+    while index < len {
+        // Skip whitespace between entries.
+        while index < len && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= len {
+            break;
+        }
+        // Scan one entry: a paren-balanced `repeat(...)` group or a plain
+        // token (whitespace-terminated).
+        let start = index;
+        let mut depth = 0usize;
+        while index < len {
+            match bytes[index] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            index += 1;
+            if depth == 0 && (index >= len || bytes[index].is_ascii_whitespace()) {
+                break;
+            }
+        }
+        let entry = &text[start..index];
+        if entry.len() > "repeat(".len() && entry[.."repeat(".len()].eq_ignore_ascii_case("repeat(")
+        {
+            tracks.extend(parse_repeat(entry)?);
+        } else {
+            tracks.push(parse_track(entry)?);
+        }
+        if tracks.len() > MAX_TRACK_EXPANSION {
+            return None;
+        }
+    }
+    if tracks.is_empty() {
+        None
+    } else {
+        Some(tracks)
+    }
+}
+
+/// Parses one complete `repeat(<integer>, <track-list>)` entry and returns
+/// its expanded tracks. `None` on a malformed group, a count outside
+/// 1..=`MAX_TRACK_EXPANSION`, or an unparseable inner list.
+fn parse_repeat(entry: &str) -> Option<Vec<Track>> {
+    let inner = &entry["repeat(".len()..entry.len() - 1];
+    let (count_text, tracks_text) = inner.split_once(',')?;
+    let count: usize = count_text.trim().parse().ok()?;
+    if count == 0 || count > MAX_TRACK_EXPANSION {
+        return None;
+    }
+    let repeated = parse_track_list(tracks_text)?;
+    let mut tracks = Vec::with_capacity(count * repeated.len());
+    for _ in 0..count {
+        tracks.extend_from_slice(&repeated);
+    }
+    Some(tracks)
+}
+
 /// Parses the `border` shorthand: any order of one `<line-width>`, one
 /// `<border-style>` (`solid`/`none`), and one color; at least one token is
 /// required. Unrecognized tokens reject the whole declaration. Missing
@@ -590,6 +703,57 @@ mod tests {
         assert_eq!(parse_color("rgb(1, 2)"), None, "too few components");
         assert_eq!(parse_color("rgb(1, 2, 3, 4)"), None, "too many components");
         assert_eq!(parse_color("notacolor"), None);
+    }
+
+    #[test]
+    fn should_parse_grid_track_tokens() {
+        // Leg 45 (D53): the `grid-template-columns` track vocabulary.
+        assert_eq!(parse_track("100px"), Some(Track::Px(100.0)));
+        assert_eq!(parse_track("50%"), Some(Track::Percent(50.0)));
+        assert_eq!(parse_track("1fr"), Some(Track::Fr(1.0)));
+        assert_eq!(parse_track("0.5fr"), Some(Track::Fr(0.5)));
+        assert_eq!(parse_track("0fr"), Some(Track::Fr(0.0)));
+        assert_eq!(parse_track("auto"), Some(Track::Auto));
+        assert_eq!(parse_track("AUTO"), Some(Track::Auto));
+        assert_eq!(parse_track("-1fr"), None, "a negative factor is invalid");
+        assert_eq!(parse_track("2em"), None);
+        assert_eq!(parse_track(""), None);
+    }
+
+    #[test]
+    fn should_expand_repeat_in_track_lists() {
+        // `repeat(<integer>, <track-list>)` expands in place; the cap
+        // bounds the expansion (recorded v0 limit).
+        assert_eq!(
+            parse_track_list("repeat(3, 1fr)"),
+            Some(vec![Track::Fr(1.0); 3])
+        );
+        assert_eq!(
+            parse_track_list("repeat(2, 10px) 1fr"),
+            Some(vec![Track::Px(10.0), Track::Px(10.0), Track::Fr(1.0)])
+        );
+        assert_eq!(
+            parse_track_list("repeat(2, 10px 20px)"),
+            Some(vec![
+                Track::Px(10.0),
+                Track::Px(20.0),
+                Track::Px(10.0),
+                Track::Px(20.0)
+            ]),
+            "a multi-track inner list repeats as a unit"
+        );
+        assert_eq!(
+            parse_track_list("100px auto"),
+            Some(vec![Track::Px(100.0), Track::Auto])
+        );
+        assert_eq!(parse_track_list("repeat(0, 1fr)"), None, "zero repeats");
+        assert_eq!(parse_track_list("repeat(2)"), None, "no comma");
+        assert_eq!(
+            parse_track_list("repeat(1001, 1fr)"),
+            None,
+            "the expansion cap rejects oversized lists"
+        );
+        assert_eq!(parse_track_list(""), None, "no tokens");
     }
 
     #[test]

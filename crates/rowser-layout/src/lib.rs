@@ -16,15 +16,17 @@
 //! the `border` shorthand.
 //!
 //! Deliberate v0 limits (refinements, not gaps): no margin collapsing, no
-//! floats/`position`/fragmentation, grid boxes lay out as block containers
-//! (their algorithm is a later slice), percentage heights
+//! floats/`position`/fragmentation, percentage heights
 //! behave as `auto`, text-align is start-only, and the text seam uses one
 //! fixed font (family matching and per-face font data land at display-list
 //! glue time). Tables lay out at leg 43 (D51): rows as horizontal cell
 //! strips with equal columns (no spanning, no content-based auto widths —
 //! recorded refinements). Flex lays out at leg 44 (D52): one horizontal row
 //! with `flex-grow` distribution, `gap`, and anonymous inline items (no
-//! shrink/column direction/alignment — recorded refinements). The
+//! shrink/column direction/alignment — recorded refinements). Grid lays out
+//! at leg 45 (D53): row-major auto-flow over `grid-template-columns` tracks
+//! (px/%/fr/auto + `repeat()`), auto-sized rows, anonymous inline items (no
+//! rows template/spanning/alignment — recorded refinements). The
 //! byte-compared screenshot reference (D24) is
 //! untouched: `--screenshot` still renders the placeholder sample, while
 //! the windowed entry presents real content by default (D50).
@@ -33,6 +35,7 @@
 
 mod box_tree;
 mod flex;
+mod grid;
 mod layout;
 mod style;
 mod values;
@@ -46,8 +49,8 @@ pub use layout::{
 };
 pub use style::{BoxStyle, Display, FontWeight, compute_style, default_display};
 pub use values::{
-    BorderStyle, FlexShorthand, Length, Side, Sides, parse_border_shorthand, parse_color,
-    parse_flex_shorthand, parse_length, parse_side_list,
+    BorderStyle, FlexShorthand, Length, Side, Sides, Track, parse_border_shorthand, parse_color,
+    parse_flex_shorthand, parse_length, parse_side_list, parse_track, parse_track_list,
 };
 
 /// Lays out an HTML string end to end: parse ([`rowser_dom`]), extract and

@@ -28,10 +28,8 @@
 //! inline text, padding, borders, and backgrounds behave exactly as they
 //! do outside a flex container.
 
-use rowser_text::{TextDirection, layout_lines};
-
 use crate::box_tree::{BoxChild, LayoutBox};
-use crate::layout::{Containing, TextLayout, layout_box_at, resolve_chrome};
+use crate::layout::{Containing, TextLayout, layout_box_at, max_content_width, resolve_chrome};
 use crate::style::{BoxStyle, Display};
 use crate::values::{Length, Side};
 
@@ -40,8 +38,10 @@ use crate::values::{Length, Side};
 enum FlexItem<'a> {
     /// A block child of the flex container.
     Box(&'a LayoutBox),
-    /// An anonymous item wrapping one inline group (leg 44, D52).
-    Anonymous(LayoutBox),
+    /// An anonymous item wrapping one inline group (leg 44, D52). Boxed:
+    /// the anonymous `LayoutBox` is much larger than the borrowed variant
+    /// (the `large_enum_variant` lint, leg 45).
+    Anonymous(Box<LayoutBox>),
 }
 
 impl<'a> FlexItem<'a> {
@@ -163,7 +163,7 @@ fn collect_flex_items<'a>(children: &'a [BoxChild], container: &BoxStyle) -> Vec
         .iter()
         .map(|child| match child {
             BoxChild::Block(block) => FlexItem::Box(block),
-            BoxChild::Inline(segments) => FlexItem::Anonymous(LayoutBox {
+            BoxChild::Inline(segments) => FlexItem::Anonymous(Box::new(LayoutBox {
                 // The anonymous item carries the container's inherited
                 // text properties but none of its box chrome (the CSS
                 // anonymous-box rule).
@@ -176,7 +176,7 @@ fn collect_flex_items<'a>(children: &'a [BoxChild], container: &BoxStyle) -> Vec
                     ..BoxStyle::default()
                 },
                 children: vec![BoxChild::Inline(segments.clone())],
-            }),
+            })),
         })
         .collect()
 }
@@ -193,64 +193,4 @@ fn flex_basis_content_width(item: &LayoutBox, containing_width: f32, text: &Text
         Length::Percent(percent) => (percent / 100.0 * containing_width).max(0.0),
         Length::Auto => max_content_width(item, containing_width, text),
     }
-}
-
-/// Measures an item's max-content width (leg 44, D52): the widest line of
-/// its inline content, or the widest nested block's outer max-content
-/// width. The measurement shapes at an infinite line width, so wrapping
-/// never hides a wider line. Empty content measures 0.
-fn max_content_width(item: &LayoutBox, containing_width: f32, text: &TextLayout<'_>) -> f32 {
-    let mut widest: f32 = 0.0;
-    for child in &item.children {
-        let width = match child {
-            BoxChild::Inline(segments) => {
-                let mut width: f32 = 0.0;
-                for segment in segments {
-                    let joined: String = segment.runs.iter().map(|run| run.text.as_str()).collect();
-                    if joined.is_empty() {
-                        continue;
-                    }
-                    // An infinite max width is the seam's "no wrapping"
-                    // mode (D31): every word stays on one line.
-                    if let Ok(paragraph) = layout_lines(
-                        text.font_data,
-                        text.face_index,
-                        &joined,
-                        TextDirection::LeftToRight,
-                        item.style.font_size_px,
-                        f32::INFINITY,
-                    ) {
-                        width = width.max(
-                            paragraph
-                                .lines
-                                .iter()
-                                .map(|line| line.width_px)
-                                .fold(0.0, f32::max),
-                        );
-                    }
-                }
-                width
-            }
-            BoxChild::Block(block) => {
-                let chrome = resolve_chrome(&block.style, containing_width);
-                let margin_left = block
-                    .style
-                    .margin
-                    .resolve(Side::Left, containing_width)
-                    .max(0.0);
-                let margin_right = block
-                    .style
-                    .margin
-                    .resolve(Side::Right, containing_width)
-                    .max(0.0);
-                max_content_width(block, containing_width, text)
-                    + chrome.left
-                    + chrome.right
-                    + margin_left
-                    + margin_right
-            }
-        };
-        widest = widest.max(width);
-    }
-    widest
 }

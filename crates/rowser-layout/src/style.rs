@@ -14,14 +14,12 @@ use rowser_dom::Element;
 use rowser_render::Color;
 
 use crate::values::{
-    BorderStyle, Length, Sides, parse_border_shorthand, parse_color, parse_flex_shorthand,
-    parse_length, parse_side_list,
+    BorderStyle, Length, Sides, Track, parse_border_shorthand, parse_color, parse_flex_shorthand,
+    parse_length, parse_side_list, parse_track_list,
 };
 
 /// The CSS `display` values v0 recognizes (D34; the table roles land at
-/// leg 43, D51; flex at leg 44, D52). `Grid` is parsed and stored; its
-/// layout algorithm lands in a later slice (v0 lays it out as a block
-/// container).
+/// leg 43, D51; flex at leg 44, D52; grid at leg 45, D53).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
     /// Block-level box (the v0 default for most HTML tags).
@@ -33,7 +31,8 @@ pub enum Display {
     /// `flex`: flex container (leg 44, D52: one horizontal row with
     /// grown items and gaps).
     Flex,
-    /// `grid`: grid container (algorithm pending; laid out as block in v0).
+    /// `grid`: grid container (leg 45, D53: the v0 grid algorithm —
+    /// explicit column tracks, row-major auto flow, auto-sized rows).
     Grid,
     /// `table`: table container (leg 43, D51: the v0 table algorithm —
     /// equal columns, no spanning).
@@ -102,8 +101,15 @@ pub struct BoxStyle {
     pub flex_basis: Length,
     /// The container's `gap` (leg 44, D52): the space between flex items.
     /// v0 parses one length (or `normal` = 0); row/column gaps and the
-    /// `gap` shorthand's two-value form are recorded refinements.
+    /// `gap` shorthand's two-value form are recorded refinements. The grid
+    /// flow (leg 45, D53) reuses it for both the column and row gaps.
     pub gap: Length,
+    /// The container's `grid-template-columns` track list (leg 45, D53):
+    /// the grid's column tracks (px/%/fr/auto, `repeat()` expanded at
+    /// parse time). Empty = one implicit column filling the content width
+    /// (recorded v0). `grid-template-rows` is not parsed in v0 — rows are
+    /// auto-sized (recorded refinement).
+    pub grid_template_columns: Vec<Track>,
 }
 
 impl Default for BoxStyle {
@@ -129,6 +135,7 @@ impl Default for BoxStyle {
             flex_grow: 0.0,
             flex_basis: Length::Auto,
             gap: Length::Px(0.0),
+            grid_template_columns: Vec::new(),
         }
     }
 }
@@ -208,6 +215,11 @@ impl BoxStyle {
                     self.gap = Length::Px(0.0);
                 } else if let Some(length) = parse_length(value) {
                     self.gap = length;
+                }
+            }
+            "grid-template-columns" => {
+                if let Some(tracks) = parse_track_list(value) {
+                    self.grid_template_columns = tracks;
                 }
             }
             _ => {} // Unknown property: v0 applies nothing (D34).
@@ -579,6 +591,33 @@ mod tests {
         assert_eq!(style.gap, Length::Px(0.0));
         style.apply("gap", "garbage", &parent);
         assert_eq!(style.gap, Length::Px(0.0), "an invalid gap drops");
+    }
+
+    #[test]
+    fn should_apply_grid_template_columns() {
+        // Leg 45 (D53): the grid column-track list.
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        assert!(
+            style.grid_template_columns.is_empty(),
+            "the initial value is an empty track list"
+        );
+        style.apply("grid-template-columns", "100px 1fr auto", &parent);
+        assert_eq!(
+            style.grid_template_columns,
+            vec![Track::Px(100.0), Track::Fr(1.0), Track::Auto]
+        );
+        style.apply("grid-template-columns", "repeat(2, 50%)", &parent);
+        assert_eq!(
+            style.grid_template_columns,
+            vec![Track::Percent(50.0), Track::Percent(50.0)]
+        );
+        style.apply("grid-template-columns", "garbage", &parent);
+        assert_eq!(
+            style.grid_template_columns,
+            vec![Track::Percent(50.0), Track::Percent(50.0)],
+            "an invalid track list drops (the prior value stays)"
+        );
     }
 
     #[test]
