@@ -6,3 +6,10 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Vendored JS engine (docs/decisions.md D3/D13): the engine owns only
+# ECMAScript; rowser-script owns every binding/bridge/timer. Lean feature
+# set: the core language only — float16/xsum/temporal (and intl) wait for a
+# consumer that needs them (recorded in D55).
+boa_engine = { version = "0.22", default-features = false }

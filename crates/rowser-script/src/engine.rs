@@ -1,0 +1,302 @@
+//! The vendored-engine seam (docs/decisions.md D3/D13, leg 47 D55): a typed,
+//! fail-closed boundary over pure ECMAScript evaluation.
+//!
+//! `JsEngine` owns one persistent evaluation context (a page's script realm:
+//! state declared in one evaluation survives into the next). `evaluate` maps
+//! the engine's completion value onto [`ScriptValue`] — the primitives the
+//! seam bridges in v0 — and the engine's failures onto [`ScriptError`]
+//! (syntax / runtime / engine-gave-up), never panicking. Objects, functions,
+//! symbols, and bigints are [`ScriptValue::Opaque`]: object bridging is a
+//! later Phase 3 slice (D55 records the refinement).
+//!
+//! The vendored engine's types never appear in this crate's public API —
+//! callers see only the three types above.
+
+use boa_engine::{Context, JsError, JsValue, Source};
+use std::fmt;
+
+/// A persistent JavaScript evaluation realm behind the typed seam (D55).
+///
+/// One [`JsEngine`] owns one vendored-engine context, so state declared in
+/// one [`evaluate`](JsEngine::evaluate) call survives into the next — the
+/// page-script-realm semantics the shell needs. The engine is single-
+/// threaded by construction (the vendored context is not `Send`/`Sync`):
+/// the shell's event loop owns it (a recorded D55 refinement).
+#[derive(Debug)]
+pub struct JsEngine {
+    context: Context,
+}
+
+impl JsEngine {
+    /// Builds the engine with the vendored engine's default realm (builtins,
+    /// globals). Fail-closed: a construction failure is an
+    /// [`ScriptError::Engine`], never a panic.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::JsEngine;
+    ///
+    /// let engine = JsEngine::new().expect("the engine builds");
+    /// ```
+    pub fn new() -> Result<Self, ScriptError> {
+        let context = Context::builder()
+            .build()
+            .map_err(|error| ScriptError::Engine(error.to_string()))?;
+        Ok(Self { context })
+    }
+
+    /// Evaluates JavaScript source and maps the completion value onto a
+    /// [`ScriptValue`].
+    ///
+    /// Fail-closed taxonomy ([`ScriptError`]): malformed source is a
+    /// [`ScriptError::Syntax`], a thrown value or host-level script failure
+    /// is a [`ScriptError::Runtime`], and the engine giving up (stack size,
+    /// recursion, loop iterations) is a [`ScriptError::Engine`]. Every error
+    /// carries the engine's rendered message.
+    ///
+    /// v0 evaluates synchronously and does not run scheduled promise jobs
+    /// (recorded D55 refinement — the job queue rides the event-loop slice).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::{JsEngine, ScriptValue};
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// let value = engine.evaluate("1 + 1").expect("valid source");
+    /// assert_eq!(value, ScriptValue::Number(2.0));
+    ///
+    /// let error = engine.evaluate("var 1 = 2;").expect_err("malformed");
+    /// assert!(matches!(error, rowser_script::ScriptError::Syntax(_)));
+    /// ```
+    pub fn evaluate(&mut self, source: &str) -> Result<ScriptValue, ScriptError> {
+        match self.context.eval(Source::from_bytes(source)) {
+            Ok(value) => Ok(to_script_value(&value)),
+            Err(error) => Err(classify(&error)),
+        }
+    }
+}
+
+/// The completion value of a JavaScript evaluation at the seam boundary (D55).
+///
+/// The primitives the v0 seam bridges; everything else (objects, functions,
+/// symbols, bigints) is [`ScriptValue::Opaque`] — object bridging is a
+/// later Phase 3 slice.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptValue {
+    /// The `undefined` value.
+    Undefined,
+    /// The `null` value.
+    Null,
+    /// A `boolean` value.
+    Boolean(bool),
+    /// A `number` value (including NaN and the infinities).
+    Number(f64),
+    /// A `string` value, decoded lossily to UTF-8 (unpaired surrogates
+    /// replace rather than fail — the seam never errors on decode).
+    String(String),
+    /// Any value the v0 seam does not bridge (object, function, symbol,
+    /// bigint) — recorded D55 refinement.
+    Opaque,
+}
+
+/// A JavaScript evaluation failure at the seam boundary (D55).
+///
+/// Three-way, fail-closed: the script never reaches the caller as a panic or
+/// a bare engine value. Every variant carries the engine's rendered message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptError {
+    /// The source is malformed (a parse/lex failure — `SyntaxError`).
+    Syntax(String),
+    /// The source ran but threw (an uncaught value or `Error`), or a
+    /// host-level script failure occurred.
+    Runtime(String),
+    /// The engine gave up on the source (stack size, recursion depth, loop
+    /// iteration limits — engine errors, not script throws).
+    Engine(String),
+}
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(message) => write!(f, "javascript syntax error: {message}"),
+            Self::Runtime(message) => write!(f, "javascript runtime error: {message}"),
+            Self::Engine(message) => write!(f, "javascript engine failure: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ScriptError {}
+
+/// Classifies a vendored-engine error onto the seam taxonomy: parse failures
+/// surface as native `SyntaxError`s, the engine's runtime limits surface as
+/// engine errors, and everything else (thrown values, `TypeError` & co.) is
+/// a runtime failure.
+fn classify(error: &JsError) -> ScriptError {
+    let is_syntax = error.as_native().is_some_and(|native| native.is_syntax());
+    if is_syntax {
+        ScriptError::Syntax(error.to_string())
+    } else if error.as_engine().is_some() {
+        ScriptError::Engine(error.to_string())
+    } else {
+        ScriptError::Runtime(error.to_string())
+    }
+}
+
+/// Maps a vendored completion value onto the seam's [`ScriptValue`]. The
+/// check order follows the value's own type tests — a value is exactly one
+/// of the primitive kinds, fail-closed to [`ScriptValue::Opaque`].
+fn to_script_value(value: &JsValue) -> ScriptValue {
+    if value.is_undefined() {
+        ScriptValue::Undefined
+    } else if value.is_null() {
+        ScriptValue::Null
+    } else if value.is_boolean() {
+        ScriptValue::Boolean(value.as_boolean().unwrap_or(false))
+    } else if value.is_number() {
+        ScriptValue::Number(value.as_number().unwrap_or(f64::NAN))
+    } else if value.is_string() {
+        ScriptValue::String(
+            value
+                .as_string()
+                .map(|text| text.to_std_string_lossy())
+                .unwrap_or_default(),
+        )
+    } else {
+        ScriptValue::Opaque
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JsEngine, ScriptError, ScriptValue, classify};
+    use boa_engine::{JsError, RuntimeLimitError};
+
+    /// The error's rendered message — every seam error must carry one.
+    fn message(error: &ScriptError) -> String {
+        error.to_string()
+    }
+
+    #[test]
+    fn should_evaluate_arithmetic_when_source_is_an_expression() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine
+            .evaluate("1 + 2 * 3")
+            .expect("valid source evaluates");
+        assert_eq!(value, ScriptValue::Number(7.0));
+    }
+
+    #[test]
+    fn should_evaluate_string_concatenation_when_source_joins_strings() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine
+            .evaluate("'ab' + 'cd'")
+            .expect("valid source evaluates");
+        assert_eq!(value, ScriptValue::String("abcd".to_owned()));
+    }
+
+    #[test]
+    fn should_evaluate_function_declaration_and_call_when_source_defines_then_calls() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine
+            .evaluate("function double(x) { return x * 2; } double(21)")
+            .expect("valid source evaluates");
+        assert_eq!(value, ScriptValue::Number(42.0));
+    }
+
+    #[test]
+    fn should_keep_state_between_evaluations_when_the_engine_is_reused() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let declared = engine
+            .evaluate("var x = 40;")
+            .expect("valid source evaluates");
+        assert_eq!(declared, ScriptValue::Undefined);
+        let reused = engine
+            .evaluate("x + 2")
+            .expect("the declared binding survives");
+        assert_eq!(reused, ScriptValue::Number(42.0));
+    }
+
+    #[test]
+    fn should_return_undefined_when_source_is_empty() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine.evaluate("").expect("empty source evaluates");
+        assert_eq!(value, ScriptValue::Undefined);
+    }
+
+    #[test]
+    fn should_return_boolean_when_source_compares_numbers() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine.evaluate("1 < 2").expect("valid source evaluates");
+        assert_eq!(value, ScriptValue::Boolean(true));
+    }
+
+    #[test]
+    fn should_return_null_when_source_is_null() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine.evaluate("null").expect("valid source evaluates");
+        assert_eq!(value, ScriptValue::Null);
+    }
+
+    #[test]
+    fn should_return_opaque_when_source_is_an_object() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine
+            .evaluate("({ key: 1 })")
+            .expect("valid source evaluates");
+        assert_eq!(value, ScriptValue::Opaque);
+    }
+
+    #[test]
+    fn should_count_utf16_code_units_when_source_reads_a_surrogate_pair_length() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let value = engine
+            .evaluate("'\u{1F600}'.length")
+            .expect("valid source evaluates");
+        assert_eq!(value, ScriptValue::Number(2.0));
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_syntax_error_when_source_is_malformed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("var 1 = 2;")
+            .expect_err("malformed source fails closed");
+        assert!(
+            matches!(error, ScriptError::Syntax(_)),
+            "expected a syntax error, got {error:?}"
+        );
+        assert!(!message(&error).is_empty(), "the error carries a message");
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_source_throws() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("null.x")
+            .expect_err("the thrown value fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(!message(&error).is_empty(), "the error carries a message");
+    }
+
+    #[test]
+    fn should_classify_a_runtime_limit_as_an_engine_error_when_the_engine_gives_up() {
+        // The engine's runtime limits (stack size, recursion, loop iterations)
+        // surface as engine errors, not script throws — the classifier keeps
+        // them apart without running the engine to exhaustion.
+        let engine_error = JsError::from(RuntimeLimitError::Recursion);
+        let classified = classify(&engine_error);
+        assert!(
+            matches!(classified, ScriptError::Engine(_)),
+            "expected an engine error, got {classified:?}"
+        );
+        assert!(
+            !message(&classified).is_empty(),
+            "the error carries a message"
+        );
+    }
+}
