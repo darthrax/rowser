@@ -22,6 +22,11 @@ rowser-text = { path = "../rowser-text" }
 rowser-dom = { path = "../rowser-dom" }
 rowser-css = { path = "../rowser-css" }
 rowser-layout = { path = "../rowser-layout" }
+# Our own Phase 3 script crate (Tier C): the page-script realm the windowed
+# click→dispatch wiring drives over hydrated elements (docs/decisions.md
+# D60). The vendored engine (Boa) sits behind rowser-script's typed seam —
+# no engine type crosses that boundary.
+rowser-script = { path = "../rowser-script" }
 
 [[bin]]
 name = "rowser-app"

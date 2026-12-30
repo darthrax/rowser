@@ -81,6 +81,13 @@ impl Page {
         self.content_height
     }
 
+    /// The parsed document — the script surface's hydration source (D60):
+    /// the windowed entry hydrates the presented page's document into the
+    /// realm engine the click→dispatch wiring drives.
+    pub(crate) fn document(&self) -> &Document {
+        &self.document
+    }
+
     /// The laid-out tree (D39 hit fragments live on its runs).
     pub(crate) fn result(&self) -> &LayoutResult {
         &self.result

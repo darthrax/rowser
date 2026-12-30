@@ -14,8 +14,8 @@
 //! cleanly.
 //!
 //! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33; leg 34;
-//! leg 40): keyboard (arrow/page/home/end, form editing, Space, select
-//! option navigation), wheel, left-click, and window-resize events drive
+//! leg 40; leg 52, D60): keyboard (arrow/page/home/end, form editing, Space,
+//! select option navigation), wheel, left-click, and window-resize events drive
 //! the pure state machines — [`crate::scroll::ScrollState`] for scrolling,
 //! [`crate::hit`] for hit-testing and focus, and [`crate::form::FormState`]
 //! for form editing, checkbox/radio toggling, and select option
@@ -25,7 +25,10 @@
 //! boxes paint in document coordinates and translate with the list),
 //! re-layouts it on a form edit, a select navigation, or a window resize
 //! (leg 40, D48) — a caret-only move re-presents without re-layout
-//! (leg 33).
+//! (leg 33). A left-click on a run with an element identity dispatches
+//! `click` onto the hydrated realm element through the page's script
+//! surface (leg 52, D60 — the windowed click→dispatch wiring; button
+//! activation, D43).
 //!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
@@ -57,6 +60,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
+use rowser_script::{JsEngine, ScriptError};
 
 use crate::content::{self, ContentError, Page};
 use crate::default_page;
@@ -81,6 +85,10 @@ pub(crate) enum WindowError {
     Read(std::io::Error),
     /// The content pipeline failed over the window's HTML file (D36).
     Content(ContentError),
+    /// The page's script surface failed to build or hydrate (D60).
+    /// Resolved before the event loop starts, so it is fatal without
+    /// consuming the window (the D36 discipline).
+    Script(ScriptError),
     /// wgpu rendering failed after the window had been consumed by the
     /// renderer (fatal; nothing is left to show).
     Gpu(GpuError),
@@ -93,6 +101,9 @@ impl fmt::Display for WindowError {
             Self::Window(err) => write!(f, "failed to create the window: {err}"),
             Self::Read(err) => write!(f, "failed to read the HTML file: {err}"),
             Self::Content(err) => write!(f, "{err}"),
+            Self::Script(err) => {
+                write!(f, "failed to build the page's script surface: {err}")
+            }
             Self::Gpu(err) => write!(f, "windowed rendering failed: {err}"),
         }
     }
@@ -124,6 +135,12 @@ struct WindowApp {
     /// (D24) — the windowed entry no longer constructs it (D50), but the
     /// machinery stays: the placeholder fits the canvas and never scrolls.
     page: Option<Page>,
+    /// The page's script surface (D60): the engine hydrates the presented
+    /// page's document, and the windowed click→dispatch wiring resolves a
+    /// hit run's element identity onto a hydrated realm element through it.
+    /// `None` mirrors the placeholder's page-less state — the windowed
+    /// entry always builds one (D50).
+    script: Option<JsEngine>,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
     scroll: ScrollState,
@@ -572,11 +589,35 @@ impl WindowApp {
         let toggle_path = target
             .as_ref()
             .and_then(|hit| crate::form::toggle_kind(hit.run).map(|_| hit.path.clone()));
+        // Leg 52 (D60): the hit run's element identity — the parser-
+        // assigned source id — extracted with the toggle path before the
+        // mutation phase (the hit's borrow of the kept tree ends here; the
+        // dispatch resolves through the engine's element map).
+        let click_index = target
+            .as_ref()
+            .and_then(|hit| hit.run.identity.as_ref().map(|identity| identity.index));
         if let Some(path) = toggle_path {
             changed |= self.toggle_at(&path);
         }
         if changed {
             self.repaint();
+        }
+        // Leg 52 (D60): the windowed click→dispatch wiring — the index
+        // resolves onto the hydrated realm element; the click dispatches
+        // there (button activation, D43). A bare-text run (no identity)
+        // and a miss dispatch nothing. A dispatch failure is reported and
+        // the window survives (the D26 degrade-style policy — the page
+        // keeps presenting).
+        if let Some(index) = click_index
+            && let Some(script) = self.script.as_mut()
+        {
+            match script.dispatch_click(index) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!("rowser-app: click hit no realm surface at element index {index}")
+                }
+                Err(err) => eprintln!("rowser-app: click dispatch failed ({err})"),
+            }
         }
     }
 
@@ -759,8 +800,9 @@ pub(crate) fn resolve_initial_page(
 /// Presents the embedded default start page (D50), or the real content of
 /// the HTML file at `html` when given (leg 17, D36), through the wgpu
 /// backend when a usable GPU exists; otherwise keeps the plain empty
-/// window (D4 fallback). `initial_scroll` (px) is the starting scroll
-/// offset, clamped to the page's scrollable range (leg 18, D37);
+/// window (D4 fallback). The page's script surface (engine + hydration,
+/// D60) resolves with it — fail-fast. `initial_scroll` (px) is the starting
+/// scroll offset, clamped to the page's scrollable range (leg 18, D37);
 /// keyboard and wheel events scroll the page from there.
 ///
 /// # Errors
@@ -781,6 +823,15 @@ pub(crate) fn run(
     // unreadable, or invalid page fails fast with a clear error instead of
     // opening a window that cannot show it.
     let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
+    // D60: the page's script surface — the engine hydrates the presented
+    // page's document, and the windowed click→dispatch wiring resolves a
+    // hit run's element identity onto a hydrated realm element through it.
+    // Fail-fast (the D36 discipline): a page whose script surface cannot be
+    // built never consumes a window.
+    let mut script = JsEngine::new().map_err(WindowError::Script)?;
+    script
+        .hydrate(page.document())
+        .map_err(WindowError::Script)?;
     let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
     let mut app = WindowApp {
         deadline: exit_after.map(|duration| Instant::now() + duration),
@@ -790,6 +841,7 @@ pub(crate) fn run(
         renderer: None,
         degraded: false,
         page: Some(page),
+        script: Some(script),
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -873,6 +925,10 @@ mod tests {
         let page = content::build(html, SAMPLE_WIDTH, &text).expect("the pipeline must not fail");
         let scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
         let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        let mut script = JsEngine::new().expect("the script surface builds");
+        script
+            .hydrate(page.document())
+            .expect("the presented page hydrates");
         WindowApp {
             deadline: None,
             failure: None,
@@ -881,6 +937,7 @@ mod tests {
             renderer: None,
             degraded: false,
             page: Some(page),
+            script: Some(script),
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -931,6 +988,60 @@ mod tests {
         app.surface = (0, 0);
         app.apply_click();
         assert_eq!(app.focus.focused(), None, "degenerate surface: no hit");
+    }
+
+    // --- Windowed click→dispatch wiring (leg 52, D60) -------------------------
+    //
+    // The windowed app owns the page's script surface: the presented page's
+    // document hydrates into the realm engine, and a click on a run with an
+    // element identity dispatches `click` onto the hydrated realm element
+    // (button activation, D43) through the engine's element map.
+
+    #[test]
+    fn should_dispatch_a_window_click_to_the_hydrated_element() {
+        // The button's value run (D41: a control is a single run over its
+        // value — "AB" at the body's pen, 17.6 px wide) dispatches; the
+        // trailing bare-text run (no identity) and a miss dispatch nothing.
+        let html = "<body><button id=\"b\">AB</button> tail</body>";
+        let mut app = app_over(html);
+        app.script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate(
+                "document.getElementById('b').addEventListener('click', function () { \
+                 window.__hits = (window.__hits || 0) + 1; });",
+            )
+            .expect("the registration evaluates");
+        // Click inside the button's value run.
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        // Click the trailing bare-text run ("tail" — unmapped glyphs from
+        // ~22.4 px on; no identity — no dispatch).
+        app.cursor = Some(PhysicalPosition::new(30.0, 8.0));
+        app.apply_click();
+        // Click far from every fragment: a miss dispatches nothing.
+        app.cursor = Some(PhysicalPosition::new(500.0, 300.0));
+        app.apply_click();
+        let hits = app
+            .script
+            .as_mut()
+            .expect("the script surface")
+            .evaluate("window.__hits")
+            .expect("valid source");
+        assert_eq!(
+            hits,
+            rowser_script::ScriptValue::Number(1.0),
+            "exactly the button click dispatched"
+        );
+    }
+
+    #[test]
+    fn should_hydrate_the_default_page_without_failing() {
+        // D60: the windowed entry hydrates the presented page — the
+        // embedded default page (D50) hydrates like any other (its elements
+        // carry no listeners; the surface just builds).
+        let app = app_over(default_page::HTML);
+        assert!(app.script.is_some(), "the script surface builds");
     }
 
     // --- Form editing (leg 24) ------------------------------------------------

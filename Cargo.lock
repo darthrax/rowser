@@ -2110,6 +2110,7 @@ dependencies = [
  "rowser-dom",
  "rowser-layout",
  "rowser-render",
+ "rowser-script",
  "rowser-text",
  "winit",
 ]
