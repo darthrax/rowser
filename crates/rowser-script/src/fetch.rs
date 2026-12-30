@@ -1,6 +1,7 @@
 //! The fetch glue v0: the `fetch` global over a hidden fetch queue and the
 //! typed drain/settle seam the windowed tick bridges to `Client::fetch`
-//! (docs/decisions.md D75, leg 67).
+//! (docs/decisions.md D75, leg 67; the XHR surface rides the same queue —
+//! D76, leg 68).
 //!
 //! The seam's shape follows the D56/D57/D58 hidden-store discipline: `fetch`
 //! is a non-constructible global over a hidden fetch store (nextId/entries),
@@ -67,7 +68,8 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
 /// One queued fetch request as typed seam data (D75): the host drains the
 /// queue, rides the net stack, and settles the request's promise. The
 /// callbacks never cross the seam — `settle_fetch` resolves them inside the
-/// realm by id.
+/// realm by id. The queue carries XHR entries too (D76 — the same typed
+/// request, settled over the realm-side instance instead of a promise).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingFetch {
     /// The queue id (registration order, from the store's `nextId`).
@@ -177,9 +179,11 @@ impl JsEngine {
         Ok(read)
     }
 
-    /// Settles one queued fetch (D75): consumes the entry and resolves its
-    /// promise with the response object (status/ok/url + `text()`) or
-    /// rejects it with a realm `Error` carrying the network-error message.
+    /// Settles one queued request (D75 + the D76 kind dispatch): consumes
+    /// the entry and, for a fetch entry, resolves its promise with the
+    /// response object (status/ok/url + `text()`) or rejects it with a
+    /// realm `Error` carrying the network-error message; for an XHR entry
+    /// (D76), settles the realm-side instance ([`xhr::settle_entry`]).
     /// The promise jobs the settle enqueues ride the caller's
     /// [`run_jobs`](JsEngine::run_jobs) checkpoint (the event-loop order —
     /// the D74 tick drains them after the settle pass).
@@ -239,6 +243,21 @@ impl JsEngine {
         entries
             .delete_property_or_throw(key, context)
             .map_err(seam_error)?;
+        // The entry's kind (D76): the queue carries fetch entries (the
+        // promise settle above) and XHR entries (the instance settle).
+        // A missing or unknown kind is the fetch shape (the store is
+        // host-written; the D56 skip class does not apply to a settle —
+        // the dispatch defaults fail closed through the promise path).
+        let kind = entry
+            .get(JsString::from("kind"), context)
+            .map_err(seam_error)?;
+        if kind
+            .as_string()
+            .map(|text| text.to_std_string_lossy() == "xhr")
+            .unwrap_or(false)
+        {
+            return crate::xhr::settle_entry(context, &entry, outcome).map_err(seam_error);
+        }
         match outcome {
             FetchOutcome::Response { status, url, body } => {
                 let response =
@@ -289,7 +308,7 @@ impl JsEngine {
 /// resolve/reject functions, and returns the promise. Fail-closed: every
 /// gate failure is a native `TypeError` (the browser shape).
 fn fetch_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let url = require_url_string(args.get_or_undefined(0).clone())?;
+    let url = require_url_string(args.get_or_undefined(0).clone(), "fetch")?;
     let (method, body) = read_init(args.get_or_undefined(1).clone(), context)?;
 
     let (promise, resolvers) = JsPromise::new_pending(context);
@@ -309,6 +328,11 @@ fn fetch_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
         .property(
             JsString::from("body"),
             JsValue::from(JsString::from(body)),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("kind"),
+            JsValue::from(JsString::from("fetch")),
             Attribute::all(),
         )
         .property(
@@ -362,9 +386,11 @@ fn response_text_shim(
 /// `http://` or `https://` (the v0 absolute-only posture — relative URLs
 /// and other schemes are `TypeError` shapes, the browser shape for an
 /// unsupported URL). The string rides verbatim; the host parses it.
-fn require_url_string(value: JsValue) -> JsResult<String> {
+/// `who` names the receiver in the failure message (the D76 call sites:
+/// `fetch` and `XMLHttpRequest.open`).
+pub(crate) fn require_url_string(value: JsValue, who: &str) -> JsResult<String> {
     if !value.is_string() {
-        return Err(type_error("fetch expects a URL string"));
+        return Err(type_error(format!("{who} expects a URL string")));
     }
     let url = value
         .as_string()
@@ -372,7 +398,7 @@ fn require_url_string(value: JsValue) -> JsResult<String> {
         .unwrap_or_default();
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err(type_error("fetch expects an absolute http(s) URL"));
+        return Err(type_error(format!("{who} expects an absolute http(s) URL")));
     }
     Ok(url)
 }
@@ -416,8 +442,9 @@ fn read_init(value: JsValue, context: &mut Context) -> JsResult<(String, String)
 
 /// The HTTP token gate (RFC 9110 `tchar`): a non-empty token of token
 /// characters only — the method never carries separators or control
-/// characters onto the wire.
-fn is_method_token(token: &str) -> bool {
+/// characters onto the wire. Crate-visible: the XHR `open` gate (D76)
+/// rides the same class.
+pub(crate) fn is_method_token(token: &str) -> bool {
     !token.is_empty()
         && token.chars().all(|c| {
             c.is_ascii_alphanumeric()
@@ -499,8 +526,9 @@ fn build_error_object(context: &mut Context, message: &str) -> JsResult<JsObject
 /// The hidden fetch store off the realm's global object. Fail-closed: a
 /// missing or non-object store is a native `TypeError` (the realm was
 /// built by [`install`] — anything else is tampering or corruption, the
-/// D56 class).
-fn fetch_store(context: &mut Context) -> JsResult<JsObject> {
+/// D56 class). Crate-visible: the XHR `send` (D76) enqueues into the
+/// same store.
+pub(crate) fn fetch_store(context: &mut Context) -> JsResult<JsObject> {
     let value = context
         .global_object()
         .get(JsString::from(STORE_PROPERTY), context)?;
@@ -513,7 +541,7 @@ fn fetch_store(context: &mut Context) -> JsResult<JsObject> {
 }
 
 /// The store's `entries` table. Fail-closed like [`fetch_store`].
-fn fetch_entries(store: &JsObject, context: &mut Context) -> JsResult<JsObject> {
+pub(crate) fn fetch_entries(store: &JsObject, context: &mut Context) -> JsResult<JsObject> {
     let value = store.get(JsString::from("entries"), context)?;
     value.as_object().ok_or_else(|| {
         JsError::from_native(
@@ -524,7 +552,7 @@ fn fetch_entries(store: &JsObject, context: &mut Context) -> JsResult<JsObject> 
 
 /// The store's `nextId` counter as a [`u32`] (the id space — `PropertyKey`'s
 /// numeric keys cap at `NonMaxU32`). Fail-closed on a malformed counter.
-fn read_next_id(store: &JsObject, context: &mut Context) -> JsResult<u32> {
+pub(crate) fn read_next_id(store: &JsObject, context: &mut Context) -> JsResult<u32> {
     let value = store
         .get(JsString::from("nextId"), context)?
         .to_number(context)?;

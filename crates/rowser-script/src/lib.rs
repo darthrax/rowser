@@ -35,6 +35,7 @@ mod hydration;
 mod query;
 mod scripts;
 mod timers;
+mod xhr;
 
 pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
 pub use fetch::{FetchOutcome, PendingFetch};

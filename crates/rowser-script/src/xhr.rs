@@ -1,0 +1,820 @@
+//! XHR over the same fetch queue (docs/decisions.md D76, leg 68): the
+//! `XMLHttpRequest` realm surface — `open`/`send`/`readyState`/
+//! `onload`/`onerror` — riding the D75 fetch queue as-is.
+//!
+//! The queue and drain machinery are generic: `send` queues a typed
+//! request (url/method/body) into the hidden fetch store beside the fetch
+//! entries (one id space, one registration order), the windowed tick's
+//! drain step bridges it to the same net-stack client, and the settle
+//! dispatches on the entry's kind — a fetch entry resolves its promise
+//! (D75), an XHR entry settles the instance: `readyState` reaches DONE
+//! (4), `status`/`responseText` carry the outcome, and the realm-side
+//! `onload`/`onerror` handler fires with the instance as `this`. The
+//! recorded v0 shape: the instance's methods are own properties (no
+//! prototype layer), the state machine is 0 → 1 (open) → 4 (settle) —
+//! the intermediate HEADERS_RECEIVED/LOADING states are not observable
+//! through the synchronous transport — and the async flag rides ignored.
+//!
+//! Every failure stays fail-closed on the [`ScriptError`](crate::ScriptError)
+//! taxonomy — nothing panics, and no vendored-engine type crosses this
+//! crate's API. The recorded v0 refinements live in D76.
+
+use boa_engine::{
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    object::{FunctionObjectBuilder, ObjectInitializer},
+    property::Attribute,
+};
+
+use crate::dom::type_error;
+use crate::engine::ScriptError;
+use crate::fetch::{
+    FetchOutcome, fetch_entries, fetch_store, is_method_token, read_next_id, require_url_string,
+};
+
+/// The hidden marker property on an XHR instance — the receiver gate for
+/// `open`/`send` (a foreign receiver is a `TypeError`, the browser shape).
+const XHR_MARKER: &str = "__rowser_script_xhr";
+
+/// The readyState values the v0 state machine rides: UNSENT (0) before
+/// `open`, OPENED (1) after `open` until the settle, DONE (4) after.
+const READY_STATE_UNSENT: u32 = 0;
+const READY_STATE_OPENED: u32 = 1;
+const READY_STATE_DONE: u32 = 4;
+
+/// Installs the `XMLHttpRequest` global into a fresh realm. Called from
+/// [`JsEngine::new`](crate::JsEngine::new); fail-closed — a construction
+/// failure is a [`ScriptError::Engine`].
+pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
+    let constructor = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(xhr_constructor),
+    )
+    .name("XMLHttpRequest")
+    .length(0)
+    .constructor(true)
+    .build();
+    context
+        .global_object()
+        .set(JsString::from("XMLHttpRequest"), constructor, true, context)
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    Ok(())
+}
+
+/// The `XMLHttpRequest` constructor (D76): builds the instance — the
+/// initial state (UNSENT, the empty result fields), the `open`/`send`
+/// methods as own properties (the v0 shape — no prototype layer, recorded),
+/// and the hidden receiver marker + request fields. The returned object
+/// rides as the `new` result (the vendored engine's construct path takes
+/// the returned object as the instance). A call without `new` is the
+/// browser's `TypeError` shape.
+fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if this.is_undefined() {
+        return Err(type_error(
+            "Failed to construct 'XMLHttpRequest': please use the 'new' operator",
+        ));
+    }
+    let open = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(open_shim))
+        .name("open")
+        .length(2)
+        .build();
+    let send = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(send_shim))
+        .name("send")
+        .length(1)
+        .build();
+    let instance = ObjectInitializer::new(context)
+        .property(
+            JsString::from("readyState"),
+            READY_STATE_UNSENT,
+            Attribute::all(),
+        )
+        .property(JsString::from("status"), 0u16, Attribute::all())
+        .property(
+            JsString::from("responseText"),
+            JsValue::from(JsString::from("")),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("onload"),
+            JsValue::undefined(),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("onerror"),
+            JsValue::undefined(),
+            Attribute::all(),
+        )
+        .property(JsString::from("open"), open, Attribute::all())
+        .property(JsString::from("send"), send, Attribute::all())
+        .property(JsString::from(XHR_MARKER), true, Attribute::all())
+        .property(
+            JsString::from("__method"),
+            JsValue::from(JsString::from("GET")),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("__url"),
+            JsValue::from(JsString::from("")),
+            Attribute::all(),
+        )
+        .property(JsString::from("__sent"), false, Attribute::all())
+        .build();
+    Ok(instance.into())
+}
+
+/// The `xhr.open(method[, url[, async]])` method (D76): gates the method
+/// (a string — the empty token defaults to `GET`, the browser shape; a
+/// non-empty token must pass the RFC 9110 token class — whitespace/CRLF
+/// never rides the wire) and the URL (the v0 absolute `http:`/`https:`
+/// gate — the D75 posture), then moves the instance to OPENED and resets
+/// the result fields and the send() flag. The extra arguments (the async
+/// flag, user, password) ride ignored — the surface is always
+/// async-shaped (recorded). Fail-closed: every gate failure is a native
+/// `TypeError`.
+fn open_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let instance = require_xhr_instance(this, context, "XMLHttpRequest.open")?;
+    let method = match args.get_or_undefined(0).clone() {
+        method if method.is_string() => {
+            let token = method
+                .as_string()
+                .map(|text| text.to_std_string_lossy())
+                .unwrap_or_default();
+            if token.is_empty() {
+                // The browser shape: an empty method defaults to GET.
+                "GET".to_owned()
+            } else if is_method_token(&token) {
+                token
+            } else {
+                return Err(type_error(
+                    "XMLHttpRequest.open: the method token is invalid",
+                ));
+            }
+        }
+        _ => {
+            return Err(type_error(
+                "XMLHttpRequest.open: the method must be a string",
+            ));
+        }
+    };
+    let url = require_url_string(args.get_or_undefined(1).clone(), "XMLHttpRequest.open")?;
+    instance.set(
+        JsString::from("__method"),
+        JsValue::from(JsString::from(method)),
+        true,
+        context,
+    )?;
+    instance.set(
+        JsString::from("__url"),
+        JsValue::from(JsString::from(url)),
+        true,
+        context,
+    )?;
+    instance.set(
+        JsString::from("readyState"),
+        READY_STATE_OPENED,
+        true,
+        context,
+    )?;
+    instance.set(JsString::from("status"), 0u16, true, context)?;
+    instance.set(
+        JsString::from("responseText"),
+        JsValue::from(JsString::from("")),
+        true,
+        context,
+    )?;
+    // The reopen clears the send() flag (the record does NOT abort an
+    // in-flight entry — no AbortController, the D75 recorded class).
+    instance.set(JsString::from("__sent"), false, true, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `xhr.send([body])` method (D76): gates the state (the instance
+/// must be OPENED and not already sent — the send() flag; both failures
+/// are the `InvalidStateError` shape, a plain realm `Error` in v0 —
+/// DOMException recorded) and the body (a string, `null`/`undefined`
+/// defaulting to empty — the v0 string-only posture), then queues the
+/// typed request into the shared fetch store beside the fetch entries
+/// (one id space) and sets the send() flag. The instance stays OPENED —
+/// the request is in flight; the settle moves it to DONE.
+fn send_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let instance = require_xhr_instance(this, context, "XMLHttpRequest.send")?;
+    let ready_state = instance
+        .get(JsString::from("readyState"), context)?
+        .to_number(context)?;
+    let is_opened = ready_state == f64::from(READY_STATE_OPENED);
+    let send_flag_set = instance
+        .get(JsString::from("__sent"), context)?
+        .as_boolean()
+        == Some(true);
+    if !is_opened || send_flag_set {
+        return Err(invalid_state_error(
+            "the XMLHttpRequest cannot send now — it must be opened and not already sent",
+        ));
+    }
+    let body = match args.get_or_undefined(0).clone() {
+        body if body.is_undefined() || body.is_null() => String::new(),
+        body if body.is_string() => body
+            .as_string()
+            .map(|text| text.to_std_string_lossy())
+            .unwrap_or_default(),
+        _ => {
+            return Err(type_error(
+                "XMLHttpRequest.send expects a string body (the v0 shape — string only)",
+            ));
+        }
+    };
+    let url = instance
+        .get(JsString::from("__url"), context)?
+        .to_string(context)?;
+    let method = instance
+        .get(JsString::from("__method"), context)?
+        .to_string(context)?;
+    // Queue into the shared fetch store (the D75 queue, one id space):
+    // the typed request beside the kind field and the instance reference
+    // the settle fires over.
+    let store = fetch_store(context)?;
+    let next_id = read_next_id(&store, context)?;
+    let id = next_id;
+    let incremented = id.checked_add(1).ok_or_else(|| {
+        JsError::from_native(JsNativeError::typ().with_message("the fetch id space is exhausted"))
+    })?;
+    let entry = ObjectInitializer::new(context)
+        .property(JsString::from("url"), JsValue::from(url), Attribute::all())
+        .property(
+            JsString::from("method"),
+            JsValue::from(method),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("body"),
+            JsValue::from(JsString::from(body)),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("kind"),
+            JsValue::from(JsString::from("xhr")),
+            Attribute::all(),
+        )
+        .property(JsString::from("xhr"), instance.clone(), Attribute::all())
+        .build();
+    let entries = fetch_entries(&store, context)?;
+    entries.set(JsString::from(id.to_string()), entry, true, context)?;
+    store.set(
+        JsString::from("nextId"),
+        JsValue::from(incremented),
+        true,
+        context,
+    )?;
+    instance.set(JsString::from("__sent"), true, true, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// Settles one queued XHR request (D76): called by the fetch queue's
+/// settle seam ([`settle_fetch`](crate::JsEngine::settle_fetch)) after
+/// the entry is consumed — the instance reaches DONE, `status`/
+/// `responseText` carry the outcome (a network error leaves the status
+/// at 0 and the body empty), and the realm-side handler fires with the
+/// instance as `this` (`onload` for a response, `onerror` for a network
+/// error). A handler that throws fails the settle through the seam
+/// taxonomy — the entry is already spent (the D56 timer posture).
+pub(crate) fn settle_entry(
+    context: &mut Context,
+    entry: &JsObject,
+    outcome: FetchOutcome,
+) -> JsResult<()> {
+    let instance = entry
+        .get(JsString::from("xhr"), context)?
+        .as_object()
+        .ok_or_else(|| type_error("the queued request carries a malformed instance"))?;
+    match outcome {
+        FetchOutcome::Response { status, body, .. } => {
+            instance.set(
+                JsString::from("readyState"),
+                READY_STATE_DONE,
+                true,
+                context,
+            )?;
+            instance.set(JsString::from("status"), status, true, context)?;
+            // The lossy UTF-8 decode — the D75 body posture (encoding
+            // sniffing recorded).
+            let text = String::from_utf8_lossy(&body).into_owned();
+            instance.set(
+                JsString::from("responseText"),
+                JsValue::from(JsString::from(text)),
+                true,
+                context,
+            )?;
+            fire_handler(context, &instance, "onload")?;
+        }
+        FetchOutcome::NetworkError { .. } => {
+            instance.set(
+                JsString::from("readyState"),
+                READY_STATE_DONE,
+                true,
+                context,
+            )?;
+            instance.set(JsString::from("status"), 0u16, true, context)?;
+            instance.set(
+                JsString::from("responseText"),
+                JsValue::from(JsString::from("")),
+                true,
+                context,
+            )?;
+            fire_handler(context, &instance, "onerror")?;
+        }
+    }
+    Ok(())
+}
+
+/// Fires one realm-side handler (`onload`/`onerror`) with the instance as
+/// `this`. A missing or non-callable handler value is skipped — the
+/// browser's IDL posture toward non-callable handler assignments is
+/// recorded. A handler that throws fails the settle (the entry is
+/// already spent — the D56 timer posture).
+fn fire_handler(context: &mut Context, instance: &JsObject, name: &str) -> JsResult<()> {
+    let handler = instance.get(JsString::from(name), context)?;
+    if let Some(callable) = handler.as_callable() {
+        callable.call(
+            &JsValue::from(instance.clone()),
+            &[JsValue::undefined()],
+            context,
+        )?;
+    }
+    Ok(())
+}
+
+/// The receiver gate: `this` must carry the hidden instance marker (a
+/// foreign receiver — `open.call({})` — is a `TypeError`, the browser
+/// shape).
+fn require_xhr_instance(this: &JsValue, context: &mut Context, who: &str) -> JsResult<JsObject> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} must be called on an XMLHttpRequest")))?;
+    let marker = object.get(JsString::from(XHR_MARKER), context)?;
+    if marker.as_boolean() != Some(true) {
+        return Err(type_error(format!(
+            "{who} must be called on an XMLHttpRequest"
+        )));
+    }
+    Ok(object)
+}
+
+/// The `InvalidStateError` shape (the send-state gate): a plain realm
+/// `Error` carrying the rendered message in v0 — the browser's
+/// DOMException shape is recorded.
+fn invalid_state_error(message: impl Into<std::borrow::Cow<'static, str>>) -> JsError {
+    JsError::from_native(JsNativeError::error().with_message(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{JsEngine, ScriptError, ScriptValue};
+    use crate::fetch::FetchOutcome;
+
+    /// Settles the single queued request with a `200` response over `body`.
+    fn settle_ok(engine: &mut JsEngine, body: &[u8]) {
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1, "exactly one request is queued");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/api".to_owned(),
+                    body: body.to_vec(),
+                },
+            )
+            .expect("the settle resolves");
+    }
+
+    #[test]
+    fn should_start_unsent_when_xmlhttprequest_is_constructed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 window.__rs = x.readyState; \
+                 window.__st = x.status; \
+                 window.__rt = x.responseText; \
+                 window.__open = typeof x.open; \
+                 window.__send = typeof x.send;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__rs").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "a fresh instance is UNSENT"
+        );
+        assert_eq!(
+            engine.evaluate("window.__st").expect("valid source"),
+            ScriptValue::Number(0.0)
+        );
+        assert_eq!(
+            engine.evaluate("window.__rt").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+        assert_eq!(
+            engine.evaluate("window.__open").expect("valid source"),
+            ScriptValue::String("function".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__send").expect("valid source"),
+            ScriptValue::String("function".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_queue_a_typed_request_when_send_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('POST', 'http://example.com/api', true); \
+                 window.__rs_open = x.readyState; \
+                 x.send('q=1'); \
+                 window.__rs_sent = x.readyState;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__rs_open").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "open moves the instance to OPENED"
+        );
+        assert_eq!(
+            engine.evaluate("window.__rs_sent").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "send leaves the instance OPENED — the request is in flight"
+        );
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1, "send queued exactly one request");
+        assert_eq!(pending[0].url, "http://example.com/api");
+        assert_eq!(pending[0].method, "POST");
+        assert_eq!(pending[0].body, b"q=1".to_vec());
+    }
+
+    #[test]
+    fn should_default_the_method_to_get_when_opened_with_an_empty_method() {
+        // The browser shape: an empty method token defaults to GET.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('', 'http://example.com/api'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].method, "GET", "the empty method defaults to GET");
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_open_gates_fail() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "var x = new XMLHttpRequest(); x.open(42, 'http://example.com/');",
+            "var x = new XMLHttpRequest(); x.open('GET\\r\\nX: 1', 'http://example.com/');",
+            "var x = new XMLHttpRequest(); x.open('GET', 42);",
+            "var x = new XMLHttpRequest(); x.open('GET', 'ftp://example.com/');",
+            "var x = new XMLHttpRequest(); x.open('GET', '/relative');",
+            "var x = new XMLHttpRequest(); x.open('GET', '');",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err("the malformed open fails closed");
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+            assert_eq!(
+                engine.evaluate("x.readyState").expect("valid source"),
+                ScriptValue::Number(0.0),
+                "{source} left the instance UNSENT"
+            );
+        }
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the gated opens queue nothing"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_send_is_not_allowed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // Before open: the instance is UNSENT.
+        let error = engine
+            .evaluate("var x = new XMLHttpRequest(); x.send();")
+            .expect_err("send before open fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the gated send queued nothing"
+        );
+        // The send() flag: a second send before the settle fails closed.
+        let error = engine
+            .evaluate(
+                "var y = new XMLHttpRequest(); y.open('GET', 'http://example.com/a'); \
+                 y.send(); y.send();",
+            )
+            .expect_err("the second send fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        // A non-string body fails closed (the v0 string-only posture).
+        let error = engine
+            .evaluate(
+                "var w = new XMLHttpRequest(); w.open('GET', 'http://example.com/c'); \
+                 w.send(42);",
+            )
+            .expect_err("the non-string body fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        // The only queued request is y's first send; settle it — the
+        // instance reaches DONE and a further send fails closed.
+        settle_ok(&mut engine, b"");
+        let error = engine
+            .evaluate("y.send();")
+            .expect_err("send after DONE fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_settle_the_instance_with_onload_when_the_response_arrives() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/api'); \
+                 x.onload = function () { \
+                     window.__rs = x.readyState; \
+                     window.__st = x.status; \
+                     window.__rt = x.responseText; \
+                     window.__this_rs = this.readyState; \
+                     window.__this_st = this.status; \
+                 }; \
+                 x.send();",
+            )
+            .expect("valid source");
+        settle_ok(&mut engine, b"hi");
+        assert_eq!(
+            engine.evaluate("window.__rs").expect("valid source"),
+            ScriptValue::Number(4.0),
+            "the settle moves the instance to DONE"
+        );
+        assert_eq!(
+            engine.evaluate("window.__st").expect("valid source"),
+            ScriptValue::Number(200.0)
+        );
+        assert_eq!(
+            engine.evaluate("window.__rt").expect("valid source"),
+            ScriptValue::String("hi".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__this_rs").expect("valid source"),
+            ScriptValue::Number(4.0),
+            "the handler runs with the instance as `this`"
+        );
+        assert_eq!(
+            engine.evaluate("window.__this_st").expect("valid source"),
+            ScriptValue::Number(200.0)
+        );
+    }
+
+    #[test]
+    fn should_settle_the_instance_with_onerror_when_the_network_fails() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/api'); \
+                 x.onerror = function () { \
+                     window.__rs = x.readyState; \
+                     window.__st = x.status; \
+                     window.__rt = x.responseText; \
+                 }; \
+                 x.send();",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::NetworkError {
+                    message: "connection refused".to_owned(),
+                },
+            )
+            .expect("the settle resolves");
+        assert_eq!(
+            engine.evaluate("window.__rs").expect("valid source"),
+            ScriptValue::Number(4.0),
+            "the network error still reaches DONE"
+        );
+        assert_eq!(
+            engine.evaluate("window.__st").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "a network error leaves the status at 0"
+        );
+        assert_eq!(
+            engine.evaluate("window.__rt").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+    }
+
+    #[test]
+    fn should_settle_without_firing_when_no_handler_is_set() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/api'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        settle_ok(&mut engine, b"hi");
+        assert_eq!(
+            engine.evaluate("x.readyState").expect("valid source"),
+            ScriptValue::Number(4.0),
+            "the instance settles even without handlers"
+        );
+        assert_eq!(
+            engine.evaluate("x.status").expect("valid source"),
+            ScriptValue::Number(200.0)
+        );
+    }
+
+    #[test]
+    fn should_report_a_handler_failure_and_consume_the_entry_when_a_handler_throws() {
+        // The D56 timer posture extends: the settle consumes the entry
+        // before the callback runs — a throwing handler spends the entry
+        // and the failure reports through the seam taxonomy.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/api'); \
+                 x.onload = function () { throw new Error('boom'); }; \
+                 x.send();",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        let error = engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/api".to_owned(),
+                    body: b"hi".to_vec(),
+                },
+            )
+            .expect_err("the throwing handler fails the settle");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the entry is consumed even when the handler throws"
+        );
+    }
+
+    #[test]
+    fn should_ride_the_same_queue_as_fetch_when_mixed() {
+        // One queue, one id space: the fetch queues first, the XHR send
+        // second — registration order through the shared store.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/x'); \
+                 fetch('http://example.com/f').then(function (r) { window.__fetch = r.status; }); \
+                 x.onload = function () { window.__xhr = x.status; }; \
+                 x.send();",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 2, "the mixed queue carries both");
+        assert_eq!(pending[0].url, "http://example.com/f");
+        assert_eq!(pending[1].url, "http://example.com/x");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/f".to_owned(),
+                    body: Vec::new(),
+                },
+            )
+            .expect("the settle resolves");
+        engine
+            .settle_fetch(
+                pending[1].id,
+                FetchOutcome::Response {
+                    status: 201,
+                    url: "http://example.com/x".to_owned(),
+                    body: Vec::new(),
+                },
+            )
+            .expect("the settle resolves");
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("window.__fetch").expect("valid source"),
+            ScriptValue::Number(200.0)
+        );
+        assert_eq!(
+            engine.evaluate("window.__xhr").expect("valid source"),
+            ScriptValue::Number(201.0)
+        );
+    }
+
+    #[test]
+    fn should_reopen_reset_the_instance_when_open_runs_again() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/a'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        settle_ok(&mut engine, b"one");
+        engine
+            .evaluate(
+                "x.open('POST', 'http://example.com/b'); \
+                 window.__rs = x.readyState; \
+                 window.__st = x.status; \
+                 window.__rt = x.responseText;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__rs").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the reopen resets to OPENED"
+        );
+        assert_eq!(
+            engine.evaluate("window.__st").expect("valid source"),
+            ScriptValue::Number(0.0)
+        );
+        assert_eq!(
+            engine.evaluate("window.__rt").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+        // The send() flag cleared: the reopened instance sends again.
+        engine.evaluate("x.send('q=2');").expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].method, "POST");
+        assert_eq!(pending[0].body, b"q=2".to_vec());
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_method_is_called_on_a_foreign_object() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 var open = x.open; \
+                 open.call({});",
+            )
+            .expect_err("open on a foreign object fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 var send = x.send; \
+                 send.call({});",
+            )
+            .expect_err("send on a foreign object fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        // A call without `new` is the browser's construct-failure shape.
+        let error = engine
+            .evaluate("XMLHttpRequest();")
+            .expect_err("a call without new fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+}

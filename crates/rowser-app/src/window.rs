@@ -282,8 +282,9 @@ impl WindowApp {
         {
             eprintln!("rowser-app: a script timer failed during the tick ({err})");
         }
-        // D75: the fetch drain — the tick bridges the realm's queued
-        // fetch requests to the navigation surface's client.
+        // D75 + D76: the fetch drain — the tick bridges the realm's
+        // queued requests (fetch promises and XHR instances share the
+        // queue) to the navigation surface's client.
         self.drain_fetches();
         if let Some(script) = self.script.as_mut()
             && let Err(err) = script.run_jobs()
@@ -292,11 +293,12 @@ impl WindowApp {
         }
     }
 
-    /// One windowed fetch-drain pass (leg 67, D75): snapshot the realm's
-    /// queued fetch requests, ride each through the navigation surface's
-    /// client (the cookie jar and redirect policy ride unchanged —
-    /// D65/D66), and settle every promise — a resolution over the
-    /// response, or a network error carrying the rendered failure.
+    /// One windowed fetch-drain pass (leg 67, D75; the D76 XHR entries
+    /// ride the same queue — one snapshot drains both shapes): ride each
+    /// queued request through the navigation surface's client (the cookie
+    /// jar and redirect policy ride unchanged — D65/D66), and settle every
+    /// request — fetch promises resolve/reject (D75), XHR instances settle
+    /// over the realm-side handlers (D76).
     ///
     /// One pass per tick (the recorded v0 posture): a `.then` chain
     /// longer than one pass leaves the next link pending — the wake
@@ -373,8 +375,9 @@ impl WindowApp {
         }
     }
 
-    /// Whether the realm still carries queued fetch requests after the
-    /// tick's drain (leg 67, D75): a residual (a `.then` chain longer
+    /// Whether the realm still carries queued requests after the tick's
+    /// drain (leg 67, D75; the D76 XHR entries ride the same queue — the
+    /// wake arming covers both shapes): a residual (a `.then` chain longer
     /// than one drain pass) arms the loop's next wake. A seam failure
     /// reports and arms nothing — the drain's own pass reports the
     /// underlying store failure.
@@ -2262,6 +2265,126 @@ mod tests {
             app.next_wake().is_none(),
             "the queue is empty — the loop falls back to idle"
         );
+    }
+
+    // --- The XHR surface over the same queue (leg 68, D76) -------------------
+    //
+    // XHR rides the D75 fetch queue as-is: the instance's `send` queues a
+    // typed request next to the fetch entries, the tick's drain step
+    // bridges it to the same client, and the settle fires the realm-side
+    // `onload`/`onerror` handlers over the settled instance — the queue
+    // and drain machinery are generic; the realm surface is the new work.
+
+    #[test]
+    fn should_drive_a_page_xhr_through_the_tick() {
+        // The chain closes end-to-end for XHR: the inline script executes
+        // at page load (D73), constructs an instance, opens it, sends —
+        // the tick's drain settles it through the navigation surface's
+        // client and the `onload` handler fires over the settled state.
+        let (mock, captured) = NavMock::new(&[("http://nav.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>var x = new XMLHttpRequest(); \
+             x.open('GET', 'http://nav.test/api'); \
+             x.onload = function () { \
+                 window.__status = x.status; \
+                 window.__text = x.responseText; \
+                 window.__rs = x.readyState; \
+             }; \
+             x.send();</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__text"),
+            rowser_script::ScriptValue::String("API-OK".to_owned())
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__rs"),
+            rowser_script::ScriptValue::Number(4.0),
+            "the instance reaches DONE at the settle"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "exactly one request rode the client");
+        assert_eq!(requests[0].0, "http://nav.test/api");
+        assert_eq!(requests[0].2, "GET");
+    }
+
+    #[test]
+    fn should_ride_an_xhr_post_with_its_body() {
+        // The open method and the send body ride the queued request the
+        // same way the fetch init dict shapes its request (D75).
+        let (mock, captured) = NavMock::new(&[("http://nav.test/search", "R")]);
+        let mut app = app_navigating(
+            "<body><script>var x = new XMLHttpRequest(); \
+             x.open('POST', 'http://nav.test/search'); \
+             x.onload = function () { window.__status = x.status; }; \
+             x.send('q=1');</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].2, "POST", "the method rides");
+        assert_eq!(requests[0].3, b"q=1".to_vec(), "the body rides");
+    }
+
+    #[test]
+    fn should_fire_onerror_when_the_xhr_connector_fails() {
+        // The net stack's failure reaches the instance as a network
+        // error: DONE with the status at 0 and `onerror` fired — the
+        // window survives (the D26 report-and-continue posture).
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<body><script>var x = new XMLHttpRequest(); \
+             x.open('GET', 'http://nav.test/missing'); \
+             x.onerror = function () { \
+                 window.__rs = x.readyState; \
+                 window.__status = x.status; \
+             }; \
+             x.send();</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__rs"),
+            rowser_script::ScriptValue::Number(4.0)
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(0.0),
+            "a network error leaves the status at 0"
+        );
+        assert!(app.script.is_some(), "the window survived the error");
+    }
+
+    #[test]
+    fn should_fire_onerror_when_the_page_has_no_client() {
+        // The client-less page (the file/default entries — the D68
+        // recorded state) settles every queued request as a network
+        // error; the XHR instance fires `onerror` and the window survives.
+        let mut app = app_over(
+            "<body><script>var x = new XMLHttpRequest(); \
+             x.open('GET', 'http://nav.test/api'); \
+             x.onerror = function () { window.__rs = x.readyState; }; \
+             x.send();</script></body>",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__rs"),
+            rowser_script::ScriptValue::Number(4.0)
+        );
+        assert!(app.script.is_some(), "the window survived the error");
     }
 
     // --- Keyboard button activation (leg 56, D64) -----------------------------

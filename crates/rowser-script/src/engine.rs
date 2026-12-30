@@ -17,7 +17,7 @@ use rowser_dom::Document;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::{dom, events, fetch, timers};
+use crate::{dom, events, fetch, timers, xhr};
 
 /// A persistent JavaScript evaluation realm behind the typed seam (D55).
 ///
@@ -47,10 +47,12 @@ impl JsEngine {
     /// `Event`/`CustomEvent`/`addEventListener`/
     /// `removeEventListener`/`dispatchEvent` over per-target listener stores
     /// (D57), the DOM-bridge globals `document`/`window` over the
-    /// script-side DOM surface (D58), and the fetch global `fetch` over a
+    /// script-side DOM surface (D58), the fetch global `fetch` over a
     /// hidden fetch queue with the typed drain/settle seam (D75 — the
     /// windowed tick bridges it to the net stack's synchronous
-    /// `Client::fetch`). Fail-closed: a
+    /// `Client::fetch`), and the `XMLHttpRequest` global over the same
+    /// queue (D76 — the `open`/`send`/`readyState`/`onload`/`onerror`
+    /// surface). Fail-closed: a
     /// construction failure is a [`ScriptError::Engine`], never a panic.
     ///
     /// # Examples
@@ -77,6 +79,7 @@ impl JsEngine {
         events::install(&mut context)?;
         dom::install(&mut context)?;
         fetch::install(&mut context)?;
+        xhr::install(&mut context)?;
         Ok(Self {
             context,
             element_map: HashMap::new(),
