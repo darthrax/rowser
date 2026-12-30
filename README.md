@@ -136,7 +136,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > **Keyboard button activation landed at leg 56 (D64):** Enter/Space on a
 > focused `<button>` dispatch its `click` through the same D60 identity path
 > — the keyboard shape of the windowed click dispatch;
-> fetch rides a later Phase 3 slice. This repository holds
+> fetch rides a later Phase 3 slice. **Net policy core landed at leg 57
+> (D65):** `rowser-net` opens with its policy core — the URL model
+> (parse/resolve/serialize, WHATWG-inspired subset) and the cookie jar
+> (`Set-Cookie` parsing + domain/path matching + expiry + the secure policy,
+> RFC 6265-inspired subset) — the hermetic ground the HTTP transport
+> (hyper/rustls, D11) and fetch/XHR ride on. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
