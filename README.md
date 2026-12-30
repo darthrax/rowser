@@ -101,8 +101,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > first JS seam — the vendored engine (Boa 0.22, D3/D13) behind a typed,
 > fail-closed boundary: `JsEngine` evaluates ECMAScript in a persistent
 > page-script realm and returns `ScriptValue`/`ScriptError`; the engine's
-> types never cross the crate API; DOM bridging, timers, and fetch ride
-> later Phase 3 slices. This repository holds
+> types never cross the crate API. **Event-loop v0 landed at leg 48
+> (D56):** `JsEngine` flushes promise jobs (`run_jobs`) and fires
+> `setTimeout`/`clearTimeout` timers over a host-driven virtual clock
+> (`set_clock`/`run_due_timers`); DOM bridging and fetch ride later
+> Phase 3 slices. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
