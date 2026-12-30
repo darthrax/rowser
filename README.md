@@ -27,7 +27,9 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > style → layout → display-list glue → rasterize, leg 16 D35), gated by a
 > second byte-compared reference over the box-model fixture; `rowser-app`
 > also presents real HTML files in the winit window (positional `<html>`
-> argument, leg 17 D36 — content resolved fail-fast before the event loop,
+> argument, leg 17 D36), or the document fetched from `--url` (leg 61 D69
+> — the production navigation entry over the D67 socket connector with
+> bundled Mozilla roots; content resolved fail-fast before the event loop,
 > D26 stretch semantics unchanged), and the windowed page scrolls with
 > keyboard and wheel input (leg 18 D37 — pure scroll state + scroll-offset
 > seam: translate-and-re-rasterize, no relayout), while the `rowser-smoke`
@@ -156,7 +158,7 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > verification) — the D66 codec stays the single wire-format source, so
 > `Client::fetch` now exchanges over the wire (offline-verified against
 > localhost mock servers); link navigation and the fetch/XHR glue ride next.
-> **Link navigation v0 landed at leg 60 (D68):** `rowse-shell` opens with its
+> **Link navigation v0 landed at leg 60 (D68):** `rowser-shell` opens with its
 > navigation surface — `Navigation` owns the cookie jar's lifetime and the
 > wall clock (the D56 posture) over the injected connector seam, and the
 > windowed `apply_click` navigates a clicked link (href resolved against the
@@ -204,6 +206,7 @@ cargo run -p rowser-app -- --smoke  # headless smoke check
 cargo run -p rowser-app -- --exit-after 1000  # bounded window run (CI/headless)
 cargo run -p rowser-app -- fixtures/site-smoke/styles.html  # window showing a real page (leg 17, D36)
 cargo run -p rowser-app -- fixtures/site-smoke/styles.html --scroll 200  # window with an initial scroll offset, clamped to the page (leg 18, D37)
+cargo run -p rowser-app -- --url https://example.com/  # window showing a fetched HTTPS page through the bundled roots (leg 61, D69; needs network + a display)
 cargo run -p rowser-app -- --screenshot /tmp/shot.png  # headless PNG of the placeholder page (D24)
 cargo run -p rowser-app -- --render fixtures/site-smoke/styles.html /tmp/styles.png  # headless PNG of real content (D35)
 cargo run -p rowser-smoke -- --list # list the site-smoke fixture suite
