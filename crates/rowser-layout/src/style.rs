@@ -396,6 +396,7 @@ mod tests {
         };
         Element {
             name: name.to_owned(),
+            id: 0,
             attributes,
             children: vec![],
         }

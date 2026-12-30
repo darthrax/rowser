@@ -81,6 +81,7 @@ mod tests {
     fn fixture() -> Element {
         Element {
             name: "p".to_owned(),
+            id: 0,
             attributes: vec![rowser_dom::Attribute {
                 name: "class".to_owned(),
                 value: "x".to_owned(),

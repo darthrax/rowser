@@ -335,6 +335,10 @@ mod tests {
         let document = Document {
             children: vec![Node::Element(Element {
                 name: "div".to_owned(),
+                // Hand-built documents assign ids by convention (the
+                // parser's document-order ids only matter for parsed
+                // trees — D60).
+                id: 0,
                 attributes: vec![Attribute {
                     name: "id".to_owned(),
                     value: "manual".to_owned(),

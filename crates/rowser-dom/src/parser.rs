@@ -22,7 +22,10 @@ use crate::tree::{Attribute, Comment, Doctype, Document, Element, Node, Text};
 ///
 /// Infallible: malformed input recovers deterministically (the tokenizer
 /// drops/recovers; the tree builder ignores stray end tags and closes
-/// implicit elements at EOF).
+/// implicit elements at EOF). Every element carries a stable document-order
+/// id (D60): the tree builder numbers them in start-tag order — the
+/// identity token the layout run identity and the hydration element map
+/// agree on.
 ///
 /// # Example
 ///
@@ -47,6 +50,9 @@ pub fn parse(html: &str) -> Document {
         children: Vec::new(),
     }];
 
+    // D60: stable document-order element ids, assigned in start-tag order.
+    let mut next_id: usize = 0;
+
     for token in tokenize(html) {
         match token {
             Token::StartTag {
@@ -66,9 +72,11 @@ pub fn parse(html: &str) -> Document {
                         .children
                         .push(Node::Element(Element {
                             name,
+                            id: next_id,
                             attributes: attrs,
                             children: Vec::new(),
                         }));
+                    next_id += 1;
                     continue;
                 }
                 // A block-level start tag auto-closes an open <p>.
@@ -82,9 +90,11 @@ pub fn parse(html: &str) -> Document {
                 let child = stack[parent].children.len();
                 stack[parent].children.push(Node::Element(Element {
                     name: name.clone(),
+                    id: next_id,
                     attributes: attrs,
                     children: Vec::new(),
                 }));
+                next_id += 1;
                 stack.push(Frame {
                     name,
                     parent,
@@ -219,9 +229,31 @@ mod tests {
     fn element(name: &str, attributes: Vec<Attribute>, children: Vec<Node>) -> Node {
         Node::Element(Element {
             name: name.to_owned(),
+            // Stamped in document order by `stamped` (the hand-built
+            // expectations carry no id noise; the parser's ids are pinned
+            // by the dedicated id tests).
+            id: 0,
             attributes,
             children,
         })
+    }
+
+    /// Stamps document-order ids (0, 1, 2, …) over a hand-built expected
+    /// tree — the order `parse` assigns at start-tag time (D60).
+    fn stamped(mut nodes: Vec<Node>) -> Vec<Node> {
+        let mut next = 0;
+        stamp_ids_from(&mut nodes, &mut next);
+        nodes
+    }
+
+    fn stamp_ids_from(nodes: &mut [Node], next: &mut usize) {
+        for node in nodes {
+            if let Node::Element(element) = node {
+                element.id = *next;
+                *next += 1;
+                stamp_ids_from(&mut element.children, next);
+            }
+        }
     }
 
     fn text(s: &str) -> Node {
@@ -238,12 +270,12 @@ mod tests {
     #[test]
     fn should_build_nested_elements() {
         assert_eq!(
-            parse("<div><span>hi</span></div>").children,
-            vec![element(
+            parse("<div><span>hi</span></div").children,
+            stamped(vec![element(
                 "div",
                 Vec::new(),
                 vec![element("span", Vec::new(), vec![text("hi")],)],
-            )],
+            )]),
         );
     }
 
@@ -252,19 +284,19 @@ mod tests {
         // <br> appends an empty element without breaking the paragraph.
         assert_eq!(
             parse("<p>a<br>b</p>").children,
-            vec![element(
+            stamped(vec![element(
                 "p",
                 Vec::new(),
                 vec![text("a"), element("br", Vec::new(), Vec::new()), text("b")],
-            )],
+            )]),
         );
         // A void element never accumulates children, even with content after.
         assert_eq!(
             parse("<img src=x>after").children,
-            vec![
+            stamped(vec![
                 element("img", vec![attr("src", "x")], Vec::new()),
                 text("after"),
-            ],
+            ]),
         );
     }
 
@@ -273,27 +305,27 @@ mod tests {
         // Two <p> start tags produce two sibling paragraphs.
         assert_eq!(
             parse("<p>one<p>two").children,
-            vec![
+            stamped(vec![
                 element("p", Vec::new(), vec![text("one")]),
                 element("p", Vec::new(), vec![text("two")]),
-            ],
+            ]),
         );
         // A div also closes the open p.
         assert_eq!(
             parse("<p>a<div>b</div>").children,
-            vec![
+            stamped(vec![
                 element("p", Vec::new(), vec![text("a")]),
                 element("div", Vec::new(), vec![text("b")]),
-            ],
+            ]),
         );
         // Inline content does not close p.
         assert_eq!(
             parse("<p>a<em>b</em></p>").children,
-            vec![element(
+            stamped(vec![element(
                 "p",
                 Vec::new(),
                 vec![text("a"), element("em", Vec::new(), vec![text("b")])],
-            )],
+            )]),
         );
     }
 
@@ -302,7 +334,7 @@ mod tests {
         // </div> closes span and p implicitly (they were left open).
         assert_eq!(
             parse("<div><span><p>x</div>").children,
-            vec![element(
+            stamped(vec![element(
                 "div",
                 Vec::new(),
                 vec![element(
@@ -310,7 +342,7 @@ mod tests {
                     Vec::new(),
                     vec![element("p", Vec::new(), vec![text("x")])]
                 )],
-            )],
+            )]),
         );
     }
 
@@ -321,11 +353,11 @@ mod tests {
         // Void elements are never on the stack: </br> is ignored.
         assert_eq!(
             parse("<p>a<br></br>b</p>").children,
-            vec![element(
+            stamped(vec![element(
                 "p",
                 Vec::new(),
                 vec![text("a"), element("br", Vec::new(), Vec::new()), text("b")],
-            )],
+            )]),
         );
     }
 
@@ -334,12 +366,12 @@ mod tests {
         // <div/> keeps the element open (spec behavior; D32).
         assert_eq!(
             parse("<div/>x</div>").children,
-            vec![element("div", Vec::new(), vec![text("x")])],
+            stamped(vec![element("div", Vec::new(), vec![text("x")])]),
         );
         // Void elements are unaffected by the flag.
         assert_eq!(
             parse("<br/>").children,
-            vec![element("br", Vec::new(), Vec::new())]
+            stamped(vec![element("br", Vec::new(), Vec::new())])
         );
     }
 
@@ -347,11 +379,11 @@ mod tests {
     fn should_lowercase_element_and_attribute_names() {
         assert_eq!(
             parse("<DIV ID=x><SPAN>").children,
-            vec![element(
+            stamped(vec![element(
                 "div",
                 vec![attr("id", "x")],
                 vec![element("span", Vec::new(), Vec::new())],
-            )],
+            )]),
         );
     }
 
@@ -359,11 +391,11 @@ mod tests {
     fn should_drop_duplicate_attributes_first_wins() {
         assert_eq!(
             parse("<div a=\"1\" b=\"2\" a=\"3\">").children,
-            vec![element(
+            stamped(vec![element(
                 "div",
                 vec![attr("a", "1"), attr("b", "2")],
                 Vec::new()
-            )],
+            )]),
         );
     }
 
@@ -387,7 +419,7 @@ mod tests {
     fn should_place_nodes_inside_the_open_element() {
         assert_eq!(
             parse("<p><!-- c -->t</p>").children,
-            vec![element(
+            stamped(vec![element(
                 "p",
                 Vec::new(),
                 vec![
@@ -396,7 +428,7 @@ mod tests {
                     }),
                     text("t"),
                 ],
-            )],
+            )]),
         );
     }
 
@@ -405,11 +437,11 @@ mod tests {
         // <span> left open: finalized into div at EOF.
         assert_eq!(
             parse("<div><span>x").children,
-            vec![element(
+            stamped(vec![element(
                 "div",
                 Vec::new(),
                 vec![element("span", Vec::new(), vec![text("x")])],
-            )],
+            )]),
         );
     }
 
@@ -418,7 +450,7 @@ mod tests {
         // No text merging in v0 (recorded refinement).
         assert_eq!(
             parse("<p>a<!--x-->b</p>").children,
-            vec![element(
+            stamped(vec![element(
                 "p",
                 Vec::new(),
                 vec![
@@ -428,7 +460,7 @@ mod tests {
                     }),
                     text("b")
                 ],
-            )],
+            )]),
         );
     }
 
@@ -436,13 +468,53 @@ mod tests {
     fn should_parse_valueless_attributes_as_empty_values() {
         assert_eq!(
             parse("<input disabled>").children,
-            vec![element("input", vec![attr("disabled", "")], Vec::new())],
+            stamped(vec![element(
+                "input",
+                vec![attr("disabled", "")],
+                Vec::new()
+            )]),
         );
     }
 
     #[test]
     fn should_parse_an_empty_input_as_an_empty_document() {
         assert!(parse("").children.is_empty());
+    }
+
+    #[test]
+    fn should_assign_document_order_ids_at_start_tag_time() {
+        // D60 seam: every element carries a stable id, assigned by the tree
+        // builder in start-tag (document) order — the identity token layout
+        // (run identity) and hydration (the realm element map) agree on.
+        let doc = parse("<div><span></span><p></p></div>");
+        let div = doc.children[0].as_element().expect("div");
+        assert_eq!(div.id, 0);
+        let span = div.children[0].as_element().expect("span");
+        assert_eq!(span.id, 1);
+        let p = div.children[1].as_element().expect("p");
+        assert_eq!(p.id, 2);
+    }
+
+    #[test]
+    fn should_assign_ids_to_void_elements_in_start_order() {
+        // Void elements are created (not pushed) — they carry ids too.
+        let doc = parse("<p>a<br>b</p>");
+        let p = doc.children[0].as_element().expect("p");
+        assert_eq!(p.id, 0);
+        let br = p.children[1].as_element().expect("br");
+        assert_eq!(br.id, 1);
+    }
+
+    #[test]
+    fn should_assign_ids_across_implicit_closes_in_start_order() {
+        // Implicitly closed/reopened elements keep start-tag order ids.
+        let doc = parse("<div><p>a<p>b</div>");
+        let div = doc.children[0].as_element().expect("div");
+        assert_eq!(div.id, 0);
+        let first = div.children[0].as_element().expect("first p");
+        assert_eq!(first.id, 1);
+        let second = div.children[1].as_element().expect("second p");
+        assert_eq!(second.id, 2);
     }
 
     #[test]

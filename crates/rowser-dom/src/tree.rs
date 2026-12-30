@@ -68,6 +68,12 @@ pub struct Text {
 pub struct Element {
     /// The tag name, ASCII-lowercased by the parser.
     pub name: String,
+    /// The element's stable document-order id, assigned by the tree builder
+    /// at start-tag time (D60): the identity token the layout run identity
+    /// and the script-side hydration element map agree on. Unique within
+    /// one parse; hand-built documents assign ids by convention (tests use
+    /// 0 — ids only matter for parsed trees).
+    pub id: usize,
     /// Attributes in source order; duplicate names are dropped by the tree
     /// builder (first occurrence wins).
     pub attributes: Vec<Attribute>,
@@ -121,6 +127,7 @@ mod tests {
     fn should_expose_element_children_and_attributes() {
         let element = Element {
             name: "div".to_owned(),
+            id: 0,
             attributes: vec![Attribute {
                 name: "id".to_owned(),
                 value: "main".to_owned(),
@@ -138,6 +145,7 @@ mod tests {
     fn should_concatenate_only_text_children_in_text_content() {
         let element = Element {
             name: "p".to_owned(),
+            id: 0,
             attributes: Vec::new(),
             children: vec![
                 Node::Text(Text {
@@ -158,6 +166,7 @@ mod tests {
     fn should_borrow_element_variants_only() {
         let element = Element {
             name: "span".to_owned(),
+            id: 0,
             attributes: Vec::new(),
             children: Vec::new(),
         };
