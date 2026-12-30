@@ -82,7 +82,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > dark ink, text wrap ink, span highlight, heading scale — the suite
 > reaches the ~100-site target at one hundred fixtures), while the
 > `scripts/verify.sh`
-> Rust gate is green. This repository holds
+> Rust gate is green. The agent control surface is recorded as
+> decision D49 (leg 41) — an MCP server plus a WebDriver-compatible
+> automation endpoint as a thin control plane over the shell/devtools
+> APIs (human-approved P1 scope); implementation lands after the
+> browser shell exists. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
