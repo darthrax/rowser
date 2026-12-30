@@ -402,6 +402,68 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   two 24 px btn rows + padding 8) with the two 64x16 #78909c btns
 ///   at (12, 28/52) — bar padding 8 + btn margin 4 — and the white doc
 ///   gap (bar mb 10) below.
+///
+/// Batch 10 (leg 38) common-web interaction and state shapes — the same
+/// discipline (measure before derive, unmapped text inside painted
+/// regions, every candidate region pre-verified pixel-exact by the
+/// Check-semantics verification script before encoding: 61/61 in one
+/// cycle). New measurement notes join the record: the value-less
+/// checkbox's "on " placeholder carries a 14.4 px pen advance (o 4.8 +
+/// n 4.8 + space 4.8), so a checklist label's "ABC" ink starts at pen
+/// 14.4 and the D43 16 px box overlaps the label's first pixel column
+/// — the batch-7 fact, now pinned with the label Ink region right of
+/// the box (x 16+); the glyph core over the darkest band yet stays
+/// pinnable (glossary's dt "ABC" core Pixel black over #37474f — the
+/// batch-5/8/9 fact on a fifth surface; the AA fringe blends with the
+/// band at 44,56,63 / 52,68,75, so the band Rects stay right of the
+/// ink); dt/dd glossary pairs lay out as stacked blocks (a dt band
+/// paints padding 4 + line 16 + padding 4 = 24 tall; a dd line carries
+/// only unmapped text — white); alternating zebra rows paint only the
+/// odd band (the even row's unmapped text paints nothing — white);
+/// the border-box rule repeats on three more panel surfaces
+/// (author-bio 320+20+2, cta-panel 400+24+2, empty-state 300+32+2);
+/// the empty fixed-size band convention repeats (load-more rows
+/// 640x24 and the 120x20 more band; author-bio's 40x40 avatar and
+/// 8 px role band; empty-state's 32x32 icon); the stacked-block gap
+/// rule repeats (load-more row gaps 6 = mb 6; avatar gap 8 = mb 8;
+/// icon gap 10 = mb 10).
+///
+/// - `author-bio`: the bordered byline panel (342x116 at (0, 0) — 320
+///   px content + 20 px padding + 2 px border) with the 40x40 #90a4ae
+///   avatar band at (11, 11), the mapped h3 "ABC" ink at the content
+///   pen (11, 59), the 320x8 #eceff1 role band at (11, 75), and the
+///   white mb gaps (avatar mb 8; role mb 6 then the unmapped bio
+///   line).
+/// - `media-object`: the 160x90 #b0bec5 thumb band at (0, 0) over the
+///   white mb-8 gap, the mapped h2 "ABC" ink at (0, 98), and the two
+///   unmapped paragraph lines (white) — the stacked thumbnail shape
+///   (no flex in v0, the batch-1 sidebar fact).
+/// - `cta-panel`: the #1a73e8-bordered panel (426x74 at (0, 0)) with
+///   the mapped h2 "ABC" ink at the content pen (13, 13), the white p1
+///   line right of the ink, and the mapped button "ABC" ink at (13,
+///   45) — a button's value text blits like any control run (D41).
+/// - `load-more-list`: three full-width 640x24 #eceff1 rows at y
+///   16/46/76 (mb 6 gaps) over the mapped h1 ink, and the 120x20
+///   #1a73e8 more band at (0, 106) — the feed tail shape.
+/// - `glossary`: three full-width 640x24 #37474f dt bands at y
+///   0/48/96 (padding 4 + line + padding 4) each carrying the mapped
+///   "ABC" ink at pen 4 with the core Pixel black over the dark band
+///   (the fifth dark-surface fact), separated by the white dd lines
+///   (unmapped text, padding-only blocks).
+/// - `empty-state`: the #bdbdbd-bordered panel (334x124 at (0, 0))
+///   with the 32x32 #e0e0e0 icon band at (17, 17), the white mb-10
+///   gap, and the mapped h2 "ABC" ink at the content pen (17, 59).
+/// - `checklist`: three 16x16 D43 checkbox boxes at (0, 0/16/32) —
+///   the two checked boxes pinned by the top/bottom border Pixels and
+///   the (8, 8)/(8, 24) check-mark Pixels, the unchecked box by the
+///   left border Pixel and the uniform white interior Rect (no mark;
+///   the region stops at x 13, clear of the label's AA fringe at x
+///   14) — with the mapped label "ABC" ink right of the box at x 16
+///   (the "on " 14.4 px pen; the box overlaps the label's first
+///   pixel column, the batch-7 fact).
+/// - `zebra-rows`: four 640x28 rows (padding 6 + line + padding 6) —
+///   the odd #f5f5f5 bands at y 0/56 pinned, the even rows white
+///   (unmapped text paints nothing), over the white tail.
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -3986,6 +4048,404 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: [255, 255, 255],
             }, // doc gap (bar mb 10) + unmapped doc line + tail
         ],
+        "author-bio" => &[
+            Check::Ink {
+                x: 11,
+                y: 59,
+                width: 25,
+                height: 12,
+            }, // h3 ABC ink at the content pen
+            Check::Pixel {
+                x: 14,
+                y: 64,
+                rgb: [0, 0, 0],
+            }, // glyph core
+            Check::Rect {
+                x: 11,
+                y: 11,
+                width: 40,
+                height: 40,
+                rgb: [144, 164, 174],
+            }, // avatar band (#90a4ae)
+            Check::Rect {
+                x: 11,
+                y: 51,
+                width: 320,
+                height: 8,
+                rgb: [255, 255, 255],
+            }, // avatar mb-8 gap (white)
+            Check::Rect {
+                x: 11,
+                y: 75,
+                width: 320,
+                height: 8,
+                rgb: [236, 239, 241],
+            }, // role band (#eceff1)
+            Check::Pixel {
+                x: 100,
+                y: 0,
+                rgb: [207, 216, 220],
+            }, // panel top border
+            Check::Pixel {
+                x: 0,
+                y: 50,
+                rgb: [207, 216, 220],
+            }, // panel left border
+            Check::Pixel {
+                x: 100,
+                y: 115,
+                rgb: [207, 216, 220],
+            }, // panel bottom border
+            Check::Rect {
+                x: 0,
+                y: 116,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "media-object" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 160,
+                height: 90,
+                rgb: [176, 190, 197],
+            }, // thumb band (#b0bec5)
+            Check::Rect {
+                x: 0,
+                y: 90,
+                width: 640,
+                height: 8,
+                rgb: [255, 255, 255],
+            }, // thumb mb-8 gap
+            Check::Ink {
+                x: 0,
+                y: 98,
+                width: 25,
+                height: 12,
+            }, // h2 ABC ink
+            Check::Pixel {
+                x: 2,
+                y: 100,
+                rgb: [0, 0, 0],
+            }, // glyph core
+            Check::Rect {
+                x: 0,
+                y: 114,
+                width: 640,
+                height: 16,
+                rgb: [255, 255, 255],
+            }, // p1 line (unmapped, no paint)
+            Check::Rect {
+                x: 0,
+                y: 130,
+                width: 640,
+                height: 16,
+                rgb: [255, 255, 255],
+            }, // p2 line
+            Check::Rect {
+                x: 0,
+                y: 146,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "cta-panel" => &[
+            Check::Ink {
+                x: 13,
+                y: 13,
+                width: 25,
+                height: 12,
+            }, // h2 ABC ink at the content pen
+            Check::Pixel {
+                x: 16,
+                y: 18,
+                rgb: [0, 0, 0],
+            }, // h2 glyph core
+            Check::Rect {
+                x: 200,
+                y: 30,
+                width: 200,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // p1 line right of the ink
+            Check::Ink {
+                x: 13,
+                y: 45,
+                width: 25,
+                height: 12,
+            }, // button ABC ink
+            Check::Pixel {
+                x: 16,
+                y: 50,
+                rgb: [0, 0, 0],
+            }, // button glyph core
+            Check::Pixel {
+                x: 0,
+                y: 30,
+                rgb: [26, 115, 232],
+            }, // panel left border (#1a73e8)
+            Check::Pixel {
+                x: 100,
+                y: 73,
+                rgb: [26, 115, 232],
+            }, // panel bottom border
+            Check::Rect {
+                x: 0,
+                y: 74,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "load-more-list" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // row 1 (#eceff1)
+            Check::Rect {
+                x: 0,
+                y: 40,
+                width: 640,
+                height: 6,
+                rgb: [255, 255, 255],
+            }, // row 1 mb-6 gap
+            Check::Rect {
+                x: 0,
+                y: 46,
+                width: 640,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // row 2
+            Check::Rect {
+                x: 0,
+                y: 76,
+                width: 640,
+                height: 24,
+                rgb: [236, 239, 241],
+            }, // row 3
+            Check::Rect {
+                x: 0,
+                y: 100,
+                width: 640,
+                height: 6,
+                rgb: [255, 255, 255],
+            }, // row 3 mb-6 gap
+            Check::Rect {
+                x: 0,
+                y: 106,
+                width: 120,
+                height: 20,
+                rgb: [26, 115, 232],
+            }, // more band (#1a73e8)
+            Check::Rect {
+                x: 0,
+                y: 126,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "glossary" => &[
+            Check::Ink {
+                x: 4,
+                y: 4,
+                width: 25,
+                height: 12,
+            }, // dt1 ABC ink over the dark band
+            Check::Pixel {
+                x: 6,
+                y: 8,
+                rgb: [0, 0, 0],
+            }, // glyph core over #37474f
+            Check::Rect {
+                x: 100,
+                y: 0,
+                width: 540,
+                height: 24,
+                rgb: [55, 71, 79],
+            }, // dt1 band right of the ink
+            Check::Rect {
+                x: 0,
+                y: 24,
+                width: 640,
+                height: 24,
+                rgb: [255, 255, 255],
+            }, // dd1 line (unmapped)
+            Check::Rect {
+                x: 100,
+                y: 48,
+                width: 540,
+                height: 24,
+                rgb: [55, 71, 79],
+            }, // dt2 band
+            Check::Rect {
+                x: 100,
+                y: 96,
+                width: 540,
+                height: 24,
+                rgb: [55, 71, 79],
+            }, // dt3 band
+            Check::Rect {
+                x: 0,
+                y: 120,
+                width: 640,
+                height: 24,
+                rgb: [255, 255, 255],
+            }, // dd3 line
+            Check::Rect {
+                x: 0,
+                y: 144,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "empty-state" => &[
+            Check::Rect {
+                x: 17,
+                y: 17,
+                width: 32,
+                height: 32,
+                rgb: [224, 224, 224],
+            }, // icon band (#e0e0e0)
+            Check::Rect {
+                x: 17,
+                y: 49,
+                width: 300,
+                height: 10,
+                rgb: [255, 255, 255],
+            }, // icon mb-10 gap
+            Check::Ink {
+                x: 17,
+                y: 59,
+                width: 25,
+                height: 12,
+            }, // h2 ABC ink at the content pen
+            Check::Pixel {
+                x: 20,
+                y: 64,
+                rgb: [0, 0, 0],
+            }, // glyph core
+            Check::Pixel {
+                x: 0,
+                y: 50,
+                rgb: [189, 189, 189],
+            }, // panel left border (#bdbdbd)
+            Check::Pixel {
+                x: 100,
+                y: 123,
+                rgb: [189, 189, 189],
+            }, // panel bottom border
+            Check::Rect {
+                x: 0,
+                y: 124,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "checklist" => &[
+            Check::Pixel {
+                x: 8,
+                y: 0,
+                rgb: [0, 0, 0],
+            }, // box 1 top border
+            Check::Pixel {
+                x: 8,
+                y: 8,
+                rgb: [0, 0, 0],
+            }, // box 1 checked mark
+            Check::Pixel {
+                x: 8,
+                y: 15,
+                rgb: [0, 0, 0],
+            }, // box 1 bottom border
+            Check::Ink {
+                x: 16,
+                y: 0,
+                width: 24,
+                height: 12,
+            }, // label 1 ABC ink (right of the box)
+            Check::Pixel {
+                x: 8,
+                y: 24,
+                rgb: [0, 0, 0],
+            }, // box 2 checked mark
+            Check::Pixel {
+                x: 0,
+                y: 40,
+                rgb: [0, 0, 0],
+            }, // box 3 left border (unchecked)
+            Check::Rect {
+                x: 1,
+                y: 33,
+                width: 13,
+                height: 14,
+                rgb: [255, 255, 255],
+            }, // box 3 interior (no mark; clear of the fringe at x 14)
+            Check::Ink {
+                x: 16,
+                y: 32,
+                width: 24,
+                height: 12,
+            }, // label 3 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 48,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "zebra-rows" => &[
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 28,
+                rgb: [245, 245, 245],
+            }, // odd row 1 (#f5f5f5)
+            Check::Rect {
+                x: 0,
+                y: 28,
+                width: 640,
+                height: 28,
+                rgb: [255, 255, 255],
+            }, // even row 1 (no paint)
+            Check::Rect {
+                x: 0,
+                y: 56,
+                width: 640,
+                height: 28,
+                rgb: [245, 245, 245],
+            }, // odd row 2
+            Check::Rect {
+                x: 0,
+                y: 84,
+                width: 640,
+                height: 28,
+                rgb: [255, 255, 255],
+            }, // even row 2
+            Check::Rect {
+                x: 0,
+                y: 112,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
         _ => &[],
     }
 }
@@ -4374,6 +4834,7 @@ mod tests {
         for id in [
             "address-block",
             "article",
+            "author-bio",
             "avatar-list",
             "badge-row",
             "banner",
@@ -4387,16 +4848,19 @@ mod tests {
             "cart-summary",
             "chart-bars",
             "chat-thread",
+            "checklist",
             "code-block",
             "code-diff",
             "comment-form",
             "contact-block",
             "cookie-banner",
+            "cta-panel",
             "details-summary",
             "dialog-box",
             "divider",
             "empty",
             "empty-controls",
+            "empty-state",
             "error-404",
             "faq",
             "fieldset-box",
@@ -4406,6 +4870,7 @@ mod tests {
             "footer",
             "footer-nav",
             "form",
+            "glossary",
             "hero",
             "hero-badge",
             "hgroup-header",
@@ -4417,8 +4882,10 @@ mod tests {
             "links",
             "list-group",
             "lists",
+            "load-more-list",
             "loading-skeleton",
             "login-form",
+            "media-object",
             "nav-menu",
             "nested",
             "newsletter-form",
@@ -4455,6 +4922,7 @@ mod tests {
             "toolbar",
             "typography",
             "video-player",
+            "zebra-rows",
         ] {
             assert!(
                 !checks_for(id).is_empty(),
