@@ -71,8 +71,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > calendar week, chart bars, file list, kanban column, release notes,
 > sitemap, table of contents, toolbar; leg 38 adds batch 10 — eight
 > interaction and state shapes: author bio, media object, CTA panel,
-> load-more list, glossary, empty state, checklist, zebra rows —
-> ninety-one fixtures), while the
+> load-more list, glossary, empty state, checklist, zebra rows; leg 39
+> adds batch 11 — nine structural and adjacency shapes: nested panel,
+> empty panel, padded percent, button pair, password input, footer
+> dark ink, text wrap ink, span highlight, heading scale — the suite
+> reaches the ~100-site target at one hundred fixtures), while the
 > `scripts/verify.sh`
 > Rust gate is green. This repository holds
 > the plan, the locked decisions, the
