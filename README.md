@@ -54,7 +54,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > D46 — a 1 px bar over the caret's line content area; caret-only moves
 > re-present without re-layout), and a focused `<select>` steps its
 > selection with the arrow keys (leg 34 D47 — clamped at the ends, no
-> wrap; the selection survives edit re-layouts), and the
+> wrap; the selection survives edit re-layouts), and a window resize
+> re-lays a real content page out at the new surface width and
+> re-rasterizes at the new canvas (leg 40 D48 — viewport-width-dependent
+> geometry follows the window; the scroll offset re-clamps to the
+> re-laid-out content; the placeholder keeps its fixed sample raster),
+> and the
 > `rowser-smoke` fixture suite grows toward the ~100-site parity target
 > (legs 26–29 D44 — batches 1–4 add thirty-two common-web-shape
 > fixtures, each pinned by measured content checks; leg 30 adds the
