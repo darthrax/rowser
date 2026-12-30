@@ -15,7 +15,7 @@
 use boa_engine::{Context, JsError, JsValue, Source};
 use std::fmt;
 
-use crate::timers;
+use crate::{events, timers};
 
 /// A persistent JavaScript evaluation realm behind the typed seam (D55).
 ///
@@ -33,10 +33,12 @@ pub struct JsEngine {
 
 impl JsEngine {
     /// Builds the engine with the vendored engine's default realm (builtins,
-    /// globals), plus the event-loop surface the shell drives: the timer
-    /// globals `setTimeout`/`clearTimeout` over a hidden realm store, and the
-    /// host-driven virtual clock (D56). Fail-closed: a construction failure
-    /// is a [`ScriptError::Engine`], never a panic.
+    /// globals), plus the surfaces the shell drives: the timer globals
+    /// `setTimeout`/`clearTimeout` over a hidden realm store and the
+    /// host-driven virtual clock (D56), and the event-model globals
+    /// `Event`/`CustomEvent`/`addEventListener`/`removeEventListener`/
+    /// `dispatchEvent` over per-target listener stores (D57). Fail-closed: a
+    /// construction failure is a [`ScriptError::Engine`], never a panic.
     ///
     /// # Examples
     ///
@@ -50,6 +52,7 @@ impl JsEngine {
             .build()
             .map_err(|error| ScriptError::Engine(error.to_string()))?;
         timers::install(&mut context)?;
+        events::install(&mut context)?;
         Ok(Self { context })
     }
 

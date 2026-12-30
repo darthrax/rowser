@@ -5,13 +5,16 @@
 //! DOM bridge are our code. Phase 3 lands the seam in slices — this module is the
 //! first: pure ECMAScript evaluation behind a typed, fail-closed boundary
 //! ([`JsEngine`], D55), then the event-loop surface (promise-job flushing and the
-//! `setTimeout`/`clearTimeout` timer queue over a host-driven virtual clock, D56).
+//! `setTimeout`/`clearTimeout` timer queue over a host-driven virtual clock, D56),
+//! then the event model (`Event`/`CustomEvent` + `addEventListener`/
+//! `removeEventListener`/`dispatchEvent` over per-target listener stores, D57).
 //! DOM bridging and `fetch`/XHR ride later slices; the engine type never leaks past
 //! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
 mod engine;
+mod events;
 mod timers;
 
 pub use engine::{JsEngine, ScriptError, ScriptValue};
