@@ -86,6 +86,37 @@ impl Navigation {
         self.client.jar()
     }
 
+    /// The net client the surface rides (leg 67, D75 — the fetch glue):
+    /// the windowed tick's drain step drives page `fetch` requests through
+    /// it, so the cookie jar and the redirect policy ride unchanged
+    /// (D65/D66). The client's lifetime stays the surface's (the D68
+    /// posture) — callers borrow, never replace.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use rowser_net::{Connector, NetError, Request, Url};
+    /// use rowser_shell::Navigation;
+    ///
+    /// struct StaticConnector;
+    /// impl Connector for StaticConnector {
+    ///     fn exchange(&self, _request: &Request) -> Result<Vec<u8>, NetError> {
+    ///         Ok(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nAB".to_vec())
+    ///     }
+    /// }
+    ///
+    /// let mut navigation = Navigation::new(Arc::new(StaticConnector));
+    /// let response = navigation
+    ///     .client_mut()
+    ///     .fetch(&Request::get(Url::parse("http://example.test/").unwrap()), 0)
+    ///     .unwrap();
+    /// assert_eq!(response.status, 200);
+    /// ```
+    #[must_use]
+    pub fn client_mut(&mut self) -> &mut Client {
+        &mut self.client
+    }
+
     /// Fetches `url` as a GET document and decodes the body as UTF-8.
     ///
     /// Cookies and redirects ride the client unchanged (D65/D66); the

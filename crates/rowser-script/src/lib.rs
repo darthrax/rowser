@@ -19,7 +19,10 @@
 //! event trio (`document` as a first-class event target — document
 //! delegation over the D61 propagation path, D63), then inline script
 //! execution (the page-load script pass over the source tree — report-and-
-//! continue, D73). `fetch`/XHR ride later slices; the engine type never
+//! continue, D73), then the event-loop tick (the windowed path drives the
+//! realm's loop — D74), then the fetch glue (the `fetch` global over a
+//! hidden fetch queue + the typed drain/settle seam, D75). XHR rides a
+//! later slice over the same queue; the engine type never
 //! leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
@@ -27,9 +30,11 @@
 mod dom;
 mod engine;
 mod events;
+mod fetch;
 mod hydration;
 mod query;
 mod scripts;
 mod timers;
 
 pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
+pub use fetch::{FetchOutcome, PendingFetch};

@@ -1,0 +1,941 @@
+//! The fetch glue v0: the `fetch` global over a hidden fetch queue and the
+//! typed drain/settle seam the windowed tick bridges to `Client::fetch`
+//! (docs/decisions.md D75, leg 67).
+//!
+//! The seam's shape follows the D56/D57/D58 hidden-store discipline: `fetch`
+//! is a non-constructible global over a hidden fetch store (nextId/entries),
+//! a call queues a typed request (url/method/body) next to the promise's
+//! resolve/reject functions, and the host drains the queue — the windowed
+//! tick takes the pending requests, rides the net stack's synchronous
+//! `Client::fetch` (the D65/D66 policy: cookies, redirects), and settles
+//! each promise through [`JsEngine::settle_fetch`]. `Client::fetch` is
+//! synchronous while Boa promises are async: the queue + settle seam is the
+//! bridge — the fetch shape is async (a promise), the transport is sync, and
+//! the event loop (D56 + the D74 tick) drives both.
+//!
+//! Every failure stays fail-closed on the [`ScriptError`](crate::ScriptError)
+//! taxonomy — nothing panics, and no vendored-engine type crosses this
+//! crate's API. The recorded v0 refinements live in D75.
+
+use boa_engine::{
+    Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    object::{FunctionObjectBuilder, ObjectInitializer, builtins::JsPromise},
+    property::{Attribute, PropertyKey},
+};
+
+use crate::dom::type_error;
+use crate::engine::{JsEngine, ScriptError, classify};
+
+/// Maps a vendored-engine failure onto the seam taxonomy (the D56/D73
+/// call-site posture — every binding owns every error it maps).
+fn seam_error(error: JsError) -> ScriptError {
+    classify(&error)
+}
+
+/// The hidden global property carrying the fetch store (nextId/entries).
+/// Page script could inspect or tamper with it — the v0 realm has no
+/// isolation beyond the seam (the D56 recorded class).
+const STORE_PROPERTY: &str = "__rowser_script_fetch_store";
+
+/// The hidden property on a settled response object carrying its body
+/// string (what [`text`](response_text_shim) resolves with).
+const RESPONSE_BODY_PROPERTY: &str = "__rowser_script_fetch_response_body";
+
+/// Installs the fetch store and the `fetch` global into a fresh realm.
+/// Called from [`JsEngine::new`](crate::JsEngine::new); fail-closed — a
+/// construction failure is a [`ScriptError::Engine`].
+pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
+    let entries = ObjectInitializer::new(context).build();
+    let store = ObjectInitializer::new(context)
+        .property(JsString::from("nextId"), 1u32, Attribute::all())
+        .property(JsString::from("entries"), entries, Attribute::all())
+        .build();
+    context
+        .global_object()
+        .set(JsString::from(STORE_PROPERTY), store, true, context)
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    context
+        .register_global_builtin_callable(
+            JsString::from("fetch"),
+            1,
+            NativeFunction::from_fn_ptr(fetch_shim),
+        )
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    Ok(())
+}
+
+/// One queued fetch request as typed seam data (D75): the host drains the
+/// queue, rides the net stack, and settles the request's promise. The
+/// callbacks never cross the seam — `settle_fetch` resolves them inside the
+/// realm by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFetch {
+    /// The queue id (registration order, from the store's `nextId`).
+    pub id: u32,
+    /// The request URL, verbatim as the page passed it (the v0 gate admits
+    /// absolute `http:`/`https:` URLs case-insensitively; the host parses
+    /// the rest — a parse failure settles the fetch as a network error).
+    pub url: String,
+    /// The method token as given (default `GET`; the v0 token gate admits
+    /// HTTP token characters only — the request-injection class).
+    pub method: String,
+    /// The request body bytes (empty for the default; the v0 init admits
+    /// string bodies only).
+    pub body: Vec<u8>,
+}
+
+/// The outcome of one fetch attempt (D75): the host settles each queued
+/// request with either a response (status/final URL/body — the net stack's
+/// redirect chain already followed) or a network error (the rendered net
+/// stack failure — the promise rejects with a realm `Error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchOutcome {
+    /// The response half: the status code, the final URL after redirects,
+    /// and the complete body bytes (the v0 seam decodes them lossily to
+    /// UTF-8 for `text()` — encoding sniffing is recorded).
+    Response {
+        /// The status code, reported verbatim.
+        status: u16,
+        /// The final URL after the redirect chain.
+        url: String,
+        /// The complete response body.
+        body: Vec<u8>,
+    },
+    /// The network-error half: the rendered failure message the promise
+    /// rejects with (the transport/codec/URL class — the D66 taxonomy
+    /// rides through as a string; the typed variants stay host-side).
+    NetworkError {
+        /// The rendered failure message.
+        message: String,
+    },
+}
+
+impl JsEngine {
+    /// The queued fetch requests in registration order (D75) — the host
+    /// drain's snapshot. The read is a **snapshot, not a take**: entries
+    /// stay queued until [`settle_fetch`](JsEngine::settle_fetch) consumes
+    /// them. Malformed entries (a non-object value, an unreadable field)
+    /// are skipped rather than reported — the D56 skip posture (the store
+    /// is host-written and page-tampering is a recorded refinement); a
+    /// malformed store fails closed (the D56 class).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::JsEngine;
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .evaluate("fetch('http://example.com/api');")
+    ///     .expect("valid source");
+    /// let pending = engine.pending_fetches().expect("the scan resolves");
+    /// assert_eq!(pending.len(), 1);
+    /// assert_eq!(pending[0].url, "http://example.com/api");
+    /// assert_eq!(pending[0].method, "GET");
+    /// ```
+    pub fn pending_fetches(&mut self) -> Result<Vec<PendingFetch>, ScriptError> {
+        let context = &mut self.context;
+        let store = fetch_store(context).map_err(seam_error)?;
+        let entries = fetch_entries(&store, context).map_err(seam_error)?;
+        let mut read = Vec::new();
+        for key in entries.own_property_keys(context).map_err(seam_error)? {
+            let id = match &key {
+                PropertyKey::Index(index) => index.get(),
+                PropertyKey::String(text) => match text.to_std_string_lossy().parse::<u32>() {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                },
+                PropertyKey::Symbol(_) => continue,
+            };
+            let entry = match entries
+                .get(JsString::from(id.to_string()), context)
+                .map_err(seam_error)?
+                .as_object()
+            {
+                Some(entry) => entry,
+                None => continue,
+            };
+            // A malformed field skips the entry (the D56 scan posture).
+            let (Some(url), Some(method), Some(body)) = (
+                string_field(&entry, "url", context).map_err(seam_error)?,
+                string_field(&entry, "method", context).map_err(seam_error)?,
+                string_field(&entry, "body", context).map_err(seam_error)?,
+            ) else {
+                continue;
+            };
+            read.push(PendingFetch {
+                id,
+                url,
+                method,
+                body: body.into_bytes(),
+            });
+        }
+        // Registration order: the store's keys are numeric strings, which
+        // surface in ascending index order — sort explicitly so the drain
+        // order stays deterministic regardless of the key shape.
+        read.sort_by_key(|fetch| fetch.id);
+        Ok(read)
+    }
+
+    /// Settles one queued fetch (D75): consumes the entry and resolves its
+    /// promise with the response object (status/ok/url + `text()`) or
+    /// rejects it with a realm `Error` carrying the network-error message.
+    /// The promise jobs the settle enqueues ride the caller's
+    /// [`run_jobs`](JsEngine::run_jobs) checkpoint (the event-loop order —
+    /// the D74 tick drains them after the settle pass).
+    ///
+    /// Fail-closed: an id the queue does not carry (never queued, or
+    /// already settled) is a [`ScriptError::Engine`] — the entry is
+    /// consumed **before** the callback runs (the D56 timer posture: a
+    /// settling failure spends the entry like a browser's task).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::{FetchOutcome, JsEngine, ScriptValue};
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .evaluate(
+    ///         "fetch('http://example.com/api').then(function (r) { \
+    ///          window.__status = r.status; });",
+    ///     )
+    ///     .expect("valid source");
+    /// let pending = engine.pending_fetches().expect("the scan resolves");
+    /// engine
+    ///     .settle_fetch(
+    ///         pending[0].id,
+    ///         FetchOutcome::Response {
+    ///             status: 200,
+    ///             url: "http://example.com/api".to_owned(),
+    ///             body: b"hi".to_vec(),
+    ///         },
+    ///     )
+    ///     .expect("the settle resolves");
+    /// engine.run_jobs().expect("the jobs flush");
+    /// assert_eq!(
+    ///     engine.evaluate("window.__status").expect("valid source"),
+    ///     ScriptValue::Number(200.0),
+    /// );
+    /// ```
+    pub fn settle_fetch(&mut self, id: u32, outcome: FetchOutcome) -> Result<(), ScriptError> {
+        let context = &mut self.context;
+        let store = fetch_store(context).map_err(seam_error)?;
+        let entries = fetch_entries(&store, context).map_err(seam_error)?;
+        let key = JsString::from(id.to_string());
+        let entry = match entries
+            .get(key.clone(), context)
+            .map_err(seam_error)?
+            .as_object()
+        {
+            Some(entry) => entry,
+            None => {
+                return Err(ScriptError::Engine(format!(
+                    "no pending fetch with id {id}"
+                )));
+            }
+        };
+        // Consume before settling (the D56 timer posture).
+        entries
+            .delete_property_or_throw(key, context)
+            .map_err(seam_error)?;
+        match outcome {
+            FetchOutcome::Response { status, url, body } => {
+                let response =
+                    build_response_object(context, status, &url, &body).map_err(seam_error)?;
+                let resolve = entry
+                    .get(JsString::from("resolve"), context)
+                    .map_err(seam_error)?;
+                let resolve = resolve
+                    .as_callable()
+                    .ok_or_else(|| {
+                        JsError::from_native(
+                            boa_engine::JsNativeError::typ()
+                                .with_message("a queued fetch's resolve is no longer callable"),
+                        )
+                    })
+                    .map_err(seam_error)?;
+                resolve
+                    .call(&JsValue::undefined(), &[response.into()], context)
+                    .map_err(seam_error)?;
+            }
+            FetchOutcome::NetworkError { message } => {
+                let error = build_error_object(context, &message).map_err(seam_error)?;
+                let reject = entry
+                    .get(JsString::from("reject"), context)
+                    .map_err(seam_error)?;
+                let reject = reject
+                    .as_callable()
+                    .ok_or_else(|| {
+                        JsError::from_native(
+                            boa_engine::JsNativeError::typ()
+                                .with_message("a queued fetch's reject is no longer callable"),
+                        )
+                    })
+                    .map_err(seam_error)?;
+                reject
+                    .call(&JsValue::undefined(), &[error.into()], context)
+                    .map_err(seam_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `fetch(url[, init])` global (D75): gates the URL (a string, an
+/// absolute `http:`/`https:` URL — the ASCII case-insensitive prefix check;
+/// the v0 absolute-only posture) and the init dict (`method` a valid HTTP
+/// token, `body` a string), queues the typed request next to the promise's
+/// resolve/reject functions, and returns the promise. Fail-closed: every
+/// gate failure is a native `TypeError` (the browser shape).
+fn fetch_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let url = require_url_string(args.get_or_undefined(0).clone())?;
+    let (method, body) = read_init(args.get_or_undefined(1).clone(), context)?;
+
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let store = fetch_store(context)?;
+    let next_id = read_next_id(&store, context)?;
+    let entry = ObjectInitializer::new(context)
+        .property(
+            JsString::from("url"),
+            JsValue::from(JsString::from(url)),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("method"),
+            JsValue::from(JsString::from(method)),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("body"),
+            JsValue::from(JsString::from(body)),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("resolve"),
+            JsValue::from(resolvers.resolve),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("reject"),
+            JsValue::from(resolvers.reject),
+            Attribute::all(),
+        )
+        .build();
+    let id = next_id;
+    let incremented = id.checked_add(1).ok_or_else(|| {
+        JsError::from_native(
+            boa_engine::JsNativeError::typ().with_message("the fetch id space is exhausted"),
+        )
+    })?;
+    let entries = fetch_entries(&store, context)?;
+    entries.set(JsString::from(id.to_string()), entry, true, context)?;
+    store.set(
+        JsString::from("nextId"),
+        JsValue::from(incremented),
+        true,
+        context,
+    )?;
+    Ok(promise.into())
+}
+
+/// The `response.text()` method: resolves with the response's body string
+/// (the hidden body property — the settle wrote it). Fail-closed on a
+/// foreign `this` or a malformed body (the D58/D56 class).
+fn response_text_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error("Response.text must be called on a response"))?;
+    let body = object.get(JsString::from(RESPONSE_BODY_PROPERTY), context)?;
+    if !body.is_string() {
+        return Err(type_error("the response body is malformed"));
+    }
+    let promise = JsPromise::resolve(body, context)?;
+    Ok(promise.into())
+}
+
+/// The URL gate: a string value whose ASCII case-insensitive prefix is
+/// `http://` or `https://` (the v0 absolute-only posture — relative URLs
+/// and other schemes are `TypeError` shapes, the browser shape for an
+/// unsupported URL). The string rides verbatim; the host parses it.
+fn require_url_string(value: JsValue) -> JsResult<String> {
+    if !value.is_string() {
+        return Err(type_error("fetch expects a URL string"));
+    }
+    let url = value
+        .as_string()
+        .map(|text| text.to_std_string_lossy())
+        .unwrap_or_default();
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(type_error("fetch expects an absolute http(s) URL"));
+    }
+    Ok(url)
+}
+
+/// The init gate (D75 v0 subset): `undefined`/`null` default to
+/// (`GET`, empty body); an object reads `method` (a valid HTTP token
+/// string, default `GET`) and `body` (a string, default empty). Every
+/// other shape is a `TypeError` — including a method token carrying
+/// whitespace/CRLF (the request-injection class never rides the wire).
+fn read_init(value: JsValue, context: &mut Context) -> JsResult<(String, String)> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(("GET".to_owned(), String::new()));
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| type_error("the fetch init must be an object"))?;
+    let method = match object.get(JsString::from("method"), context)? {
+        method if method.is_undefined() => "GET".to_owned(),
+        method if method.is_string() => {
+            let token = method
+                .as_string()
+                .map(|text| text.to_std_string_lossy())
+                .unwrap_or_default();
+            if !is_method_token(&token) {
+                return Err(type_error("the fetch method token is invalid"));
+            }
+            token
+        }
+        _ => return Err(type_error("the fetch init method must be a string")),
+    };
+    let body = match object.get(JsString::from("body"), context)? {
+        body if body.is_undefined() || body.is_null() => String::new(),
+        body if body.is_string() => body
+            .as_string()
+            .map(|text| text.to_std_string_lossy())
+            .unwrap_or_default(),
+        _ => return Err(type_error("the fetch init body must be a string")),
+    };
+    Ok((method, body))
+}
+
+/// The HTTP token gate (RFC 9110 `tchar`): a non-empty token of token
+/// characters only — the method never carries separators or control
+/// characters onto the wire.
+fn is_method_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '!' | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '*'
+                        | '+'
+                        | '-'
+                        | '.'
+                        | '^'
+                        | '_'
+                        | '`'
+                        | '|'
+                        | '~'
+                )
+        })
+}
+
+/// Builds the realm response object for a settled response (D75 v0):
+/// `status`, `ok` (the 200–299 range), `url`, and the `text()` method
+/// over the hidden body property (the lossy UTF-8 decode — encoding
+/// sniffing is recorded).
+fn build_response_object(
+    context: &mut Context,
+    status: u16,
+    url: &str,
+    body: &[u8],
+) -> JsResult<JsObject> {
+    let text = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(response_text_shim),
+    )
+    .name("text")
+    .build();
+    let response_body = String::from_utf8_lossy(body).into_owned();
+    let mut initializer = ObjectInitializer::new(context);
+    initializer
+        .property(
+            JsString::from("status"),
+            JsValue::from(status),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("ok"),
+            JsValue::from((200..=299).contains(&status)),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("url"),
+            JsValue::from(JsString::from(url)),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(RESPONSE_BODY_PROPERTY),
+            JsValue::from(JsString::from(response_body)),
+            Attribute::all(),
+        )
+        .property(JsString::from("text"), text, Attribute::all());
+    Ok(initializer.build())
+}
+
+/// Builds the realm `Error` object a network-error settle rejects with:
+/// the realm's own `Error` constructor over the rendered message (the
+/// rejection value is a real `instanceof Error`, the browser shape).
+fn build_error_object(context: &mut Context, message: &str) -> JsResult<JsObject> {
+    let constructor = context
+        .global_object()
+        .get(JsString::from("Error"), context)?
+        .as_callable()
+        .ok_or_else(|| type_error("the Error constructor is missing from the realm"))?;
+    constructor.construct(&[JsValue::from(JsString::from(message))], None, context)
+}
+
+/// The hidden fetch store off the realm's global object. Fail-closed: a
+/// missing or non-object store is a native `TypeError` (the realm was
+/// built by [`install`] — anything else is tampering or corruption, the
+/// D56 class).
+fn fetch_store(context: &mut Context) -> JsResult<JsObject> {
+    let value = context
+        .global_object()
+        .get(JsString::from(STORE_PROPERTY), context)?;
+    value.as_object().ok_or_else(|| {
+        JsError::from_native(
+            boa_engine::JsNativeError::typ()
+                .with_message("the fetch store is missing from the realm"),
+        )
+    })
+}
+
+/// The store's `entries` table. Fail-closed like [`fetch_store`].
+fn fetch_entries(store: &JsObject, context: &mut Context) -> JsResult<JsObject> {
+    let value = store.get(JsString::from("entries"), context)?;
+    value.as_object().ok_or_else(|| {
+        JsError::from_native(
+            boa_engine::JsNativeError::typ().with_message("the fetch entries table is malformed"),
+        )
+    })
+}
+
+/// The store's `nextId` counter as a [`u32`] (the id space — `PropertyKey`'s
+/// numeric keys cap at `NonMaxU32`). Fail-closed on a malformed counter.
+fn read_next_id(store: &JsObject, context: &mut Context) -> JsResult<u32> {
+    let value = store
+        .get(JsString::from("nextId"), context)?
+        .to_number(context)?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(JsError::from_native(
+            boa_engine::JsNativeError::typ().with_message("the fetch id counter is malformed"),
+        ));
+    }
+    u32::try_from(value as u64).map_err(|_| {
+        JsError::from_native(
+            boa_engine::JsNativeError::typ().with_message("the fetch id space is exhausted"),
+        )
+    })
+}
+
+/// One entry field as an owned string. `None` for a missing or non-string
+/// value — the scan skips the entry (the D56 posture); the settle path
+/// never reads fields (the entry shape is host-written).
+fn string_field(object: &JsObject, name: &str, context: &mut Context) -> JsResult<Option<String>> {
+    let value = object.get(JsString::from(name), context)?;
+    if !value.is_string() {
+        return Ok(None);
+    }
+    Ok(Some(
+        value
+            .as_string()
+            .map(|text| text.to_std_string_lossy())
+            .unwrap_or_default(),
+    ))
+}
+#[cfg(test)]
+mod tests {
+    use crate::engine::{JsEngine, ScriptError, ScriptValue};
+    use crate::fetch::{FetchOutcome, PendingFetch};
+
+    /// The queued pending fetches as `(url, method, body)` triples — the
+    /// test shape reads the seam's typed data, not the realm store.
+    fn pending_triples(engine: &mut JsEngine) -> Vec<(String, String, Vec<u8>)> {
+        engine
+            .pending_fetches()
+            .expect("the scan resolves")
+            .into_iter()
+            .map(|fetch: PendingFetch| (fetch.url, fetch.method, fetch.body))
+            .collect()
+    }
+
+    /// Settles the single queued fetch with a `200` response over `body`.
+    fn settle_ok(engine: &mut JsEngine, body: &[u8]) {
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1, "exactly one fetch is queued");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/api".to_owned(),
+                    body: body.to_vec(),
+                },
+            )
+            .expect("the settle resolves");
+    }
+
+    #[test]
+    fn should_return_a_promise_when_fetch_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var p = fetch('http://example.com/api'); \
+                 window.__thenable = typeof p.then === 'function';",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__thenable").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the fetch result is a promise (a thenable function)"
+        );
+    }
+
+    #[test]
+    fn should_queue_a_typed_pending_fetch_when_fetch_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api'); \
+                 fetch('HTTPS://Example.COM/other');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            pending_triples(&mut engine),
+            vec![
+                (
+                    "http://example.com/api".to_owned(),
+                    "GET".to_owned(),
+                    Vec::new()
+                ),
+                (
+                    // The scheme gate is ASCII case-insensitive; the URL
+                    // string rides verbatim (the app parses it).
+                    "HTTPS://Example.COM/other".to_owned(),
+                    "GET".to_owned(),
+                    Vec::new()
+                ),
+            ],
+            "the queue reports typed requests in registration order (GET default)"
+        );
+    }
+
+    #[test]
+    fn should_read_method_and_body_from_the_init_when_given() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/search', { method: 'POST', body: 'q=1' }); \
+                 fetch('http://example.com/propfind', { method: 'PROPFIND' });",
+            )
+            .expect("valid source");
+        assert_eq!(
+            pending_triples(&mut engine),
+            vec![
+                (
+                    "http://example.com/search".to_owned(),
+                    "POST".to_owned(),
+                    b"q=1".to_vec()
+                ),
+                (
+                    // An unlisted token rides verbatim (the net stack's
+                    // open method escape).
+                    "http://example.com/propfind".to_owned(),
+                    "PROPFIND".to_owned(),
+                    Vec::new()
+                ),
+            ],
+            "the init dict shapes the request"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_the_url_is_not_a_string() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("fetch(42);")
+            .expect_err("a non-string URL fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_the_url_is_not_http() {
+        // The v0 gate: absolute http(s) URLs only (the app parses the
+        // rest); relative URLs and other schemes are TypeError shapes.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "fetch('ftp://example.com/');",
+            "fetch('/relative/path');",
+            "fetch('');",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err("the non-http URL fails closed");
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the gated calls queue nothing"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_the_init_is_malformed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "fetch('http://example.com/', 42);",
+            "fetch('http://example.com/', { body: 42 });",
+            // The method token gate: a token with whitespace/CRLF never
+            // rides the wire (the request-injection class).
+            "fetch('http://example.com/', { method: 'GET\\r\\nX: 1' });",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err("the malformed init fails closed");
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_settle_a_pending_fetch_with_a_response_when_settled() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api').then(function (response) { \
+                 window.__status = response.status; \
+                 window.__ok = response.ok; \
+                 window.__url = response.url; \
+                 return response.text(); \
+                 }).then(function (text) { window.__text = text; });",
+            )
+            .expect("valid source");
+        settle_ok(&mut engine, b"hi");
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("window.__status").expect("valid source"),
+            ScriptValue::Number(200.0)
+        );
+        assert_eq!(
+            engine.evaluate("window.__ok").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "200 is a success status"
+        );
+        assert_eq!(
+            engine.evaluate("window.__url").expect("valid source"),
+            ScriptValue::String("http://example.com/api".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__text").expect("valid source"),
+            ScriptValue::String("hi".to_owned()),
+            "text() resolves with the response body"
+        );
+    }
+
+    #[test]
+    fn should_report_ok_by_status_range_when_settled() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/a').then(function (r) { window.__a = r.ok; }); \
+                 fetch('http://example.com/b').then(function (r) { window.__b = r.ok; });",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 2);
+        // 299 is the top of the success range; 404 is not.
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 299,
+                    url: "http://example.com/a".to_owned(),
+                    body: Vec::new(),
+                },
+            )
+            .expect("the settle resolves");
+        engine.run_jobs().expect("the jobs flush");
+        engine
+            .settle_fetch(
+                pending[1].id,
+                FetchOutcome::Response {
+                    status: 404,
+                    url: "http://example.com/b".to_owned(),
+                    body: Vec::new(),
+                },
+            )
+            .expect("the settle resolves");
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("window.__a").expect("valid source"),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            engine.evaluate("window.__b").expect("valid source"),
+            ScriptValue::Boolean(false),
+            "404 is not a success status"
+        );
+    }
+
+    #[test]
+    fn should_reject_a_pending_fetch_with_a_network_error_when_settled() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api').then(function () { window.__resolved = 1; }, \
+                 function (error) { \
+                     window.__message = error.message; \
+                     window.__is_error = error instanceof Error; \
+                 });",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::NetworkError {
+                    message: "connection refused".to_owned(),
+                },
+            )
+            .expect("the settle resolves");
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("window.__resolved").expect("valid source"),
+            ScriptValue::Undefined,
+            "the rejection path ran, not the resolution"
+        );
+        assert_eq!(
+            engine.evaluate("window.__message").expect("valid source"),
+            ScriptValue::String("connection refused".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__is_error").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the rejection value is a realm Error"
+        );
+    }
+
+    #[test]
+    fn should_consume_the_entry_when_settle_fetch_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("fetch('http://example.com/api');")
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1);
+        let id = pending[0].id;
+        settle_ok(&mut engine, b"");
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the settled entry is consumed"
+        );
+        let error = engine
+            .settle_fetch(
+                id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/api".to_owned(),
+                    body: Vec::new(),
+                },
+            )
+            .expect_err("a consumed id fails closed");
+        assert!(
+            matches!(error, ScriptError::Engine(_)),
+            "expected an engine error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_snapshot_without_consuming_when_pending_fetches_is_read() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("fetch('http://example.com/a'); fetch('http://example.com/b');")
+            .expect("valid source");
+        let first = engine.pending_fetches().expect("the scan resolves");
+        let second = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2, "the read is a snapshot, not a take");
+        assert_eq!(first[0].id, second[0].id, "the ids are stable across reads");
+        engine
+            .settle_fetch(
+                first[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/a".to_owned(),
+                    body: Vec::new(),
+                },
+            )
+            .expect("the settle resolves");
+        assert_eq!(
+            engine.pending_fetches().expect("the scan resolves").len(),
+            1,
+            "only the settled entry is consumed"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_settling_an_unknown_id() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .settle_fetch(
+                99,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/".to_owned(),
+                    body: Vec::new(),
+                },
+            )
+            .expect_err("an unknown id fails closed");
+        assert!(
+            matches!(error, ScriptError::Engine(_)),
+            "expected an engine error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_decode_the_body_lossily_when_the_response_body_is_not_utf8() {
+        // The seam's v0 posture: the body decodes lossily to UTF-8 (the
+        // engine-seam string mapping — encoding sniffing is recorded).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api').then(function (r) { \
+                 return r.text(); \
+                 }).then(function (t) { window.__text = t; });",
+            )
+            .expect("valid source");
+        settle_ok(&mut engine, &[b'h', 0xFF, b'i']);
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("window.__text").expect("valid source"),
+            ScriptValue::String("h\u{FFFD}i".to_owned()),
+            "the invalid byte replaces with U+FFFD"
+        );
+    }
+}

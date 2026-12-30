@@ -40,16 +40,20 @@
 //! hrefs fail closed until the page loads from a URL; the `--url` entry
 //! loads pages from a URL, leg 61/D69).
 //!
-//! Event loop (leg 66, D74): the windowed app drives the realm's event
-//! loop. Each pass through [`ApplicationHandler::about_to_wait`] runs a
-//! tick — advance the realm's virtual clock (D56, host-driven) to the wall
-//! time since the script surface was built ([`WindowApp::script_epoch`]),
-//! fire the due timers, and drain microtasks — report-and-continue (the
-//! window survives a failing tick). The loop arms its next wake at the
-//! earliest of the run's exit deadline and the next pending timer deadline
-//! (`JsEngine::next_timer_deadline`), so a page's timers fire on time even
-//! while idle; with neither pending it blocks on events. The page-load
-//! script pass (D73) ends with its own microtask checkpoint.
+//! Event loop (leg 66, D74 + leg 67, D75): the windowed app drives the
+//! realm's event loop. Each pass through [`ApplicationHandler::about_to_wait`]
+//! runs a tick — advance the realm's virtual clock (D56, host-driven) to
+//! the wall time since the script surface was built
+//! ([`WindowApp::script_epoch`]), fire the due timers, drain the queued
+//! fetch requests (the D75 drain bridges the realm's async fetch queue to
+//! the navigation surface's synchronous `Client::fetch`), and drain
+//! microtasks — report-and-continue (the window survives a failing tick).
+//! The loop arms its next wake at the earliest of the run's exit deadline,
+//! the next pending timer deadline (`JsEngine::next_timer_deadline`), and
+//! an immediate wake while residual fetches remain, so a page's timers
+//! and fetch chains progress even while idle; with none pending it blocks
+//! on events. The page-load script pass (D73) ends with its own
+//! microtask checkpoint.
 //!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
@@ -70,7 +74,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -81,9 +85,9 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
-use rowser_net::{SocketConnector, Url, bundled_roots};
+use rowser_net::{Method, Request, SocketConnector, Url, bundled_roots};
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
-use rowser_script::{JsEngine, ScriptError};
+use rowser_script::{FetchOutcome, JsEngine, PendingFetch, ScriptError};
 use rowser_shell::{NavError, Navigation, NavigationResult};
 
 use crate::content::{self, ContentError, Page};
@@ -244,13 +248,13 @@ impl WindowApp {
         }
     }
 
-    /// One windowed event-loop tick (leg 66, D74): advance the realm's
-    /// virtual clock to the wall time since the surface was built, fire
-    /// the due timers, and drain microtasks. Report-and-continue (the
-    /// D26/D73 posture): each failing step reports and the window
-    /// survives — a throwing timer's pass ends at the D56 semantics (its
-    /// entry is consumed; the remaining due timers stay queued for the
-    /// next tick).
+    /// One windowed event-loop tick (leg 66, D74 + leg 67, D75): advance
+    /// the realm's virtual clock to the wall time since the surface was
+    /// built, fire the due timers, drain the queued fetch requests, and
+    /// drain microtasks. Report-and-continue (the D26/D73 posture): each
+    /// failing step reports and the window survives — a throwing timer's
+    /// pass ends at the D56 semantics (its entry is consumed; the
+    /// remaining due timers stay queued for the next tick).
     fn tick_scripts(&mut self) {
         let elapsed_ms = u64::try_from(self.script_epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.tick_scripts_at(elapsed_ms);
@@ -261,18 +265,94 @@ impl WindowApp {
     /// time). No-op without a script surface (the recorded placeholder
     /// state, D24).
     fn tick_scripts_at(&mut self, elapsed_ms: u64) {
-        let Some(script) = self.script.as_mut() else {
-            return;
-        };
-        if let Err(err) = script.set_clock(elapsed_ms) {
-            eprintln!("rowser-app: the script tick could not advance the clock ({err})");
-            return;
+        // Scoped borrows: each step reborrows the surface — the drain
+        // step ([`Self::drain_fetches`]) also borrows the navigation
+        // surface.
+        {
+            let Some(script) = self.script.as_mut() else {
+                return;
+            };
+            if let Err(err) = script.set_clock(elapsed_ms) {
+                eprintln!("rowser-app: the script tick could not advance the clock ({err})");
+                return;
+            }
         }
-        if let Err(err) = script.run_due_timers() {
+        if let Some(script) = self.script.as_mut()
+            && let Err(err) = script.run_due_timers()
+        {
             eprintln!("rowser-app: a script timer failed during the tick ({err})");
         }
-        if let Err(err) = script.run_jobs() {
+        // D75: the fetch drain — the tick bridges the realm's queued
+        // fetch requests to the navigation surface's client.
+        self.drain_fetches();
+        if let Some(script) = self.script.as_mut()
+            && let Err(err) = script.run_jobs()
+        {
             eprintln!("rowser-app: the script tick's job checkpoint failed ({err})");
+        }
+    }
+
+    /// One windowed fetch-drain pass (leg 67, D75): snapshot the realm's
+    /// queued fetch requests, ride each through the navigation surface's
+    /// client (the cookie jar and redirect policy ride unchanged —
+    /// D65/D66), and settle every promise — a resolution over the
+    /// response, or a network error carrying the rendered failure.
+    ///
+    /// One pass per tick (the recorded v0 posture): a `.then` chain
+    /// longer than one pass leaves the next link pending — the wake
+    /// arming ([`Self::next_wake`]) sees it and the next tick's drain
+    /// settles it. Report-and-continue (the D26 posture): a seam failure
+    /// reports and the window survives; a page without a navigation
+    /// surface (the file/default entries — the D68 recorded state)
+    /// rejects its fetches as network errors.
+    fn drain_fetches(&mut self) {
+        let pending = {
+            let Some(script) = self.script.as_mut() else {
+                return;
+            };
+            match script.pending_fetches() {
+                Ok(pending) => pending,
+                Err(err) => {
+                    eprintln!("rowser-app: the script tick could not read pending fetches ({err})");
+                    return;
+                }
+            }
+        };
+        if pending.is_empty() {
+            return;
+        }
+        // The cookie clock: the shell's wall time (the D56 posture — the
+        // net stack stays host-driven; the navigation surface feeds the
+        // same clock for navigations).
+        let now_ms = wall_now_ms();
+        for fetch in pending {
+            let outcome = match build_fetch_request(&fetch) {
+                Ok(request) => match self.navigation.as_mut() {
+                    None => FetchOutcome::NetworkError {
+                        message: "the window has no fetch client for this page".to_owned(),
+                    },
+                    Some(navigation) => match navigation.client_mut().fetch(&request, now_ms) {
+                        Ok(response) => FetchOutcome::Response {
+                            status: response.status,
+                            url: response.url.to_string(),
+                            body: response.body,
+                        },
+                        Err(err) => FetchOutcome::NetworkError {
+                            message: err.to_string(),
+                        },
+                    },
+                },
+                Err(message) => FetchOutcome::NetworkError { message },
+            };
+            let Some(script) = self.script.as_mut() else {
+                return;
+            };
+            if let Err(err) = script.settle_fetch(fetch.id, outcome) {
+                eprintln!(
+                    "rowser-app: the script tick could not settle fetch {} ({err})",
+                    fetch.id
+                );
+            }
         }
     }
 
@@ -293,20 +373,44 @@ impl WindowApp {
         }
     }
 
-    /// The loop's next wake (D74): the earliest of the run's exit
-    /// deadline and the next pending timer deadline (mapped through the
-    /// realm epoch); `None` when neither exists — the loop blocks on
-    /// events (the recorded idle posture). A deadline past the epoch's
-    /// reachable range (an absurd timer delay) simply does not arm.
+    /// Whether the realm still carries queued fetch requests after the
+    /// tick's drain (leg 67, D75): a residual (a `.then` chain longer
+    /// than one drain pass) arms the loop's next wake. A seam failure
+    /// reports and arms nothing — the drain's own pass reports the
+    /// underlying store failure.
+    fn has_pending_fetches(&mut self) -> bool {
+        let Some(script) = self.script.as_mut() else {
+            return false;
+        };
+        match script.pending_fetches() {
+            Ok(pending) => !pending.is_empty(),
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the script tick could not read pending fetches for the wake ({err})"
+                );
+                false
+            }
+        }
+    }
+
+    /// The loop's next wake (D74 + D75): the earliest of the run's exit
+    /// deadline, the next pending timer deadline (mapped through the
+    /// realm epoch), and an immediate wake while the realm carries
+    /// residual pending fetches (a `.then` chain longer than one drain
+    /// pass — the next tick's drain settles it); `None` when none exist
+    /// — the loop blocks on events (the recorded idle posture). A
+    /// deadline past the epoch's reachable range (an absurd timer delay)
+    /// simply does not arm.
     fn next_wake(&mut self) -> Option<Instant> {
         let timer_wake = self.next_timer_deadline_ms().and_then(|deadline_ms| {
             self.script_epoch
                 .checked_add(Duration::from_millis(deadline_ms))
         });
-        match self.deadline {
-            Some(exit) => Some(timer_wake.map_or(exit, |timer| exit.min(timer))),
-            None => timer_wake,
-        }
+        let fetch_wake = self.has_pending_fetches().then(Instant::now);
+        [timer_wake, fetch_wake, self.deadline]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Rasterizes the built page at the current scroll offset and
@@ -1284,9 +1388,10 @@ impl ApplicationHandler for WindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // D74: the windowed event-loop tick — advance the realm's virtual
-        // clock to wall time, fire due timers, and drain microtasks
-        // (report-and-continue: the window survives a failing tick).
+        // D74 + D75: the windowed event-loop tick — advance the realm's
+        // virtual clock to wall time, fire due timers, drain the queued
+        // fetch requests, and drain microtasks (report-and-continue: the
+        // window survives a failing tick).
         self.tick_scripts();
         // The run's exit deadline bounds the lifecycle (bounded runs):
         // past it, the loop exits.
@@ -1385,6 +1490,50 @@ fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, 
     if let Err(err) = script.run_jobs() {
         eprintln!("rowser-app: the page-load job checkpoint failed at {origin} ({err})");
     }
+}
+
+/// Builds the net request for one queued fetch (leg 67, D75): the URL
+/// parses (a parse failure settles the fetch as a network error — the
+/// realm's gate admits the `http(s)` prefix shape; the net stack owns the
+/// full parse), the method token maps onto the net stack's method model,
+/// and the string body rides the request.
+fn build_fetch_request(fetch: &PendingFetch) -> Result<Request, String> {
+    let url = Url::parse(&fetch.url).map_err(|err| err.to_string())?;
+    Ok(Request {
+        method: fetch_method(&fetch.method),
+        url,
+        headers: Vec::new(),
+        body: fetch.body.clone(),
+    })
+}
+
+/// Maps the fetch method token onto the net stack's method model (leg 67,
+/// D75): the common set case-insensitively; unlisted tokens ride the open
+/// `Other` escape verbatim (the realm's token gate already keeps
+/// separators and control characters off the wire).
+fn fetch_method(token: &str) -> Method {
+    match token.to_ascii_uppercase().as_str() {
+        "GET" => Method::Get,
+        "HEAD" => Method::Head,
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "DELETE" => Method::Delete,
+        "OPTIONS" => Method::Options,
+        "PATCH" => Method::Patch,
+        other => Method::Other(other.to_owned()),
+    }
+}
+
+/// The shell's wall clock in ms since the Unix epoch (the D56 posture —
+/// mirrors the navigation surface's clock: the net stack stays
+/// host-driven; the fetch drain feeds the cookie jar's expiry filter the
+/// same time base navigations ride). A clock reading before the epoch is
+/// a broken system clock; 0 is the harmless floor.
+fn wall_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Presents the embedded default start page (D50), the real content of the
@@ -1948,6 +2097,170 @@ mod tests {
             new_fired,
             rowser_script::ScriptValue::Number(1.0),
             "the new page's timer fired at its delay in the fresh realm"
+        );
+    }
+
+    // --- The fetch glue drain (leg 67, D75) -----------------------------------
+    //
+    // The tick bridges the realm's async fetch queue to the net stack's
+    // synchronous `Client::fetch`: a page `fetch` queues a typed request;
+    // the tick's drain step settles it through the navigation surface's
+    // client (the cookie jar and redirect policy ride unchanged — D65/D66);
+    // the promise's jobs drain at the tick's checkpoint.
+
+    /// Reads `window.__<name>` off the app's script surface.
+    fn realm_flag(app: &mut WindowApp, name: &str) -> rowser_script::ScriptValue {
+        app.script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate(&format!("window.{name}"))
+            .expect("valid source")
+    }
+
+    #[test]
+    fn should_drive_a_page_fetch_through_the_tick() {
+        // The chain closes end-to-end: the inline script executes at page
+        // load (D73), queues a fetch, and the tick's drain settles it
+        // through the navigation surface's client — the promise resolves
+        // with the response at the tick's job checkpoint.
+        let (mock, captured) = NavMock::new(&[("http://nav.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/api').then(function (response) { \
+             window.__status = response.status; \
+             window.__ok = response.ok; \
+             return response.text(); \
+             }).then(function (text) { window.__text = text; });</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__ok"),
+            rowser_script::ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__text"),
+            rowser_script::ScriptValue::String("API-OK".to_owned())
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "exactly one request rode the client");
+        assert_eq!(requests[0].0, "http://nav.test/api");
+        assert_eq!(requests[0].2, "GET");
+    }
+
+    #[test]
+    fn should_ride_a_post_fetch_with_its_body() {
+        // The init dict shapes the request the client rides: the method
+        // token and the string body reach the wire request (the net
+        // stack's automatic Content-Length framing included).
+        let (mock, captured) = NavMock::new(&[("http://nav.test/search", "R")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/search', \
+             { method: 'POST', body: 'q=1' }).then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].2, "POST", "the method rides");
+        assert_eq!(requests[0].3, b"q=1".to_vec(), "the body rides");
+    }
+
+    #[test]
+    fn should_reject_a_fetch_when_the_page_has_no_client() {
+        // Fail-closed + visible (the D26 report-and-continue posture):
+        // the file/default entries carry no navigation surface (the D68
+        // recorded state) — a queued fetch rejects with a network error
+        // and the window survives.
+        let mut app = app_over(
+            "<body><script>fetch('http://nav.test/api').then(function () { \
+             window.__resolved = 1; }, function (error) { \
+             window.__rejected = error.message; });</script></body>",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__rejected"),
+            rowser_script::ScriptValue::String(
+                "the window has no fetch client for this page".to_owned()
+            ),
+            "the client-less page rejects the fetch"
+        );
+        assert!(app.script.is_some(), "the window survived the rejection");
+    }
+
+    #[test]
+    fn should_reject_a_fetch_when_the_connector_fails() {
+        // The net stack's failure rides through as the rejection message
+        // (the D66 taxonomy as a string); the window survives.
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/missing').then(function () { \
+             window.__resolved = 1; }, function (error) { \
+             window.__rejected = error.message; });</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__resolved"),
+            rowser_script::ScriptValue::Undefined,
+            "the resolution path never ran"
+        );
+        match realm_flag(&mut app, "__rejected") {
+            rowser_script::ScriptValue::String(message) => assert!(
+                message.contains("no canned response"),
+                "the connector failure's message rides, got {message:?}"
+            ),
+            other => panic!("expected a rejection message, got {other:?}"),
+        }
+        assert!(app.script.is_some(), "the window survived the rejection");
+    }
+
+    #[test]
+    fn should_arm_a_wake_for_a_residual_fetch_chain() {
+        // One drain pass per tick (the recorded v0 posture): a `.then`
+        // chain longer than one pass leaves the next link pending — the
+        // wake arming sees it and the loop wakes immediately; the next
+        // tick's drain settles it and the loop falls back to idle.
+        let (mock, captured) =
+            NavMock::new(&[("http://nav.test/a", "A"), ("http://nav.test/b", "B")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/a') \
+             .then(function () { return fetch('http://nav.test/b'); }) \
+             .then(function (r) { window.__done = r.status; });</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__done"),
+            rowser_script::ScriptValue::Undefined,
+            "the chain's second link waits for the next tick"
+        );
+        assert!(
+            app.next_wake().is_some(),
+            "the residual pending fetch arms an immediate wake"
+        );
+        app.tick_scripts_at(1);
+        assert_eq!(
+            realm_flag(&mut app, "__done"),
+            rowser_script::ScriptValue::Number(200.0),
+            "the second tick's drain settled the chain"
+        );
+        assert_eq!(recorded(&captured).len(), 2, "both requests rode");
+        assert!(
+            app.next_wake().is_none(),
+            "the queue is empty — the loop falls back to idle"
         );
     }
 
