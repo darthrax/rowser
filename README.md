@@ -156,6 +156,14 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > verification) — the D66 codec stays the single wire-format source, so
 > `Client::fetch` now exchanges over the wire (offline-verified against
 > localhost mock servers); link navigation and the fetch/XHR glue ride next.
+> **Link navigation v0 landed at leg 60 (D68):** `rowse-shell` opens with its
+> navigation surface — `Navigation` owns the cookie jar's lifetime and the
+> wall clock (the D56 posture) over the injected connector seam, and the
+> windowed `apply_click` navigates a clicked link (href resolved against the
+> document's base URL; page + script surface rebuild; failures keep the
+> presented page) — the v0 file/default-page entries have no URL yet, so the
+> production entry rides the URL-entry leg together with the trust-anchors
+> decision; fetch/XHR glue, storage, and the hyper/HTTP2 leg ride next.
 > This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
