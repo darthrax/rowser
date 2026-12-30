@@ -1,5 +1,5 @@
 //! Hydration v0: mirroring a parsed `rowser-dom` document into the realm
-//! (docs/decisions.md D59, leg 51).
+//! (docs/decisions.md D59, leg 51; the element map D60, leg 52).
 //!
 //! The baton records hydration as the DOM bridge's (D58) next slice: a
 //! parsed page's content becomes realm-visible through the existing node
@@ -9,6 +9,12 @@
 //! constructors, linking them with the same hidden-state shape the
 //! script-side bindings produce. Hydrated elements are full event targets
 //! with no rework (the D57/D58 per-element shims attach at build time).
+//!
+//! Hydration also rebuilds the **element map** (D60): source element id →
+//! realm element — the identity seam the app-side windowed click→dispatch
+//! wiring resolves a hit run's identity index through. The map is rebuilt
+//! wholesale on every hydration (the page-load semantics the body
+//! replacement follows).
 //!
 //! The content convention mirrors the layout root (D34): the first `<body>`
 //! element in document order (pre-order search) supplies the hydrated
@@ -24,6 +30,7 @@
 
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, object::builtins::JsArray};
 use rowser_dom::{Attribute, Document, Node};
+use std::collections::HashMap;
 
 use crate::dom::{
     KIND_ELEMENT, build_element, build_text_node, engine_error, node_state, state_attrs,
@@ -32,19 +39,26 @@ use crate::dom::{
 use crate::engine::ScriptError;
 
 /// Mirrors a parsed [`Document`] into the realm's `document.body`
-/// (module docs). Fail-closed: a realm-operation failure is a
+/// (module docs), returning the element map (D60): source element id →
+/// realm element. Fail-closed: a realm-operation failure is a
 /// [`ScriptError::Engine`]; the source tree is finite and acyclic, so the
 /// walk cannot hang.
-pub(crate) fn hydrate(context: &mut Context, document: &Document) -> Result<(), ScriptError> {
+pub(crate) fn hydrate(
+    context: &mut Context,
+    document: &Document,
+) -> Result<HashMap<usize, JsObject>, ScriptError> {
     hydrate_inner(context, document).map_err(engine_error)
 }
 
 /// The hydration walk: resolve the realm body, clear it, and mirror the
 /// source content onto it (the worklist keeps every step iterative).
-fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<()> {
+fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap<usize, JsObject>> {
     let body = realm_body(context)?;
     clear_children(&body, context)?;
     let content = find_body(document).unwrap_or(&document.children);
+    // D60: the element map — source element id → realm element — rebuilt
+    // per hydration (the page-load semantics the body replacement follows).
+    let mut map: HashMap<usize, JsObject> = HashMap::new();
     // The worklist pairs a source child list with its realm parent; a
     // parent's children are appended in source order within one pass, so
     // the kids lists stay in document order.
@@ -61,6 +75,7 @@ fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<()> {
                     let child = build_element(context, element.name.clone())?;
                     set_attributes(&child, &element.attributes, context)?;
                     link_child(&parent, &child, context)?;
+                    map.insert(element.id, child.clone());
                     if !element.children.is_empty() {
                         work.push((element.children.as_slice(), child));
                     }
@@ -68,7 +83,7 @@ fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<()> {
             }
         }
     }
-    Ok(())
+    Ok(map)
 }
 
 /// Resolves the realm's `document.body` as an element node (fail-closed on

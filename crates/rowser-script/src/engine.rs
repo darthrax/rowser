@@ -12,8 +12,9 @@
 //! The vendored engine's types never appear in this crate's public API —
 //! callers see only the three types above.
 
-use boa_engine::{Context, JsError, JsValue, Source};
+use boa_engine::{Context, JsError, JsObject, JsValue, Source};
 use rowser_dom::Document;
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::{dom, events, timers};
@@ -30,6 +31,12 @@ pub struct JsEngine {
     /// The vendored-engine realm. Crate-visible: the timer bindings (D56)
     /// drive the realm through the seam's typed methods.
     pub(crate) context: Context,
+    /// The hydration element map (D60): source element id → realm element,
+    /// rebuilt on every hydration (the page-load semantics). The app-side
+    /// window click→dispatch wiring resolves a hit run's identity index
+    /// through it ([`dispatch_click`](JsEngine::dispatch_click)). Private:
+    /// the vendored engine's types never cross the crate API (D55).
+    element_map: HashMap<usize, JsObject>,
 }
 
 impl JsEngine {
@@ -66,7 +73,10 @@ impl JsEngine {
         timers::install(&mut context)?;
         events::install(&mut context)?;
         dom::install(&mut context)?;
-        Ok(Self { context })
+        Ok(Self {
+            context,
+            element_map: HashMap::new(),
+        })
     }
 
     /// Evaluates JavaScript source and maps the completion value onto a
@@ -137,6 +147,11 @@ impl JsEngine {
     /// the realm body's existing content is replaced. Fail-closed: a
     /// realm-operation failure is a [`ScriptError::Engine`], never a panic.
     ///
+    /// Hydration also rebuilds the element map (D60): source element id →
+    /// realm element — the identity seam [`dispatch_click`
+    /// (JsEngine::dispatch_click)] resolves through. A re-hydration replaces
+    /// the map wholesale (the page-load semantics).
+    ///
     /// # Examples
     ///
     /// ```
@@ -153,7 +168,66 @@ impl JsEngine {
     /// );
     /// ```
     pub fn hydrate(&mut self, document: &Document) -> Result<(), ScriptError> {
-        crate::hydration::hydrate(&mut self.context, document)
+        self.element_map = crate::hydration::hydrate(&mut self.context, document)?;
+        Ok(())
+    }
+
+    /// Dispatches one `click` event onto the hydrated realm element at the
+    /// given source element index (D60): the app-side windowed
+    /// click→dispatch wiring (button activation, D43) resolves a hit run's
+    /// identity index — the parser-assigned document-order id — through the
+    /// hydration element map.
+    ///
+    /// Returns `Ok(false)` when the index carries no realm surface (a page
+    /// that was never hydrated, or an index the current element map does not
+    /// carry — a recorded no-op, fail closed rather than guessing). An
+    /// element without listeners still dispatches (the event rides, nothing
+    /// consumes it). Fail-closed on realm failure via the [`ScriptError`]
+    /// taxonomy: a throwing listener is [`ScriptError::Runtime`], a
+    /// malformed realm state is [`ScriptError::Engine`].
+    ///
+    /// The event shape mirrors `element.click()` (D58): type `click`,
+    /// bubbles, cancelable; v0 dispatch is single-target, so `bubbles` is
+    /// inert (recorded). Listener jobs drain at the dispatch checkpoint
+    /// (the D57 event-loop order).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::{JsEngine, ScriptValue};
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// let document = rowser_dom::parse("<body><button id='b'>AB</button></body>");
+    /// engine.hydrate(&document).expect("the page hydrates");
+    /// engine
+    ///     .evaluate(
+    ///         "document.getElementById('b').addEventListener('click', function () { \
+    ///          window.__hits = (window.__hits || 0) + 1; })",
+    ///     )
+    ///     .expect("the registration evaluates");
+    /// // The button is the source's second element (body 0, button 1 — D60).
+    /// assert!(engine.dispatch_click(1).expect("the dispatch resolves"));
+    /// assert_eq!(
+    ///     engine.evaluate("window.__hits").expect("valid source"),
+    ///     ScriptValue::Number(1.0),
+    /// );
+    /// ```
+    pub fn dispatch_click(&mut self, index: usize) -> Result<bool, ScriptError> {
+        let Some(element) = self.element_map.get(&index) else {
+            return Ok(false);
+        };
+        let event = events::make_event(
+            &mut self.context,
+            "click".to_owned(),
+            true,
+            true,
+            false,
+            None,
+        )
+        .map_err(|error| classify(&error))?;
+        events::dispatch_event_object(&mut self.context, element, &event)
+            .map_err(|error| classify(&error))?;
+        Ok(true)
     }
 }
 
@@ -377,6 +451,144 @@ mod tests {
         assert!(
             !message(&classified).is_empty(),
             "the error carries a message"
+        );
+    }
+
+    // --- Windowed click→dispatch wiring (leg 52, D60) --------------------------
+    //
+    // The hydration element map (source element id → realm element) is the
+    // app-side mapping from a layout hit identity onto a hydrated realm
+    // element: the app dispatches through `dispatch_click(index)` with the
+    // hit run's identity index (D60's parser-assigned id).
+
+    #[test]
+    fn should_dispatch_a_click_to_the_hydrated_element() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document =
+            rowser_dom::parse("<body><button id=\"b\">AB</button><span id=\"s\">AB</span></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        engine
+            .evaluate(
+                "document.getElementById('b').addEventListener('click', function (event) { \
+                 window.__button = event.type + ',' + (event.target === this); }); \
+                 document.getElementById('s').addEventListener('click', function () { \
+                 window.__span = 1; });",
+            )
+            .expect("the registrations evaluate");
+        // The ids follow start-tag order (D60): body 0, button 1, span 2.
+        assert!(
+            engine
+                .dispatch_click(1)
+                .expect("the button dispatch resolves"),
+            "the hydrated button is found"
+        );
+        assert!(
+            engine
+                .dispatch_click(2)
+                .expect("the span dispatch resolves"),
+            "the hydrated inline element is found"
+        );
+        assert_eq!(
+            engine.evaluate("window.__button").expect("valid source"),
+            ScriptValue::String("click,true".to_owned()),
+            "the event carries its type and targets the element (this)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__span").expect("valid source"),
+            ScriptValue::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn should_report_no_realm_surface_for_an_unknown_index() {
+        // Fail-closed no-op: an index the hydration element map does not
+        // carry (a page that was never hydrated, or a stale layout) dispatches
+        // nothing — recorded (D60). An element without listeners still
+        // dispatches (the event rides, nothing consumes it).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert!(
+            !engine.dispatch_click(0).expect("the missing index reports"),
+            "an unhydrated engine has no element map"
+        );
+        let document = rowser_dom::parse("<body><button>AB</button></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        assert!(
+            !engine.dispatch_click(7).expect("the unknown index reports"),
+            "only the parsed elements map"
+        );
+        assert!(
+            engine
+                .dispatch_click(1)
+                .expect("the listener-less button dispatches"),
+            "the hydrated button is found even without a listener"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_listener_throws() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document = rowser_dom::parse("<body><button id=\"b\">AB</button></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        engine
+            .evaluate(
+                "document.getElementById('b').addEventListener('click', function () { \
+                 throw new TypeError('boom'); });",
+            )
+            .expect("the registration evaluates");
+        let error = engine
+            .dispatch_click(1)
+            .expect_err("the throwing listener fails the dispatch");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(!message(&error).is_empty(), "the error carries a message");
+    }
+
+    #[test]
+    fn should_replace_the_element_map_on_rehydration() {
+        // The map is per page load: a second hydration replaces it, so the
+        // same index resolves onto the new document's element (D60).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let first = rowser_dom::parse("<button id=\"b\">one</button>");
+        engine.hydrate(&first).expect("the first page hydrates");
+        engine
+            .evaluate(
+                "document.getElementById('b').addEventListener('click', function () { \
+                 window.__first = 1; });",
+            )
+            .expect("the registration evaluates");
+        assert!(
+            engine
+                .dispatch_click(0)
+                .expect("the first dispatch resolves"),
+            "the first document's button maps to 0"
+        );
+        let second = rowser_dom::parse("<button id=\"b\">two</button>");
+        engine.hydrate(&second).expect("the second page hydrates");
+        engine
+            .evaluate(
+                "document.getElementById('b').addEventListener('click', function () { \
+                 window.__second = 1; });",
+            )
+            .expect("the registration evaluates");
+        // Both documents number their button 0 (start-tag order per parse);
+        // the map now points at the second document's element.
+        assert!(
+            engine
+                .dispatch_click(0)
+                .expect("the second dispatch resolves"),
+            "the index still resolves after re-hydration"
+        );
+        assert_eq!(
+            engine.evaluate("window.__first").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the first document's element received its click"
+        );
+        assert_eq!(
+            engine.evaluate("window.__second").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the second document's element received its click"
         );
     }
 }
