@@ -16,7 +16,7 @@
 //! the `border` shorthand.
 //!
 //! Deliberate v0 limits (refinements, not gaps): no margin collapsing, no
-//! floats/`position`/fragmentation, percentage heights
+//! floats/fragmentation, percentage heights
 //! behave as `auto`, text-align is start-only, and the text seam uses one
 //! fixed font (family matching and per-face font data land at display-list
 //! glue time). Tables lay out at leg 43 (D51): rows as horizontal cell
@@ -26,7 +26,10 @@
 //! shrink/column direction/alignment — recorded refinements). Grid lays out
 //! at leg 45 (D53): row-major auto-flow over `grid-template-columns` tracks
 //! (px/%/fr/auto + `repeat()`), auto-sized rows, anonymous inline items (no
-//! rows template/spanning/alignment — recorded refinements). The
+//! rows template/spanning/alignment — recorded refinements). Positioning
+//! lands at leg 46 (D54): `position: relative` offsets, `absolute`/`fixed`
+//! against the nearest positioned ancestor's padding box or the initial
+//! containing block (§10.3.7/§10.6.4 subset — recorded refinements). The
 //! byte-compared screenshot reference (D24) is
 //! untouched: `--screenshot` still renders the placeholder sample, while
 //! the windowed entry presents real content by default (D50).
@@ -47,7 +50,7 @@ pub use layout::{
     LaidBox, LaidChild, LaidInline, LaidLine, LaidRun, LaidSegment, LayoutError, LayoutResult,
     RectF, TextContext, layout, layout_tree,
 };
-pub use style::{BoxStyle, Display, FontWeight, compute_style, default_display};
+pub use style::{BoxStyle, Display, FontWeight, Position, compute_style, default_display};
 pub use values::{
     BorderStyle, FlexShorthand, Length, Side, Sides, Track, parse_border_shorthand, parse_color,
     parse_flex_shorthand, parse_length, parse_side_list, parse_track, parse_track_list,

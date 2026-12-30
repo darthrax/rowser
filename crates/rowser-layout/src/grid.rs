@@ -6,7 +6,9 @@
 //! block children keep their box, and an inline group becomes an
 //! anonymous grid item (the CSS anonymous-item rule) carrying the
 //! container's inherited text properties but no margin, padding, border,
-//! or background.
+//! or background. Out-of-flow children (leg 46, D54) are not items: they
+//! lay out against their containing block with the container's content
+//! origin as the static-position hint (recorded approximation).
 //!
 //! Column sizing (the `grid-template-columns` subset the fixture suite
 //! needs):
@@ -41,7 +43,10 @@
 //! [`crate::values::parse_track_list`]'s expansion limit.
 
 use crate::box_tree::{BoxChild, LayoutBox};
-use crate::layout::{Containing, TextLayout, layout_box_at, max_content_width, resolve_chrome};
+use crate::layout::{
+    Containing, PositionContext, TextLayout, is_out_of_flow, layout_box, layout_box_at,
+    max_content_width, relative_shift, resolve_chrome,
+};
 use crate::style::{BoxStyle, Display};
 use crate::values::{Side, Track};
 
@@ -69,15 +74,25 @@ impl<'a> GridItem<'a> {
 /// Lays out one `display: grid` box's content as a row-major auto-flow
 /// grid of track-sized items (leg 45, D53). Returns the laid children and
 /// the advanced cursor.
+///
+/// Out-of-flow children (leg 46, D54) are not grid items: they lay out
+/// against their containing block with the container's content origin as
+/// the static-position hint (the recorded v0 approximation).
 pub(crate) fn layout_grid_flow(
     container: &LayoutBox,
     containing: &Containing,
     content_x: f32,
     cursor: f32,
     text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
 ) -> Result<(Vec<crate::layout::LaidChild>, f32), crate::layout::LayoutError> {
+    let out_of_flow: Vec<&BoxChild> = container
+        .children
+        .iter()
+        .filter(|child| matches!(child, BoxChild::Block(block) if is_out_of_flow(block)))
+        .collect();
     let items = collect_grid_items(&container.children, &container.style);
-    if items.is_empty() {
+    if items.is_empty() && out_of_flow.is_empty() {
         return Ok((Vec::new(), cursor));
     }
 
@@ -132,18 +147,35 @@ pub(crate) fn layout_grid_flow(
         // minus the item's horizontal margins and chrome.
         let content_width =
             (tracks[column] - margin_left - margin_right - chrome.left - chrome.right).max(0.0);
-        let border_x = content_x + column_x[column] + margin_left;
+        // A relative item shifts by its offsets (leg 46, D54).
+        let (shift_x, shift_y) = relative_shift(&block.style, containing.width);
+        let border_x = content_x + column_x[column] + margin_left + shift_x;
         let (laid, margin_box_height) = layout_box_at(
             block,
             Containing::new(containing.width, border_x),
             border_x,
-            row_top,
+            row_top + shift_y,
             content_width,
             text,
+            context,
         )?;
         row_height = row_height.max(margin_box_height);
         laid_children.push(crate::layout::LaidChild::Block(laid));
         column += 1;
+    }
+
+    // Out-of-flow children lay out after the grid (leg 46, D54).
+    for child in out_of_flow {
+        if let BoxChild::Block(block) = child {
+            let (laid, _) = layout_box(
+                block,
+                Containing::new(containing.width, content_x),
+                cursor,
+                text,
+                context,
+            )?;
+            laid_children.push(crate::layout::LaidChild::Block(laid));
+        }
     }
 
     Ok((laid_children, row_top + row_height))
@@ -151,13 +183,15 @@ pub(crate) fn layout_grid_flow(
 
 /// Builds the grid items: block children stay themselves; inline groups
 /// become anonymous items (the CSS anonymous-item rule, mirroring the
-/// flex algorithm's D52 item collection).
+/// flex algorithm's D52 item collection). Out-of-flow block children are
+/// not items (leg 46, D54 — the caller lays them out separately).
 fn collect_grid_items<'a>(children: &'a [BoxChild], container: &BoxStyle) -> Vec<GridItem<'a>> {
     children
         .iter()
-        .map(|child| match child {
-            BoxChild::Block(block) => GridItem::Box(block),
-            BoxChild::Inline(segments) => GridItem::Anonymous(Box::new(LayoutBox {
+        .filter_map(|child| match child {
+            BoxChild::Block(block) if is_out_of_flow(block) => None,
+            BoxChild::Block(block) => Some(GridItem::Box(block)),
+            BoxChild::Inline(segments) => Some(GridItem::Anonymous(Box::new(LayoutBox {
                 // The anonymous item carries the container's inherited
                 // text properties but none of its box chrome.
                 style: BoxStyle {
@@ -169,7 +203,7 @@ fn collect_grid_items<'a>(children: &'a [BoxChild], container: &BoxStyle) -> Vec
                     ..BoxStyle::default()
                 },
                 children: vec![BoxChild::Inline(segments.clone())],
-            })),
+            }))),
         })
         .collect()
 }

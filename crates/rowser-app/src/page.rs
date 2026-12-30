@@ -1,12 +1,16 @@
 //! Display-list production: laid-out geometry ([rowser-layout]) becomes paint
-//! ops ([rowse_render]) — the glue between Phase 2 layout and the Phase 1
+//! ops ([rowser_render]) — the glue between Phase 2 layout and the Phase 1
 //! paint pipeline (leg 16, docs/decisions.md D35).
 //!
-//! Paint order is document order, back-to-front: a white [`PaintOp::Clear`]
+//! Paint order is two-pass (leg 46, D54): a white [`PaintOp::Clear`]
 //! (the v0 canvas default — the UA stylesheet is a recorded refinement),
-//! then per [`LaidBox`] in tree order its background fill over the border
-//! box, its solid-border strips, then its children (blocks recurse; inline
-//! groups blit glyphs). Glyph blits follow the D29/D30 contract: the
+//! then pass 1 paints every [`LaidBox`] in tree order **skipping positioned
+//! subtrees** (per box: its background fill over the border box, its
+//! solid-border strips, then its children — blocks recurse; inline groups
+//! blit glyphs), and pass 2 paints the top-level positioned boxes in
+//! document order above the in-flow content (the CSS paint order for
+//! positioned descendants; nested positioned boxes paint with their outer
+//! box, once). Glyph blits follow the D29/D30 contract: the
 //! destination is `floor(group_left + pen + raster_offset)` on x and
 //! `floor(baseline + raster_offset)` on y; empty bitmaps (spaces, `.notdef`)
 //! paint nothing and are skipped.
@@ -18,14 +22,14 @@
 //! The font is whatever [`TextContext`] carries — the app supplies the
 //! committed fixture font (D28's hermetic policy) so rendering stays
 //! machine-independent (D24/D30); real-face matching via
-//! [`rowse_text::FontSystem`] is a recorded refinement.
+//! [`rowser_text::FontSystem`] is a recorded refinement.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use rowser_layout::{
-    BorderStyle, BoxStyle, LaidBox, LaidChild, LaidRun, LaidSegment, LayoutResult, Length, RectF,
-    Side, TextContext,
+    BorderStyle, BoxStyle, LaidBox, LaidChild, LaidRun, LaidSegment, LayoutResult, Length,
+    Position, RectF, Side, TextContext,
 };
 use rowser_render::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
 use rowser_text::{PlacedGlyph, font_metrics, rasterize_glyph};
@@ -99,6 +103,7 @@ pub(crate) fn display_list(
     list.push(PaintOp::Clear {
         color: CANVAS_CLEAR,
     });
+    // Pass 1: tree order, skipping positioned subtrees (leg 46, D54).
     paint_box(
         &mut list,
         &result.root,
@@ -107,8 +112,73 @@ pub(crate) fn display_list(
         checked,
         caret,
         &mut Vec::new(),
+        true,
     )?;
+    // Pass 2: the top-level positioned boxes in document order, above the
+    // in-flow content — the CSS paint order for positioned descendants
+    // (leg 46, D54). Nested positioned boxes paint with their outer box,
+    // once.
+    let mut entries = Vec::new();
+    collect_positioned(&result.root, &mut Vec::new(), focus, &mut entries);
+    for mut entry in entries {
+        paint_box(
+            &mut list,
+            entry.laid,
+            text,
+            entry.focus,
+            checked,
+            caret,
+            &mut entry.path,
+            false,
+        )?;
+    }
     Ok(list)
+}
+
+/// One top-level positioned box collected for the pass-2 paint (leg 46,
+/// D54): the laid box, its child-index path from the root (the `checked`
+/// lookup's prefix), and the focus path's remaining slice (the ring/caret
+/// routing — `None` when the focus path does not route through the box).
+struct PositionedEntry<'laid, 'focus> {
+    laid: &'laid LaidBox,
+    path: Vec<usize>,
+    focus: Option<&'focus [usize]>,
+}
+
+/// Collects the top-level positioned boxes (leg 46, D54) in document
+/// order: a positioned box whose ancestor chain carries no other
+/// positioned box. Positioned subtrees are not recursed into — their
+/// nested positioned boxes paint with the outer box in the pass-2 paint.
+fn collect_positioned<'laid, 'focus>(
+    laid: &'laid LaidBox,
+    path: &mut Vec<usize>,
+    focus: Option<&'focus [usize]>,
+    out: &mut Vec<PositionedEntry<'laid, 'focus>>,
+) {
+    for (index, child) in laid.children.iter().enumerate() {
+        let LaidChild::Block(block) = child else {
+            // Inline groups never carry positioned boxes (v0: position
+            // applies to block boxes — recorded).
+            continue;
+        };
+        if block.style.position != Position::Static {
+            path.push(index);
+            let focus_rest = focus
+                .filter(|focus| focus.starts_with(path.as_slice()))
+                .map(|focus| &focus[path.len()..]);
+            out.push(PositionedEntry {
+                laid: block,
+                path: path.clone(),
+                focus: focus_rest,
+            });
+            path.pop();
+            continue;
+        }
+        // Recurse through non-positioned blocks.
+        path.push(index);
+        collect_positioned(block, path, focus, out);
+        path.pop();
+    }
 }
 
 /// Paints one laid-out box in tree order: background, border strips, then
@@ -116,7 +186,10 @@ pub(crate) fn display_list(
 /// size and ink color). `focus` routes through the box's children by index
 /// toward the focused run's ring (leg 21); `checked` resolves the control
 /// boxes' checked state (leg 25); `path` accumulates the child indices
-/// from the root (the [`RunPath`] prefix) for the checked lookup.
+/// from the root (the [`RunPath`] prefix) for the checked lookup; leg 46
+/// added the `skip_positioned` pass flag (the arg count follows the
+/// `layout_inline_segment`/`run_fragment` precedent).
+#[allow(clippy::too_many_arguments)]
 fn paint_box(
     list: &mut DisplayList,
     laid: &LaidBox,
@@ -125,6 +198,7 @@ fn paint_box(
     checked: &BTreeMap<RunPath, bool>,
     caret: Option<usize>,
     path: &mut Vec<usize>,
+    skip_positioned: bool,
 ) -> Result<(), PaintError> {
     let style = &laid.style;
     // Background over the border box (the initial `background-clip` is
@@ -137,6 +211,13 @@ fn paint_box(
         push_borders(list, laid);
     }
     for (index, child) in laid.children.iter().enumerate() {
+        // Pass 1 skips positioned subtrees: they paint in pass 2, above
+        // the in-flow content (leg 46, D54).
+        if skip_positioned
+            && matches!(child, LaidChild::Block(block) if block.style.position != Position::Static)
+        {
+            continue;
+        }
         // The focus path routes through this box's children by index; only
         // the matching child carries the rest of the path.
         let rest = focus
@@ -144,7 +225,16 @@ fn paint_box(
         match child {
             LaidChild::Block(block) => {
                 path.push(index);
-                paint_box(list, block, text, rest, checked, caret, path)?;
+                paint_box(
+                    list,
+                    block,
+                    text,
+                    rest,
+                    checked,
+                    caret,
+                    path,
+                    skip_positioned,
+                )?;
                 path.pop();
             }
             LaidChild::Inline(inline) => {
@@ -796,6 +886,102 @@ mod tests {
             rect: Rect::new(x, y, width, height),
             color: Color::new(238, 238, 255, 255),
         }
+    }
+
+    /// Counts the fill ops with `color` in a list.
+    fn fills_with(list: &DisplayList, color: Color) -> Vec<Rect> {
+        list.ops()
+            .iter()
+            .filter_map(|op| match op {
+                PaintOp::FillRect { rect, color: c } if *c == color => Some(*rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_paint_positioned_boxes_above_later_siblings() {
+        // The absolute box is declared first, but CSS paint order puts
+        // positioned boxes above in-flow content: the red fill must come
+        // after the blue sibling's fill in the display list.
+        let list = list_of(
+            "<style>.a { position: absolute; top: 0; left: 0; width: 100px; \
+             height: 10px; background: #f00 } \
+             .b { margin-top: 5px; width: 100px; height: 20px; background: #00f }</style>\
+             <div class=\"a\">A</div><div class=\"b\">B</div>",
+        );
+        let red = fills_with(&list, Color::new(255, 0, 0, 255));
+        let blue = fills_with(&list, Color::new(0, 0, 255, 255));
+        assert_eq!(
+            red,
+            vec![Rect::new(0, 0, 100, 10)],
+            "the absolute box paints"
+        );
+        assert_eq!(
+            blue,
+            vec![Rect::new(0, 5, 100, 20)],
+            "the sibling flows at the origin"
+        );
+        let red_index = list
+            .ops()
+            .iter()
+            .position(|op| {
+                matches!(op, PaintOp::FillRect { color, .. } if *color == Color::new(255, 0, 0, 255))
+            })
+            .expect("the red fill exists");
+        let blue_index = list
+            .ops()
+            .iter()
+            .position(|op| {
+                matches!(op, PaintOp::FillRect { color, .. } if *color == Color::new(0, 0, 255, 255))
+            })
+            .expect("the blue fill exists");
+        assert!(
+            red_index > blue_index,
+            "positioned boxes paint above in-flow content"
+        );
+    }
+
+    #[test]
+    fn should_paint_a_nested_positioned_box_once_with_its_outer() {
+        // The inner absolute box anchors to the outer's padding box and
+        // paints once — inside the outer's pass-2 paint, not as a second
+        // top-level entry.
+        let list = list_of(
+            "<style>.o { position: absolute; top: 0; left: 0; width: 50px; \
+             height: 50px; background: #0f0 } \
+             .i { position: absolute; top: 2px; left: 2px; width: 10px; \
+             height: 10px; background: #f00 }</style>\
+             <div class=\"o\"><div class=\"i\">A</div></div>",
+        );
+        assert_eq!(
+            fills_with(&list, Color::new(0, 255, 0, 255)),
+            vec![Rect::new(0, 0, 50, 50)],
+            "the outer paints once"
+        );
+        assert_eq!(
+            fills_with(&list, Color::new(255, 0, 0, 255)),
+            vec![Rect::new(2, 2, 10, 10)],
+            "the inner anchors to the outer's padding box, once"
+        );
+    }
+
+    #[test]
+    fn should_route_focus_through_a_positioned_box() {
+        // The focus ring rides the positioned box's pass-2 paint: the
+        // path's remaining slice routes through the collected entry.
+        let html = "<style>.a { position: absolute; top: 0; left: 0; \
+             width: 100px; height: 20px }</style>\
+             <div class=\"a\"><a href=\"basic.html\">AB</a></div>";
+        let result = layout(html);
+        // div.a (child 0) > inline (child 0) > segment 0 > run 0.
+        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 0]), &BTreeMap::new(), None)
+            .expect("the fixture font must rasterize");
+        assert_eq!(
+            ring_strips(&list).len(),
+            4,
+            "the ring paints around the run inside the positioned box"
+        );
     }
 
     #[test]

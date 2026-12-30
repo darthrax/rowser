@@ -2,13 +2,18 @@
 //! positioned geometry with inline text flowed through [`rowser_text`]
 //! (leg 15, D34).
 //!
-//! v0 model (D34): static positioning only (no floats, no `position`, no
-//! fragmentation); block-in-block flow with the CSS box model (`width` is
+//! v0 model (D34): block-in-block flow with the CSS box model (`width` is
 //! the content width; padding and border stack outside it; margins outside
 //! those); `width: auto` fills the containing block minus margins; auto
 //! height fits content (children's margin boxes stack — **no margin
 //! collapsing**, a recorded refinement); percentages resolve against the
-//! containing block's width (`height` percentages behave as `auto`). Inline
+//! containing block's width (`height` percentages behave as `auto`).
+//! Positioning landed at leg 46 (D54): `position: relative` shifts a box
+//! by its `top`/`right`/`bottom`/`left` offsets without touching the
+//! cursor; `absolute`/`fixed` leave the flow for their containing block
+//! (the nearest positioned ancestor's padding box, or the initial
+//! containing block). Floats and fragmentation remain recorded gaps.
+//! Inline
 //! content flows through [`rowser_text::layout_lines`] (D31) at the box's
 //! font size into line boxes stacked by the font's line height; `<br>`
 //! segments become blank lines. Zero/negative content widths and font sizes
@@ -35,7 +40,7 @@ use rowser_dom::Document;
 use rowser_text::{LineBox, PlacedGlyph, TextDirection, font_metrics, layout_lines};
 
 use crate::box_tree::{BoxChild, InlineSegment, LayoutBox, RunIdentity, build};
-use crate::style::{BoxStyle, Display};
+use crate::style::{BoxStyle, Display, Position};
 use crate::values::{BorderStyle, Length, Side};
 
 /// The font bytes and face the inline flow shapes with (the app picks a
@@ -205,7 +210,15 @@ pub fn layout_tree(
     } else {
         0.0
     };
-    let (root, margin_box_height) = layout_box(tree, Containing::new(viewport, 0.0), 0.0, &text)?;
+    // The root's positioning context (leg 46, D54): no positioned
+    // ancestor — absolute boxes with no positioned ancestor anchor to
+    // the initial containing block (the viewport).
+    let context = PositionContext {
+        anchor: None,
+        icb_width: viewport,
+    };
+    let (root, margin_box_height) =
+        layout_box(tree, Containing::new(viewport, 0.0), 0.0, &text, &context)?;
     Ok(LayoutResult {
         height_px: root.border_box.y + margin_box_height,
         root,
@@ -271,6 +284,99 @@ pub(crate) struct Chrome {
     pub(crate) bottom: f32,
 }
 
+/// The positioned ancestor a box resolves `position: absolute` offsets
+/// against (leg 46, D54): its **padding box** (CSS 2.1 §10.1.1). The x/y/
+/// width are final when the anchor is created (the ancestor's position
+/// and size are known before its children lay out); the height is
+/// definite only when the ancestor declares a px height — an auto-height
+/// ancestor's height is unknown until its children have laid out, so
+/// `bottom`-anchored boxes fall back to their static position (recorded).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PositionAnchor {
+    /// The padding box's left edge (px).
+    pub(crate) x: f32,
+    /// The padding box's top edge (px).
+    pub(crate) y: f32,
+    /// The padding box's width (px).
+    pub(crate) width: f32,
+    /// The padding box's height when definite (px).
+    pub(crate) height: Option<f32>,
+}
+
+/// The positioning context threaded through layout (leg 46, D54): the
+/// nearest positioned ancestor's anchor plus the initial containing
+/// block's width (the viewport).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PositionContext<'a> {
+    /// The nearest positioned (non-static) ancestor's anchor, or `None`
+    /// at the root.
+    pub(crate) anchor: Option<&'a PositionAnchor>,
+    /// The initial containing block's width (the viewport width, px).
+    pub(crate) icb_width: f32,
+}
+
+/// Whether a box leaves the normal flow (leg 46, D54).
+#[must_use]
+pub(crate) fn is_out_of_flow(b: &LayoutBox) -> bool {
+    matches!(b.style.position, Position::Absolute | Position::Fixed)
+}
+
+/// The (x, y) shift a positioned box applies (leg 46, D54): `position:
+/// relative` shifts by its offsets — `left`/`top` win when declared,
+/// `right`/`bottom` shift negatively, `auto` contributes nothing; every
+/// other scheme shifts nothing here (absolute/fixed resolve their
+/// position in [`layout_out_of_flow`]). Percentages resolve against
+/// `basis` (the v0 width basis — CSS resolves vertical percentages
+/// against the containing block's height, which v0 does not track;
+/// recorded).
+pub(crate) fn relative_shift(style: &BoxStyle, basis: f32) -> (f32, f32) {
+    if style.position != Position::Relative {
+        return (0.0, 0.0);
+    }
+    let shift = |primary: Length, secondary: Length| match primary {
+        Length::Auto => match secondary {
+            Length::Auto => 0.0,
+            _ => -secondary.resolve(basis),
+        },
+        _ => primary.resolve(basis),
+    };
+    (
+        shift(style.offsets.left, style.offsets.right),
+        shift(style.offsets.top, style.offsets.bottom),
+    )
+}
+
+/// Resolves one box's border width per side (leg 46, D54: the padding-box
+/// seam the positioning anchor needs — borders alone, not padding +
+/// border). Borders occupy nothing unless the style is solid (D34).
+pub(crate) fn resolve_border_widths(
+    style: &BoxStyle,
+    containing_width: f32,
+) -> (f32, f32, f32, f32) {
+    if style.border_style == BorderStyle::Solid {
+        (
+            style
+                .border_width
+                .resolve(Side::Left, containing_width)
+                .max(0.0),
+            style
+                .border_width
+                .resolve(Side::Right, containing_width)
+                .max(0.0),
+            style
+                .border_width
+                .resolve(Side::Top, containing_width)
+                .max(0.0),
+            style
+                .border_width
+                .resolve(Side::Bottom, containing_width)
+                .max(0.0),
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+}
+
 /// Resolves one box's padding + border per side (leg 43: the shared seam
 /// the block path and the table-cell path both size against).
 pub(crate) fn resolve_chrome(style: &BoxStyle, containing_width: f32) -> Chrome {
@@ -278,28 +384,7 @@ pub(crate) fn resolve_chrome(style: &BoxStyle, containing_width: f32) -> Chrome 
     // Borders paint only when the style is solid; otherwise they occupy
     // nothing (D34).
     let (border_left, border_right, border_top, border_bottom) =
-        if style.border_style == BorderStyle::Solid {
-            (
-                style
-                    .border_width
-                    .resolve(Side::Left, containing_width)
-                    .max(0.0),
-                style
-                    .border_width
-                    .resolve(Side::Right, containing_width)
-                    .max(0.0),
-                style
-                    .border_width
-                    .resolve(Side::Top, containing_width)
-                    .max(0.0),
-                style
-                    .border_width
-                    .resolve(Side::Bottom, containing_width)
-                    .max(0.0),
-            )
-        } else {
-            (0.0, 0.0, 0.0, 0.0)
-        };
+        resolve_border_widths(style, containing_width);
     Chrome {
         left: pad(Side::Left) + border_left,
         right: pad(Side::Right) + border_right,
@@ -311,14 +396,20 @@ pub(crate) fn resolve_chrome(style: &BoxStyle, containing_width: f32) -> Chrome 
 /// Lays out one box at `y_cursor` (where its margin-top starts) inside
 /// `containing`: the generic block path resolves the box's position and
 /// content width from its margins and `width` declaration, then delegates
-/// to [`layout_box_at`].
-fn layout_box(
+/// to [`layout_box_at`]. Out-of-flow boxes (leg 46, D54) resolve against
+/// their containing block instead (the cursor never sees them).
+pub(crate) fn layout_box(
     b: &LayoutBox,
     containing: Containing,
     y_cursor: f32,
     text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
 ) -> Result<(LaidBox, f32), LayoutError> {
     let style = &b.style;
+    // Out-of-flow boxes (leg 46, D54) leave the normal flow.
+    if is_out_of_flow(b) {
+        return layout_out_of_flow(b, containing, y_cursor, text, context);
+    }
     // Margins may be negative (CSS).
     let margin_left = style.margin.resolve(Side::Left, containing.width);
     let margin_right = style.margin.resolve(Side::Right, containing.width);
@@ -339,8 +430,11 @@ fn layout_box(
         }
     };
 
-    let border_box_x = containing.x + margin_left;
-    let border_box_y = y_cursor + margin_top;
+    // Relative offsets (leg 46, D54) shift the border box — and everything
+    // flowing from it — without touching the cursor or the siblings.
+    let (shift_x, shift_y) = relative_shift(style, containing.width);
+    let border_box_x = containing.x + margin_left + shift_x;
+    let border_box_y = y_cursor + margin_top + shift_y;
     layout_box_at(
         b,
         containing,
@@ -348,7 +442,197 @@ fn layout_box(
         border_box_y,
         content_width,
         text,
+        context,
     )
+}
+
+/// Lays out one out-of-flow box (`position: absolute`/`fixed`, leg 46,
+/// D54): it leaves the normal flow (the caller never advances the cursor
+/// by its height) and resolves against its containing block — the nearest
+/// positioned ancestor's padding box, or the initial containing block (the
+/// viewport) for `fixed` and for absolute boxes with no positioned
+/// ancestor.
+///
+/// The resolution follows CSS 2.1 §10.3.7 (horizontal) and §10.6.4
+/// (vertical), LTR, with the recorded v0 simplifications: shrink-to-fit
+/// measures max-content (the D44 seam — no min-content); percentages
+/// resolve against the containing block's width (the v0 basis);
+/// `bottom`-anchored auto-height boxes fall back to their static position
+/// when the ancestor's height is indefinite.
+fn layout_out_of_flow(
+    b: &LayoutBox,
+    containing: Containing,
+    y_cursor: f32,
+    text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
+) -> Result<(LaidBox, f32), LayoutError> {
+    let style = &b.style;
+    // The containing block: fixed (and anchor-less absolute) use the ICB.
+    let (cb_x, cb_y, cb_width, cb_height) = match context.anchor {
+        Some(anchor) if style.position == Position::Absolute => {
+            (anchor.x, anchor.y, anchor.width, anchor.height)
+        }
+        _ => (0.0, 0.0, context.icb_width, None),
+    };
+    // The box's own geometry resolves against the containing block's
+    // width (the v0 percentage basis).
+    let margin_left = style.margin.resolve(Side::Left, cb_width);
+    let margin_right = style.margin.resolve(Side::Right, cb_width);
+    let margin_top = style.margin.resolve(Side::Top, cb_width);
+    let margin_bottom = style.margin.resolve(Side::Bottom, cb_width);
+    let chrome = resolve_chrome(style, cb_width);
+    let chrome_horizontal = chrome.left + chrome.right;
+    let chrome_vertical = chrome.top + chrome.bottom;
+
+    // The static position: where the box would have flowed (the flow
+    // parent's cursor and content edge — the CSS static-position rule
+    // for auto offsets).
+    let static_x = containing.x + style.margin.resolve(Side::Left, containing.width);
+    let static_y = y_cursor + style.margin.resolve(Side::Top, containing.width);
+
+    // Horizontal resolution (§10.3.7, LTR: `left` wins over `right` when
+    // both are declared and the width is specified).
+    let left_specified = !matches!(style.offsets.left, Length::Auto);
+    let right_specified = !matches!(style.offsets.right, Length::Auto);
+    let specified_width = match style.width {
+        Length::Px(value) => Some(value.max(0.0)),
+        Length::Percent(percent) => Some((percent / 100.0 * cb_width).max(0.0)),
+        Length::Auto => None,
+    };
+    let (content_width, border_box_x) = match specified_width {
+        Some(width) => match (left_specified, right_specified) {
+            (true, _) => (
+                width,
+                cb_x + margin_left + style.offsets.left.resolve(cb_width),
+            ),
+            (false, true) => (
+                width,
+                cb_x + cb_width
+                    - margin_right
+                    - style.offsets.right.resolve(cb_width)
+                    - width
+                    - chrome_horizontal,
+            ),
+            (false, false) => (width, static_x),
+        },
+        None => match (left_specified, right_specified) {
+            // Both anchors: the width stretches between them.
+            (true, true) => {
+                let width = (cb_width
+                    - margin_left
+                    - margin_right
+                    - chrome_horizontal
+                    - style.offsets.left.resolve(cb_width)
+                    - style.offsets.right.resolve(cb_width))
+                .max(0.0);
+                (
+                    width,
+                    cb_x + margin_left + style.offsets.left.resolve(cb_width),
+                )
+            }
+            // One anchor: shrink-to-fit (the max-content measurement,
+            // capped at the available width — the recorded v0
+            // approximation).
+            (true, false) | (false, true) => {
+                let anchor_width = if left_specified {
+                    style.offsets.left.resolve(cb_width)
+                } else {
+                    style.offsets.right.resolve(cb_width)
+                };
+                let available =
+                    (cb_width - margin_left - margin_right - chrome_horizontal - anchor_width)
+                        .max(0.0);
+                let width = max_content_width(b, cb_width, text).min(available);
+                let x = if left_specified {
+                    cb_x + margin_left + anchor_width
+                } else {
+                    cb_x + cb_width - margin_right - anchor_width - width - chrome_horizontal
+                };
+                (width, x)
+            }
+            // No anchors: the static position.
+            (false, false) => {
+                let available =
+                    (cb_width - margin_left - margin_right - chrome_horizontal).max(0.0);
+                let width = max_content_width(b, cb_width, text).min(available);
+                (width, static_x)
+            }
+        },
+    };
+
+    // Vertical resolution (§10.6.4). A definite-height anchor makes
+    // `bottom` resolvable; an auto-height one falls back to the static
+    // position (recorded).
+    let specified_height = match style.height {
+        Length::Px(value) if value.is_finite() && value > 0.0 => Some(value),
+        _ => None,
+    };
+    let top_specified = !matches!(style.offsets.top, Length::Auto);
+    let bottom_specified = !matches!(style.offsets.bottom, Length::Auto);
+    let (mut border_box_y, reposition_after_measure) =
+        match (specified_height, top_specified, bottom_specified) {
+            (Some(_), true, _) => (
+                cb_y + margin_top + style.offsets.top.resolve(cb_width),
+                false,
+            ),
+            (Some(height), false, true) => match cb_height {
+                Some(anchor_height) => (
+                    cb_y + anchor_height
+                        - margin_bottom
+                        - style.offsets.bottom.resolve(cb_width)
+                        - height
+                        - chrome_vertical,
+                    false,
+                ),
+                None => (static_y, false),
+            },
+            (Some(_), false, false) => (static_y, false),
+            (None, true, _) => (
+                cb_y + margin_top + style.offsets.top.resolve(cb_width),
+                false,
+            ),
+            (None, false, true) => match cb_height {
+                // Auto height + `bottom` + definite anchor: measure at
+                // the static position, then re-lay-out at the resolved
+                // y (layout is a pure function — the second pass is cheap).
+                Some(_) => (static_y, true),
+                None => (static_y, false),
+            },
+            (None, false, false) => (static_y, false),
+        };
+
+    let (mut laid, _) = layout_box_at(
+        b,
+        Containing::new(cb_width, cb_x),
+        border_box_x,
+        border_box_y,
+        content_width,
+        text,
+        context,
+    )?;
+    if reposition_after_measure {
+        let anchor_height =
+            cb_height.expect("the reposition arm only fires with a definite height");
+        let resolved_y = anchor_height + cb_y
+            - margin_bottom
+            - style.offsets.bottom.resolve(cb_width)
+            - laid.border_box.height;
+        if (resolved_y - border_box_y).abs() > f32::EPSILON {
+            border_box_y = resolved_y;
+            let (relaid, _) = layout_box_at(
+                b,
+                Containing::new(cb_width, cb_x),
+                border_box_x,
+                border_box_y,
+                content_width,
+                text,
+                context,
+            )?;
+            laid = relaid;
+        }
+    }
+    let margin_box_height = margin_top + laid.border_box.height + margin_bottom;
+    Ok((laid, margin_box_height))
 }
 
 /// Lays out one box at an explicit border-box origin and content width
@@ -363,6 +647,7 @@ pub(crate) fn layout_box_at(
     border_box_y: f32,
     content_width: f32,
     text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
 ) -> Result<(LaidBox, f32), LayoutError> {
     let style = &b.style;
     let chrome = resolve_chrome(style, containing.width);
@@ -373,16 +658,45 @@ pub(crate) fn layout_box_at(
     let content_x = border_box_x + chrome.left;
     let child_containing = Containing::new(content_width, content_x);
 
+    // The positioning anchor (leg 46, D54): a positioned box anchors its
+    // descendants to its padding box. The height is definite only with a
+    // declared px height (an auto height is unknown until the children
+    // have laid out — recorded).
+    let own_anchor = (style.position != Position::Static).then(|| {
+        let borders = resolve_border_widths(style, containing.width);
+        let padding_top = style.padding.resolve(Side::Top, containing.width).max(0.0);
+        let padding_bottom = style
+            .padding
+            .resolve(Side::Bottom, containing.width)
+            .max(0.0);
+        let height = match style.height {
+            Length::Px(value) if value.is_finite() && value > 0.0 => {
+                Some(value + padding_top + padding_bottom)
+            }
+            _ => None,
+        };
+        PositionAnchor {
+            x: border_box_x + borders.0,
+            y: border_box_y + borders.2,
+            width: (border_box_width - borders.0 - borders.1).max(0.0),
+            height,
+        }
+    });
+    let context = PositionContext {
+        anchor: own_anchor.as_ref().or(context.anchor),
+        icb_width: context.icb_width,
+    };
+
     let (children, next_cursor) = if style.display == Display::Table {
         // Leg 43 (D51): the table flow — captions, row strips, strays.
-        layout_table_flow(b, &child_containing, content_x, cursor, text)?
+        layout_table_flow(b, &child_containing, content_x, cursor, text, &context)?
     } else if style.display == Display::Flex {
         // Leg 44 (D52): the flex row — grown items separated by gaps.
-        crate::flex::layout_flex_flow(b, &child_containing, content_x, cursor, text)?
+        crate::flex::layout_flex_flow(b, &child_containing, content_x, cursor, text, &context)?
     } else if style.display == Display::Grid {
         // Leg 45 (D53): the grid flow — track-sized columns, row-major
         // auto-flow items.
-        crate::grid::layout_grid_flow(b, &child_containing, content_x, cursor, text)?
+        crate::grid::layout_grid_flow(b, &child_containing, content_x, cursor, text, &context)?
     } else {
         layout_child_list(
             b.children.iter(),
@@ -390,6 +704,7 @@ pub(crate) fn layout_box_at(
             style.font_size_px,
             cursor,
             text,
+            &context,
         )?
     };
     cursor = next_cursor;
@@ -494,6 +809,7 @@ pub(crate) fn layout_child_list<'a>(
     font_size_px: f32,
     cursor: f32,
     text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
 ) -> Result<(Vec<LaidChild>, f32), LayoutError> {
     let mut cursor = cursor;
     let mut laid_children = Vec::new();
@@ -519,8 +835,13 @@ pub(crate) fn layout_child_list<'a>(
                 }));
             }
             BoxChild::Block(child_box) => {
-                let (laid, margin_box_height) = layout_box(child_box, *containing, cursor, text)?;
-                cursor += margin_box_height;
+                let (laid, margin_box_height) =
+                    layout_box(child_box, *containing, cursor, text, context)?;
+                // Out-of-flow boxes (leg 46, D54) never advance the
+                // cursor: they leave the normal flow.
+                if !is_out_of_flow(child_box) {
+                    cursor += margin_box_height;
+                }
                 laid_children.push(LaidChild::Block(laid));
             }
         }
@@ -717,6 +1038,7 @@ fn layout_table_flow(
     content_x: f32,
     cursor: f32,
     text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
 ) -> Result<(Vec<LaidChild>, f32), LayoutError> {
     let mut captions: Vec<&BoxChild> = Vec::new();
     let mut rows: Vec<&LayoutBox> = Vec::new();
@@ -732,6 +1054,7 @@ fn layout_table_flow(
         table.style.font_size_px,
         cursor,
         text,
+        context,
     )?;
     laid_children.extend(caption_children);
 
@@ -755,6 +1078,7 @@ fn layout_table_flow(
             cursor,
             child_containing.width,
             text,
+            context,
         )?;
         cursor += height;
         laid_children.push(LaidChild::Block(row_laid));
@@ -768,6 +1092,7 @@ fn layout_table_flow(
         table.style.font_size_px,
         cursor,
         text,
+        context,
     )?;
     laid_children.extend(stray_children);
     Ok((laid_children, cursor))
@@ -798,9 +1123,12 @@ fn collect_table_participants<'a>(
     }
 }
 
-/// Whether a box-tree child is a table cell (leg 43, D51).
+/// Whether a box-tree child is a table cell (leg 43, D51). Out-of-flow
+/// boxes are never cells (leg 46, D54): a positioned "cell" joins the row's
+/// strays, resolving against its containing block like any stray.
 fn is_cell(child: &BoxChild) -> bool {
-    matches!(child, BoxChild::Block(block) if block.style.display == Display::TableCell)
+    matches!(child, BoxChild::Block(block)
+        if block.style.display == Display::TableCell && !is_out_of_flow(block))
 }
 
 /// Lays out one table row as a horizontal strip of cell boxes (leg 43,
@@ -817,6 +1145,7 @@ fn layout_row_strip(
     row_y: f32,
     row_width: f32,
     text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
 ) -> Result<(LaidBox, f32), LayoutError> {
     let containing = Containing::new(row_width, row_x);
     let mut cells: Vec<LaidBox> = Vec::new();
@@ -833,13 +1162,16 @@ fn layout_row_strip(
             let cell_x = row_x + column as f32 * col_width;
             let chrome = resolve_chrome(&cell.style, col_width);
             let content_width = (col_width - chrome.left - chrome.right).max(0.0);
+            // A relative cell shifts by its offsets (leg 46, D54).
+            let (shift_x, shift_y) = relative_shift(&cell.style, col_width);
             let (laid, _) = layout_box_at(
                 cell,
                 Containing::new(col_width, cell_x),
-                cell_x,
-                row_y,
+                cell_x + shift_x,
+                row_y + shift_y,
                 content_width,
                 text,
+                context,
             )?;
             strip_height = strip_height.max(laid.border_box.height);
             cells.push(laid);
@@ -854,6 +1186,7 @@ fn layout_row_strip(
         row.style.font_size_px,
         row_y + strip_height,
         text,
+        context,
     )?;
     let height = strip_height + (stray_cursor - (row_y + strip_height)).max(0.0);
     let mut children: Vec<LaidChild> = cells.into_iter().map(LaidChild::Block).collect();
@@ -1968,5 +2301,287 @@ mod tests {
             }
             other => panic!("expected the stray inline, found {other:?}"),
         }
+    }
+
+    // ---- Positioning v0 (leg 46, D54) ----
+
+    /// The first block child's laid box (panicking otherwise).
+    fn block_of(result: &LayoutResult, index: usize) -> &LaidBox {
+        match &result.root.children[index] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected a block child, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_shift_a_relative_box_without_affecting_siblings() {
+        let result = layout_html(
+            "<body><style>.r { position: relative; left: 20px; top: 10px; \
+             width: 100px } .s { width: 50px }</style>\
+             <div class=\"r\">A</div><div class=\"s\">B</div></body>",
+            640.0,
+        )
+        .unwrap();
+        let relative = block_of(&result, 0);
+        assert_close(relative.border_box.x, 20.0, "left offsets the border box");
+        assert_close(relative.border_box.y, 10.0, "top offsets the border box");
+        assert_close(relative.border_box.width, 100.0, "width unchanged");
+        assert_close(relative.border_box.height, 16.0, "one text line");
+        // The shift moves the content too (children flow from the shifted
+        // origin).
+        let LaidChild::Inline(inline) = &relative.children[0] else {
+            panic!("expected the relative box's inline content");
+        };
+        assert_close(inline.left, 20.0, "content shifts with the box");
+        // The sibling flows past the unshifted margin box: the cursor
+        // never sees the offset.
+        let sibling = block_of(&result, 1);
+        assert_close(sibling.border_box.x, 0.0, "the sibling stays in flow");
+        assert_close(sibling.border_box.y, 16.0, "the cursor ignores the shift");
+    }
+
+    #[test]
+    fn should_shift_a_relative_box_by_right_and_bottom_and_let_left_win() {
+        let result = layout_html(
+            "<body><style>.r { position: relative; right: 15px; bottom: 5px } \
+             .l { position: relative; left: 30px; right: 7px }</style>\
+             <div class=\"r\">A</div><div class=\"l\">B</div></body>",
+            640.0,
+        )
+        .unwrap();
+        let right_bottom = block_of(&result, 0);
+        assert_close(right_bottom.border_box.x, -15.0, "right shifts negatively");
+        assert_close(right_bottom.border_box.y, -5.0, "bottom shifts negatively");
+        // LTR: left wins when both are declared.
+        let left_wins = block_of(&result, 1);
+        assert_close(left_wins.border_box.x, 30.0, "left wins over right");
+        assert_close(left_wins.border_box.y, 16.0, "no vertical offset");
+    }
+
+    #[test]
+    fn should_position_an_absolute_box_against_the_initial_containing_block() {
+        let result = layout_html(
+            "<body><style>.a { position: absolute; top: 20px; left: 30px; \
+             width: 50px; height: 40px } .n { width: 10px }</style>\
+             <div class=\"a\">A</div><div class=\"n\">B</div></body>",
+            640.0,
+        )
+        .unwrap();
+        let absolute = block_of(&result, 0);
+        assert_close(absolute.border_box.x, 30.0, "left against the ICB");
+        assert_close(absolute.border_box.y, 20.0, "top against the ICB");
+        assert_close(absolute.border_box.width, 50.0, "declared width");
+        assert_close(absolute.border_box.height, 40.0, "declared height");
+        // Out-of-flow: the sibling flows at the origin and the document
+        // height ignores the absolute box.
+        let sibling = block_of(&result, 1);
+        assert_close(
+            sibling.border_box.y,
+            0.0,
+            "the cursor skips the absolute box",
+        );
+        assert_close(result.height_px, 16.0, "the absolute box adds no height");
+    }
+
+    #[test]
+    fn should_anchor_an_absolute_box_by_its_right_edge() {
+        let result = layout_html(
+            "<body><style>.a { position: absolute; right: 10px; top: 0; \
+             width: 40px; height: 10px }</style><div class=\"a\">A</div></body>",
+            320.0,
+        )
+        .unwrap();
+        let absolute = block_of(&result, 0);
+        // x = 320 - right - width = 270.
+        assert_close(absolute.border_box.x, 270.0, "the right edge anchors");
+        assert_close(absolute.border_box.y, 0.0, "top anchors");
+    }
+
+    #[test]
+    fn should_stretch_an_absolute_box_between_left_and_right() {
+        let result = layout_html(
+            "<body><style>.a { position: absolute; left: 10px; right: 20px; \
+             top: 5px; height: 10px }</style><div class=\"a\">A</div></body>",
+            320.0,
+        )
+        .unwrap();
+        let absolute = block_of(&result, 0);
+        // Auto width between two anchors fills: 320 - 10 - 20 = 290.
+        assert_close(absolute.border_box.x, 10.0, "left anchors");
+        assert_close(absolute.border_box.width, 290.0, "the width stretches");
+        assert_close(absolute.border_box.y, 5.0, "top anchors");
+    }
+
+    #[test]
+    fn should_shrink_to_fit_an_absolute_box_with_auto_width() {
+        let result = layout_html(
+            "<body><style>.a { position: absolute; left: 4px; top: 0 }</style>\
+             <div class=\"a\">ABC</div></body>",
+            640.0,
+        )
+        .unwrap();
+        let absolute = block_of(&result, 0);
+        // Shrink-to-fit (the max-content approximation): "ABC" measures
+        // 8.0 + 9.6 + 11.2 = 28.8 px at 16 px (the D39 font facts).
+        assert_close(absolute.border_box.x, 4.0, "left anchors");
+        assert_close(absolute.border_box.width, 28.8, "max-content width");
+        assert_close(absolute.border_box.height, 16.0, "the text line fits");
+    }
+
+    #[test]
+    fn should_resolve_an_absolute_box_against_its_positioned_ancestors_padding_box() {
+        let result = layout_html(
+            "<body><style>.p { position: relative; width: 200px; \
+             border: 2px solid; padding: 10px } \
+             .a { position: absolute; top: 0; left: 0; width: 30px; height: 20px }</style>\
+             <div class=\"p\"><div class=\"a\">A</div></div></body>",
+            640.0,
+        )
+        .unwrap();
+        let positioned = block_of(&result, 0);
+        assert_close(positioned.border_box.width, 224.0, "200 + 20 + 4");
+        assert_close(
+            positioned.border_box.height,
+            24.0,
+            "the absolute child adds no height",
+        );
+        // The anchor is the ancestor's padding box: the border box at (0,
+        // 0) inset by the 2 px border -> (2, 2).
+        let absolute = match &positioned.children[0] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the absolute child, found {other:?}"),
+        };
+        assert_close(absolute.border_box.x, 2.0, "the padding-box origin");
+        assert_close(absolute.border_box.y, 2.0, "the padding-box origin");
+        assert_close(absolute.border_box.width, 30.0, "declared width");
+    }
+
+    #[test]
+    fn should_bottom_anchor_against_a_definite_height_ancestor() {
+        let result = layout_html(
+            "<body><style>.p { position: relative; height: 100px } \
+             .a { position: absolute; bottom: 10px; left: 0; width: 20px; height: 30px }</style>\
+             <div class=\"p\"><div class=\"a\">A</div></div></body>",
+            640.0,
+        )
+        .unwrap();
+        let positioned = block_of(&result, 0);
+        let absolute = match &positioned.children[0] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the absolute child, found {other:?}"),
+        };
+        // y = 100 - bottom - height = 60.
+        assert_close(absolute.border_box.y, 60.0, "bottom against the ancestor");
+        assert_close(absolute.border_box.x, 0.0, "left anchors");
+    }
+
+    #[test]
+    fn should_fall_back_to_static_position_for_bottom_anchoring_with_an_auto_height_ancestor() {
+        let result = layout_html(
+            "<body><style>.p { position: relative } \
+             .f { width: 10px; height: 10px } \
+             .a { position: absolute; bottom: 10px; left: 0; width: 20px }</style>\
+             <div class=\"p\"><div class=\"f\"></div><div class=\"a\">A</div></div></body>",
+            640.0,
+        )
+        .unwrap();
+        let positioned = block_of(&result, 0);
+        let absolute = match &positioned.children[1] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the absolute child, found {other:?}"),
+        };
+        // The anchor's auto height is unknown at discovery: bottom falls
+        // back to the static position (the recorded v0 fallback) — the
+        // cursor after the 10 px sibling.
+        assert_close(absolute.border_box.y, 10.0, "the static-position fallback");
+        assert_close(absolute.border_box.x, 0.0, "left anchors");
+    }
+
+    #[test]
+    fn should_treat_fixed_as_absolute_against_the_viewport() {
+        let result = layout_html(
+            "<body><style>.p { position: relative; padding: 20px } \
+             .f { position: fixed; top: 5px; left: 7px; width: 20px; height: 10px }</style>\
+             <div class=\"p\"><div class=\"f\">A</div></div></body>",
+            640.0,
+        )
+        .unwrap();
+        let positioned = block_of(&result, 0);
+        let fixed = match &positioned.children[0] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the fixed child, found {other:?}"),
+        };
+        // Fixed ignores the positioned ancestor: the ICB applies even
+        // though the ancestor's padding box starts at (20, 20).
+        assert_close(fixed.border_box.x, 7.0, "the viewport applies");
+        assert_close(fixed.border_box.y, 5.0, "the viewport applies");
+    }
+
+    #[test]
+    fn should_lay_out_an_absolute_child_of_a_flex_container_outside_the_row() {
+        let result = layout_html(
+            "<body><style>.f { display: flex; width: 200px } \
+             .i { width: 40px; height: 20px } \
+             .a { position: absolute; top: 3px; left: 5px; width: 10px; height: 10px }</style>\
+             <div class=\"f\"><div class=\"i\">A</div><div class=\"a\">B</div></div></body>",
+            640.0,
+        )
+        .unwrap();
+        let container = block_of(&result, 0);
+        // The absolute child is not a flex item: the row holds one 40 px
+        // item and the row height is its 20 px.
+        assert_eq!(
+            container.children.len(),
+            2,
+            "the item plus the absolute box"
+        );
+        let item = match &container.children[0] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the flex item, found {other:?}"),
+        };
+        assert_close(item.border_box.width, 40.0, "the item's basis");
+        assert_close(container.border_box.height, 20.0, "the row height");
+        let absolute = match &container.children[1] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the absolute child, found {other:?}"),
+        };
+        assert_close(absolute.border_box.x, 5.0, "left against the ICB");
+        assert_close(absolute.border_box.y, 3.0, "top against the ICB");
+    }
+
+    #[test]
+    fn should_lay_out_an_absolute_child_of_a_grid_container_outside_the_grid() {
+        let result = layout_html(
+            "<body><style>.g { display: grid; width: 200px } \
+             .i { height: 20px } \
+             .a { position: absolute; top: 3px; left: 5px; width: 10px; height: 10px }</style>\
+             <div class=\"g\"><div class=\"i\">A</div><div class=\"a\">B</div></div></body>",
+            640.0,
+        )
+        .unwrap();
+        let container = block_of(&result, 0);
+        // The absolute child is not a grid item: one implicit column
+        // holds the single stretched item.
+        assert_eq!(
+            container.children.len(),
+            2,
+            "the item plus the absolute box"
+        );
+        let item = match &container.children[0] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the grid item, found {other:?}"),
+        };
+        assert_close(
+            item.border_box.width,
+            200.0,
+            "the implicit column stretches",
+        );
+        assert_close(container.border_box.height, 20.0, "the row height");
+        let absolute = match &container.children[1] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the absolute child, found {other:?}"),
+        };
+        assert_close(absolute.border_box.x, 5.0, "left against the ICB");
+        assert_close(absolute.border_box.y, 3.0, "top against the ICB");
     }
 }

@@ -50,6 +50,13 @@ pub struct LayoutBox {
 
 /// One content slot of a [`LayoutBox`]: a nested block box, or a group of
 /// inline content (D34/D39).
+// The size difference between the variants comes from `LayoutBox`'s growth
+// with `BoxStyle` (leg 46's positioning fields pushed it past clippy's
+// `large_enum_variant` threshold — leg 45's grid track list started it);
+// boxing the `Block` variant would be a breaking API change for every
+// box-tree consumer (layout, flex, grid, the table flow), and this enum is
+// transient per-slot tree state — the difference is a few bytes per box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum BoxChild {
     /// A nested block-level box.

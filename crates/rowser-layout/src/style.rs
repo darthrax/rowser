@@ -110,6 +110,36 @@ pub struct BoxStyle {
     /// (recorded v0). `grid-template-rows` is not parsed in v0 — rows are
     /// auto-sized (recorded refinement).
     pub grid_template_columns: Vec<Track>,
+    /// The `position` keyword (leg 46, D54): the box's positioning scheme.
+    /// `Static` flows; `Relative` flows plus offsets; `Absolute`/`Fixed`
+    /// leave the flow for their containing block. Not inherited.
+    pub position: Position,
+    /// The `top`/`right`/`bottom`/`left` offset declarations (leg 46,
+    /// D54), in [`Sides`] shorthand order. `Auto` = unspecified; the
+    /// layout resolves them per the positioning scheme. Not inherited.
+    pub offsets: Sides,
+}
+
+/// The `position` property (leg 46, D54): the v0 subset of CSS positioning.
+///
+/// `Sticky` and the overflow/fragmentation interplay are recorded
+/// refinements; floats are a separate recorded gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Position {
+    /// The box participates in normal flow (the initial value).
+    #[default]
+    Static,
+    /// The box participates in normal flow, then shifts by its offsets
+    /// (siblings and the cursor never see the shift).
+    Relative,
+    /// The box leaves normal flow and positions against its nearest
+    /// positioned ancestor's padding box (or the initial containing
+    /// block when there is none).
+    Absolute,
+    /// Like [`Position::Absolute`], but always against the initial
+    /// containing block (the viewport). v0 caveat: the translate-only
+    /// scroll seam moves fixed boxes with the content (recorded).
+    Fixed,
 }
 
 impl Default for BoxStyle {
@@ -136,6 +166,8 @@ impl Default for BoxStyle {
             flex_basis: Length::Auto,
             gap: Length::Px(0.0),
             grid_template_columns: Vec::new(),
+            position: Position::Static,
+            offsets: Sides::all(Length::Auto),
         }
     }
 }
@@ -222,6 +254,17 @@ impl BoxStyle {
                     self.grid_template_columns = tracks;
                 }
             }
+            "position" => match value.trim().to_ascii_lowercase().as_str() {
+                "static" => self.position = Position::Static,
+                "relative" => self.position = Position::Relative,
+                "absolute" => self.position = Position::Absolute,
+                "fixed" => self.position = Position::Fixed,
+                _ => {}
+            },
+            "top" => apply_length(value, |length| self.offsets.top = length),
+            "right" => apply_length(value, |length| self.offsets.right = length),
+            "bottom" => apply_length(value, |length| self.offsets.bottom = length),
+            "left" => apply_length(value, |length| self.offsets.left = length),
             _ => {} // Unknown property: v0 applies nothing (D34).
         }
     }
@@ -624,7 +667,9 @@ mod tests {
     fn should_ignore_unknown_properties() {
         let mut style = BoxStyle::default();
         let parent = BoxStyle::default();
-        style.apply("position", "absolute", &parent);
+        // `position` became a known property at leg 46 (D54); these are
+        // still unknown to v0.
+        style.apply("z-index", "10", &parent);
         style.apply("text-align", "center", &parent);
         assert_eq!(
             style,
@@ -670,6 +715,63 @@ mod tests {
             Sides::all(Length::Px(1.0)),
             "declared margin still applies"
         );
+    }
+
+    #[test]
+    fn should_apply_position_keywords_and_ignore_unknown_ones() {
+        let parent = BoxStyle::default();
+        let mut style = BoxStyle::default();
+        style.apply("position", "static", &parent);
+        assert_eq!(style.position, Position::Static);
+        style.apply("position", "relative", &parent);
+        assert_eq!(style.position, Position::Relative);
+        style.apply("position", "absolute", &parent);
+        assert_eq!(style.position, Position::Absolute);
+        style.apply("position", "fixed", &parent);
+        assert_eq!(style.position, Position::Fixed);
+        // Unknown keywords drop leniently (the v0 recovery posture).
+        style.apply("position", "sticky", &parent);
+        assert_eq!(style.position, Position::Fixed);
+    }
+
+    #[test]
+    fn should_apply_offset_lengths() {
+        let parent = BoxStyle::default();
+        let mut style = BoxStyle::default();
+        assert_eq!(
+            style.offsets,
+            Sides::all(Length::Auto),
+            "offsets start at auto"
+        );
+        style.apply("top", "10px", &parent);
+        assert_eq!(style.offsets.top, Length::Px(10.0));
+        style.apply("right", "50%", &parent);
+        assert_eq!(style.offsets.right, Length::Percent(50.0));
+        style.apply("bottom", "auto", &parent);
+        assert_eq!(style.offsets.bottom, Length::Auto);
+        // Garbage drops leniently; the prior value survives.
+        style.apply("left", "garbage", &parent);
+        assert_eq!(style.offsets.left, Length::Auto);
+    }
+
+    #[test]
+    fn should_not_inherit_position_or_offsets() {
+        // A positioned parent does not leak `position`/offsets into its
+        // children (they are not v0 inherited properties).
+        let sheet = rowser_css::parse("p { color: red }");
+        let element = element("p", None);
+        let ancestors: Vec<&Element> = Vec::new();
+        let parent = BoxStyle {
+            position: Position::Absolute,
+            offsets: Sides {
+                top: Length::Px(9.0),
+                ..Sides::all(Length::Auto)
+            },
+            ..BoxStyle::default()
+        };
+        let style = compute_style(&element, &ancestors, &sheet, &parent);
+        assert_eq!(style.position, Position::Static);
+        assert_eq!(style.offsets, Sides::all(Length::Auto));
     }
 
     #[test]

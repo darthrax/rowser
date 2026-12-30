@@ -5,7 +5,9 @@
 //! flex item — block children keep their box, and an inline group becomes
 //! an anonymous flex item (the CSS anonymous-flex-item rule) carrying the
 //! container's inherited text properties but no margin, padding, border, or
-//! background.
+//! background. Out-of-flow children (leg 46, D54) are not items: they lay
+//! out against their containing block with the container's content origin
+//! as the static-position hint (recorded approximation).
 //!
 //! Main-size algorithm (the `flex: <number>` / `gap` subset the fixture
 //! suite needs):
@@ -29,7 +31,10 @@
 //! do outside a flex container.
 
 use crate::box_tree::{BoxChild, LayoutBox};
-use crate::layout::{Containing, TextLayout, layout_box_at, max_content_width, resolve_chrome};
+use crate::layout::{
+    Containing, PositionContext, TextLayout, is_out_of_flow, layout_box, layout_box_at,
+    max_content_width, relative_shift, resolve_chrome,
+};
 use crate::style::{BoxStyle, Display};
 use crate::values::{Length, Side};
 
@@ -56,15 +61,25 @@ impl<'a> FlexItem<'a> {
 
 /// Lays out one `display: flex` box's content as a horizontal row of items
 /// (leg 44, D52). Returns the laid children and the advanced cursor.
+///
+/// Out-of-flow children (leg 46, D54) are not flex items: they lay out
+/// against their containing block with the container's content origin as
+/// the static-position hint (the recorded v0 approximation).
 pub(crate) fn layout_flex_flow(
     container: &LayoutBox,
     containing: &Containing,
     content_x: f32,
     cursor: f32,
     text: &TextLayout<'_>,
+    context: &PositionContext<'_>,
 ) -> Result<(Vec<crate::layout::LaidChild>, f32), crate::layout::LayoutError> {
+    let out_of_flow: Vec<&BoxChild> = container
+        .children
+        .iter()
+        .filter(|child| matches!(child, BoxChild::Block(block) if is_out_of_flow(block)))
+        .collect();
     let items = collect_flex_items(&container.children, &container.style);
-    if items.is_empty() {
+    if items.is_empty() && out_of_flow.is_empty() {
         return Ok((Vec::new(), cursor));
     }
 
@@ -124,14 +139,17 @@ pub(crate) fn layout_flex_flow(
             0.0
         };
         let content_width = (base.content + share).max(0.0);
-        let border_x = content_x + cursor_x + base.margin_left;
+        // A relative item shifts by its offsets (leg 46, D54).
+        let (shift_x, shift_y) = relative_shift(&item.as_box().style, containing.width);
+        let border_x = content_x + cursor_x + base.margin_left + shift_x;
         let (laid, margin_box_height) = layout_box_at(
             item.as_box(),
             Containing::new(containing.width, border_x),
             border_x,
-            cursor,
+            cursor + shift_y,
             content_width,
             text,
+            context,
         )?;
         cursor_x += base.margin_left
             + base.chrome_left
@@ -141,6 +159,20 @@ pub(crate) fn layout_flex_flow(
             + gap;
         row_height = row_height.max(margin_box_height);
         laid_children.push(crate::layout::LaidChild::Block(laid));
+    }
+
+    // Out-of-flow children lay out after the row (leg 46, D54).
+    for child in out_of_flow {
+        if let BoxChild::Block(block) = child {
+            let (laid, _) = layout_box(
+                block,
+                Containing::new(containing.width, content_x),
+                cursor,
+                text,
+                context,
+            )?;
+            laid_children.push(crate::layout::LaidChild::Block(laid));
+        }
     }
 
     Ok((laid_children, cursor + row_height))
@@ -157,13 +189,15 @@ struct FlexItemBase {
 }
 
 /// Builds the flex items: block children stay themselves; inline groups
-/// become anonymous items (leg 44, D52).
+/// become anonymous items (leg 44, D52). Out-of-flow block children are
+/// not items (leg 46, D54 — the caller lays them out separately).
 fn collect_flex_items<'a>(children: &'a [BoxChild], container: &BoxStyle) -> Vec<FlexItem<'a>> {
     children
         .iter()
-        .map(|child| match child {
-            BoxChild::Block(block) => FlexItem::Box(block),
-            BoxChild::Inline(segments) => FlexItem::Anonymous(Box::new(LayoutBox {
+        .filter_map(|child| match child {
+            BoxChild::Block(block) if is_out_of_flow(block) => None,
+            BoxChild::Block(block) => Some(FlexItem::Box(block)),
+            BoxChild::Inline(segments) => Some(FlexItem::Anonymous(Box::new(LayoutBox {
                 // The anonymous item carries the container's inherited
                 // text properties but none of its box chrome (the CSS
                 // anonymous-box rule).
@@ -176,7 +210,7 @@ fn collect_flex_items<'a>(children: &'a [BoxChild], container: &BoxStyle) -> Vec
                     ..BoxStyle::default()
                 },
                 children: vec![BoxChild::Inline(segments.clone())],
-            })),
+            }))),
         })
         .collect()
 }
