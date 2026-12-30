@@ -5,8 +5,9 @@ no Chromium, no system WebView. The engine core (HTML/CSS/DOM/layout/style/event
 renderer/shell) is our code; only non-engine infrastructure may be crates.
 
 > **Status: development in progress.** The Relay chain is dispatched and active (approved
-> 2026-12-29); the Cargo workspace is bootstrapped, `rowser-app` presents the placeholder page in
-> a winit window through the wgpu backend — falling back to an empty window when no usable GPU
+> 2026-12-29); the Cargo workspace is bootstrapped, `rowser-app` presents the embedded default
+> start page (leg 42, D50 — the D36-recorded default-render switch) in a winit window through the
+> wgpu backend — falling back to an empty window when no usable GPU
 > exists (headless-safe), the Phase 1 render core is landing (paint display list + CPU rasterizer,
 > headless screenshot pipeline, image decode/resize/cache in `rowser-image`, wgpu windowed
 > presentation, font discovery + CSS-like matching, text shaping, glyph rasterization, font
@@ -86,7 +87,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > decision D49 (leg 41) — an MCP server plus a WebDriver-compatible
 > automation endpoint as a thin control plane over the shell/devtools
 > APIs (human-approved P1 scope); implementation lands after the
-> browser shell exists. This repository holds
+> browser shell exists. The windowed entry presents the embedded start
+> page by default since leg 42 (D50 — the D36-recorded
+> default-render switch; the D24 placeholder remains the `--screenshot`
+> reference). This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
@@ -121,7 +125,7 @@ automatically ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Workflow r
 ## Try it
 
 ```sh
-cargo run -p rowser-app             # placeholder window (needs a display; Xvfb is fine)
+cargo run -p rowser-app             # default start-page window (needs a display; Xvfb is fine)
 cargo run -p rowser-app -- --smoke  # headless smoke check
 cargo run -p rowser-app -- --exit-after 1000  # bounded window run (CI/headless)
 cargo run -p rowser-app -- fixtures/site-smoke/styles.html  # window showing a real page (leg 17, D36)
