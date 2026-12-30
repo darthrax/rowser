@@ -187,9 +187,11 @@ impl JsEngine {
     /// malformed realm state is [`ScriptError::Engine`].
     ///
     /// The event shape mirrors `element.click()` (D58): type `click`,
-    /// bubbles, cancelable; v0 dispatch is single-target, so `bubbles` is
-    /// inert (recorded). Listener jobs drain at the dispatch checkpoint
-    /// (the D57 event-loop order).
+    /// bubbles, cancelable. Since D61 the dispatch walks the propagation
+    /// path: the click fires at the element, then bubbles (window →
+    /// document → body → … order reversed) — window- and body-level
+    /// delegation listeners fire for windowed clicks. Listener jobs drain
+    /// at the dispatch checkpoint (the D57 event-loop order).
     ///
     /// # Examples
     ///
@@ -589,6 +591,44 @@ mod tests {
             engine.evaluate("window.__second").expect("valid source"),
             ScriptValue::Number(1.0),
             "the second document's element received its click"
+        );
+    }
+
+    #[test]
+    fn should_deliver_a_windowed_click_to_window_and_body_listeners_by_bubbling() {
+        // D61: the click event bubbles — a windowed click on a hydrated
+        // element now reaches the delegation surfaces (the window and the
+        // body), not just the clicked element's own listeners.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document = rowser_dom::parse("<body><button id=\"b\">AB</button></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        engine
+            .evaluate(
+                "window.addEventListener('click', function (e) { \
+                 window.__window = (window.__window || 0) + 1; \
+                 window.__target = e.target === document.getElementById('b'); }); \
+                 document.body.addEventListener('click', function () { \
+                 window.__body = (window.__body || 0) + 1; });",
+            )
+            .expect("the registrations evaluate");
+        assert!(
+            engine.dispatch_click(1).expect("the dispatch resolves"),
+            "the hydrated button is found"
+        );
+        assert_eq!(
+            engine.evaluate("window.__window").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the window's listener fired for the bubbled click"
+        );
+        assert_eq!(
+            engine.evaluate("window.__target").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the event still carries the clicked element as its target"
+        );
+        assert_eq!(
+            engine.evaluate("window.__body").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the body's listener fired on the way to the window"
         );
     }
 }

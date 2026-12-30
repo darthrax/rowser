@@ -12,8 +12,9 @@
 //! vendored-engine type crosses this crate's API.
 //!
 //! The surface is the script-side DOM: nodes are created and linked through
-//! these bindings. Hydration from a parsed HTML document and the windowed
-//! click→dispatch wiring are later slices (recorded refinements).
+//! these bindings. Hydration from a parsed HTML document (D59) and the
+//! windowed click→dispatch wiring (D60) ride atop this surface; the
+//! propagation walk (D61) reads the `parent` links these bindings maintain.
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -34,7 +35,7 @@ const DOM_STATE_PROPERTY: &str = "__rowser_script_dom";
 /// The state `kind` values (the discriminator every reader checks).
 pub(crate) const KIND_ELEMENT: &str = "element";
 const KIND_TEXT: &str = "text";
-const KIND_DOCUMENT: &str = "document";
+pub(crate) const KIND_DOCUMENT: &str = "document";
 
 /// The step cap for every tree walk (the text-content collector, the
 /// `getElementById` search, and the ancestor guard): a tampered or cyclic
@@ -124,7 +125,7 @@ pub(crate) fn state_kids(state: &JsObject, context: &mut Context) -> JsResult<Js
 
 /// The state's `parent` link (`None` for a detached node). Fail-closed on
 /// anything but an object, null, or undefined.
-fn state_parent(state: &JsObject, context: &mut Context) -> JsResult<Option<JsObject>> {
+pub(crate) fn state_parent(state: &JsObject, context: &mut Context) -> JsResult<Option<JsObject>> {
     let value = state.get(JsString::from("parent"), context)?;
     if value.is_null() || value.is_undefined() {
         return Ok(None);
@@ -133,6 +134,40 @@ fn state_parent(state: &JsObject, context: &mut Context) -> JsResult<Option<JsOb
         .as_object()
         .map(Some)
         .ok_or_else(|| type_error("the DOM node state is malformed"))
+}
+
+/// Whether `object` carries DOM state at all (the hidden property absent).
+/// A target without state is a plain object — the realm's global object or
+/// a borrowed-method object; the propagation walk (D61) treats those as
+/// detached. Present-but-malformed state is not "absent": the callers read
+/// it through [`node_state`], which fails closed (the D56 class).
+pub(crate) fn has_node_state(object: &JsObject, context: &mut Context) -> JsResult<bool> {
+    let value = object.get(JsString::from(DOM_STATE_PROPERTY), context)?;
+    Ok(!value.is_undefined())
+}
+
+/// The node's ancestor chain, innermost first: `[node, parent, ..., root]`.
+/// The propagation walk (D61) reads it to build the event path. Fail-closed
+/// on a self-loop cycle (the `appendChild` guard's message) and on a chain
+/// deeper than the walk cap — a tampered cycle fails closed instead of
+/// hanging (the [`MAX_WALK_STEPS`] discipline).
+pub(crate) fn ancestor_chain(node: &JsObject, context: &mut Context) -> JsResult<Vec<JsObject>> {
+    let mut chain = vec![node.clone()];
+    let mut current = node.clone();
+    for _ in 0..MAX_WALK_STEPS {
+        let state = node_state(&current, context)?;
+        match state_parent(&state, context)? {
+            None => return Ok(chain),
+            Some(parent) => {
+                if parent == current {
+                    return Err(type_error("the DOM parent chain is malformed"));
+                }
+                chain.push(parent.clone());
+                current = parent;
+            }
+        }
+    }
+    Err(type_error("the DOM parent chain is too deep"))
 }
 
 /// The state's `text` data (text nodes only). Fail-closed on a

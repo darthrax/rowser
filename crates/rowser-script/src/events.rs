@@ -11,13 +11,21 @@
 //! any object the methods are borrowed onto); per-element targets arrive with
 //! the DOM bridge.
 //!
-//! Dispatch is single-target (no bubbling or capture — there is no tree
-//! yet): listeners fire in registration order, `stopImmediatePropagation`
-//! skips the rest, `stopPropagation` is recorded but inert on a single
-//! target, a throwing listener ends the dispatch without consuming the
-//! registration (browsers report-and-continue — the v0 seam fails closed,
-//! recorded), and promise jobs drain when the dispatch completes (the
-//! microtask checkpoint). Every failure stays fail-closed on the
+//! Dispatch walks the realm tree (D61): the target's `parent` chain builds
+//! the propagation path — the window (the realm's global object) joins it
+//! ahead of the document when the chain root is the document — and the
+//! event runs capture phase (outermost inward, `capture: true`
+//! registrations), at-target (registration order, both kinds), and bubble
+//! phase (innermost outward, gated on the event's `bubbles` flag). A target
+//! without DOM state (the global object, a borrowed-method plain object) or
+//! a detached node is its own path — the window never joins. Listeners fire
+//! in registration order per node; `stopImmediatePropagation` skips the rest
+//! of the node and every later node; `stopPropagation` completes the current
+//! node's listeners and halts every later node (the spec scoping); a
+//! throwing listener ends the dispatch without consuming the registration
+//! (browsers report-and-continue — the v0 seam fails closed, recorded); and
+//! promise jobs drain when the dispatch completes (the microtask checkpoint).
+//! Every failure stays fail-closed on the
 //! [`ScriptError`](crate::ScriptError) taxonomy — nothing panics, and no
 //! vendored-engine type crosses this crate's API.
 
@@ -310,9 +318,10 @@ fn prevent_default_shim(
     Ok(JsValue::undefined())
 }
 
-/// The `stopPropagation()` method: sets the flag. On v0's single-target
-/// dispatch the flag is inert for later listeners on the same target (the
-/// spec scopes it to other nodes — recorded).
+/// The `stopPropagation()` method: sets the flag. It scopes to other nodes:
+/// the current node's remaining listeners still run, every later node stays
+/// silent (the spec scoping — D61 made the flag real; on v0's single-node
+/// paths it was inert).
 fn stop_propagation_shim(
     this: &JsValue,
     _args: &[JsValue],
@@ -347,9 +356,12 @@ fn stop_immediate_propagation_shim(
 /// The `addEventListener(type, callback, options?)` method: registers
 /// `callback` for `type` on `this`. The type must be a string and the
 /// callback callable (native `TypeError` otherwise — the D56 fail-closed
-/// form); the options argument (`capture`/`once`/`passive`) is ignored in v0
-/// (recorded — capture ordering needs a tree). Identical registrations are
-/// not deduplicated (recorded refinement).
+/// form); the options argument carries the `capture` flag (D61): a boolean
+/// is the browser shorthand, an object's `capture` field is read (absent →
+/// `false`), anything else fails closed (the D57 class — the Web IDL
+/// coercion is a recorded refinement). `once`/`passive` stay ignored
+/// (recorded). Identical registrations are not deduplicated (recorded
+/// refinement).
 ///
 /// Crate-visible: the DOM bridge attaches the same shim to every element so
 /// elements work as event targets (D58).
@@ -364,6 +376,7 @@ pub(crate) fn add_event_listener_shim(
     if !callback.is_callable() {
         return Err(type_error("addEventListener expects a callable callback"));
     }
+    let capture = read_listener_capture(args.get_or_undefined(2), context)?;
 
     let store = ensure_listeners_store(&target, context)?;
     let next_id = read_next_id(&store, context)?;
@@ -375,6 +388,7 @@ pub(crate) fn add_event_listener_shim(
             Attribute::all(),
         )
         .property(JsString::from("callback"), callback, Attribute::all())
+        .property(JsString::from("capture"), capture, Attribute::all())
         .build();
     let incremented = next_id
         .checked_add(1)
@@ -392,7 +406,9 @@ pub(crate) fn add_event_listener_shim(
 /// The `removeEventListener(type, callback)` method: removes the first
 /// matching registration (type + callback identity, registration order). A
 /// non-callable callback removes nothing (the browser behaviour); an absent
-/// store or an unknown pair is a no-op.
+/// store or an unknown pair is a no-op. The capture qualifier does not
+/// participate in the match (recorded D61 refinement — a capture-registered
+/// listener is removed by a bare call too).
 ///
 /// Crate-visible: the DOM bridge attaches the same shim to every element
 /// (D58).
@@ -412,7 +428,7 @@ pub(crate) fn remove_event_listener_shim(
         let entries = entries_object(&store, context)?;
         let mut registrations = collect_registrations(&entries, context)?;
         registrations.sort_by_key(|registration| registration.0);
-        for (id, stored_type, stored_callback) in registrations {
+        for (id, stored_type, stored_callback, _capture) in registrations {
             if stored_type != event_type {
                 continue;
             }
@@ -429,9 +445,10 @@ pub(crate) fn remove_event_listener_shim(
     Ok(JsValue::undefined())
 }
 
-/// The `dispatchEvent(event)` method: runs the event over `this`'s
-/// listeners. The event must be an object with a string `type` (fail-closed
-/// otherwise); the dispatch itself rides [`dispatch_event_object`].
+/// The `dispatchEvent(event)` method: runs the event over `this` and its
+/// ancestors/descendants per the propagation path (D61). The event must be
+/// an object with a string `type` (fail-closed otherwise); the dispatch
+/// itself rides [`dispatch_event_object`].
 ///
 /// Crate-visible: the DOM bridge attaches the same shim to every element
 /// (D58).
@@ -451,14 +468,19 @@ pub(crate) fn dispatch_event_shim(
 
 /// The dispatch core over an already-resolved target and event object.
 ///
-/// `target`/`currentTarget` are set to the target before the listeners run;
-/// the matching registrations fire in registration order;
-/// `stopImmediatePropagation` skips the rest; a throwing listener ends the
-/// dispatch without consuming the registration (recorded); promise jobs
-/// queued by listeners drain when the dispatch completes (the microtask
-/// checkpoint); the return is `!(cancelable && defaultPrevented)` (the spec
-/// dispatch result). Crate-visible: the `dispatchEvent` shim and the DOM
-/// bridge's `click()` share it (D58).
+/// `target` is set before the phases; `currentTarget` tracks the firing
+/// node. The propagation path (D61) runs capture phase (outermost inward,
+/// `capture` registrations), at-target (registration order — both kinds),
+/// and bubble phase (innermost outward, gated on the event's `bubbles`
+/// flag); a target without DOM state or a detached node is its own path.
+/// `stopPropagation` completes the current node's listeners and halts every
+/// later node; `stopImmediatePropagation` skips the rest of the node and
+/// every later node; a throwing listener ends the dispatch without
+/// consuming the registration (recorded); promise jobs queued by listeners
+/// drain when the dispatch completes (the microtask checkpoint); the return
+/// is `!(cancelable && defaultPrevented)` (the spec dispatch result).
+/// Crate-visible: the `dispatchEvent` shim and the DOM bridge's `click()`
+/// share it (D58).
 pub(crate) fn dispatch_event_object(
     context: &mut Context,
     target: &JsObject,
@@ -486,31 +508,55 @@ pub(crate) fn dispatch_event_object(
         context,
     )?;
 
+    let path = propagation_path(context, target)?;
+    let bubbles = read_flag(event, "bubbles", context)?;
     let event_value = JsValue::from(event.clone());
-    let mut registrations = match listeners_store(target, context)? {
-        Some(store) => {
-            let entries = entries_object(&store, context)?;
-            collect_registrations(&entries, context)?
-                .into_iter()
-                .filter(|(_, stored_type, _)| *stored_type == event_type)
-                .collect::<Vec<_>>()
-        }
-        None => Vec::new(),
-    };
-    registrations.sort_by_key(|registration| registration.0);
 
-    for (_id, _stored_type, callback) in registrations {
-        if read_flag(event, STOP_IMMEDIATE_PROPAGATION_FLAG, context)? {
+    // Capture phase: outermost → the target's parent.
+    for node in path[..path.len() - 1].iter() {
+        if stopped(context, event)? {
             break;
         }
-        let callable = callback
-            .as_callable()
-            .ok_or_else(|| type_error("a registered event listener is no longer callable"))?;
-        callable.call(
-            &JsValue::from(target.clone()),
-            std::slice::from_ref(&event_value),
+        set_current_target(context, node, event)?;
+        invoke_phase(
             context,
+            node,
+            &event_value,
+            &event_type,
+            Phase::Capture,
+            event,
         )?;
+    }
+
+    // At-target: registration order, capture and non-capture alike.
+    if !stopped(context, event)? {
+        set_current_target(context, target, event)?;
+        invoke_phase(
+            context,
+            target,
+            &event_value,
+            &event_type,
+            Phase::AtTarget,
+            event,
+        )?;
+    }
+
+    // Bubble phase (gated on the event's `bubbles` flag): innermost outward.
+    if bubbles {
+        for node in path[..path.len() - 1].iter().rev() {
+            if stopped(context, event)? {
+                break;
+            }
+            set_current_target(context, node, event)?;
+            invoke_phase(
+                context,
+                node,
+                &event_value,
+                &event_type,
+                Phase::Bubble,
+                event,
+            )?;
+        }
     }
 
     // The microtask checkpoint: jobs queued by listeners drain when the
@@ -520,6 +566,106 @@ pub(crate) fn dispatch_event_object(
     let cancelable = read_flag(event, "cancelable", context)?;
     let prevented = read_flag(event, "defaultPrevented", context)?;
     Ok(!(cancelable && prevented))
+}
+
+/// The dispatch phase a node's listeners run in (D61).
+enum Phase {
+    /// Capture: only `capture: true` registrations fire.
+    Capture,
+    /// At-target: every registration fires, in registration order.
+    AtTarget,
+    /// Bubble: only `capture: false` registrations fire.
+    Bubble,
+}
+
+/// Whether the dispatch is stopped between nodes: either stop flag set by
+/// any listener so far halts the later nodes (the spec scoping —
+/// `stopPropagation` completes the current node's listeners first).
+fn stopped(context: &mut Context, event: &JsObject) -> JsResult<bool> {
+    Ok(read_flag(event, STOP_PROPAGATION_FLAG, context)?
+        || read_flag(event, STOP_IMMEDIATE_PROPAGATION_FLAG, context)?)
+}
+
+/// Points the event's `currentTarget` at the firing node.
+fn set_current_target(context: &mut Context, node: &JsObject, event: &JsObject) -> JsResult<()> {
+    event
+        .set(
+            JsString::from("currentTarget"),
+            JsValue::from(node.clone()),
+            true,
+            context,
+        )
+        .map(|_| ())
+}
+
+/// Runs one node's listeners for one phase: the matching registrations fire
+/// in registration order with `this` = the firing node (the spec's
+/// currentTarget identity); `stopImmediatePropagation` skips the rest.
+fn invoke_phase(
+    context: &mut Context,
+    node: &JsObject,
+    event_value: &JsValue,
+    event_type: &str,
+    phase: Phase,
+    event: &JsObject,
+) -> JsResult<()> {
+    let mut registrations = match listeners_store(node, context)? {
+        Some(store) => {
+            let entries = entries_object(&store, context)?;
+            collect_registrations(&entries, context)?
+                .into_iter()
+                .filter(|(_, stored_type, _, _)| *stored_type == event_type)
+                .collect::<Vec<_>>()
+        }
+        None => Vec::new(),
+    };
+    registrations.sort_by_key(|registration| registration.0);
+
+    for (_id, _stored_type, callback, capture) in registrations {
+        if read_flag(event, STOP_IMMEDIATE_PROPAGATION_FLAG, context)? {
+            break;
+        }
+        let matches = match phase {
+            Phase::Capture => capture,
+            Phase::Bubble => !capture,
+            Phase::AtTarget => true,
+        };
+        if !matches {
+            continue;
+        }
+        let callable = callback
+            .as_callable()
+            .ok_or_else(|| type_error("a registered event listener is no longer callable"))?;
+        callable.call(
+            &JsValue::from(node.clone()),
+            std::slice::from_ref(event_value),
+            context,
+        )?;
+    }
+    Ok(())
+}
+
+/// Builds the propagation path for a dispatch: outermost first, the target
+/// last. A target without DOM state (the realm's global object, a
+/// borrowed-method plain object) is its own path — the window never joins a
+/// detached target. An attached target walks its `parent` chain to the root;
+/// when the root is the document, the realm's global object (the `window`
+/// target) joins the path ahead of it — the browser's window → document → …
+/// shape. Fail-closed on a tampered chain (the D56 class).
+fn propagation_path(context: &mut Context, target: &JsObject) -> JsResult<Vec<JsObject>> {
+    if !crate::dom::has_node_state(target, context)? {
+        return Ok(vec![target.clone()]);
+    }
+    let mut path: Vec<JsObject> = crate::dom::ancestor_chain(target, context)?;
+    path.reverse(); // innermost-first → outermost-first
+    let root = path
+        .first()
+        .ok_or_else(|| type_error("the DOM parent chain is malformed"))?;
+    let root_state = crate::dom::node_state(root, context)?;
+    if crate::dom::state_kind(&root_state, context)? == crate::dom::KIND_DOCUMENT {
+        path.insert(0, context.global_object());
+    }
+    Ok(path)
 }
 
 /// The target's hidden listener store, if present. Fail-closed on a
@@ -575,14 +721,16 @@ fn read_next_id(store: &JsObject, context: &mut Context) -> JsResult<u32> {
         .map_err(|_| type_error("the listener registration id space is exhausted"))
 }
 
-/// Collects the registrations as `(id, type, callback)` triples. Malformed
-/// entries (a non-object value, a non-string type, a non-numeric key) are
-/// skipped rather than registered — the store is host-written and
-/// page-tampering is the recorded D56 refinement class.
+/// Collects the registrations as `(id, type, callback, capture)` quadruples.
+/// Malformed entries (a non-object value, a non-string type, a non-numeric
+/// key) are skipped rather than registered — the store is host-written and
+/// page-tampering is the recorded D56 refinement class. A missing or
+/// non-boolean `capture` reads as `false` (the fail-toward-inert tamper
+/// direction).
 fn collect_registrations(
     entries: &JsObject,
     context: &mut Context,
-) -> JsResult<Vec<(u32, String, JsValue)>> {
+) -> JsResult<Vec<(u32, String, JsValue, bool)>> {
     let mut registrations = Vec::new();
     for key in entries.own_property_keys(context)? {
         let id = match &key {
@@ -609,9 +757,37 @@ fn collect_registrations(
             .map(|text| text.to_std_string_lossy())
             .unwrap_or_default();
         let callback = entry.get(JsString::from("callback"), context)?;
-        registrations.push((id, stored_type, callback));
+        let capture = read_flag(&entry, "capture", context)?;
+        registrations.push((id, stored_type, callback, capture));
     }
     Ok(registrations)
+}
+
+/// Reads the listener options' `capture` flag (D61): undefined/null →
+/// `false`; a boolean → the boolean (the browser shorthand); an object →
+/// its `capture` field (absent → `false`). Anything else fails closed (the
+/// D57 fail-closed class — the browser's Web IDL coercion is a recorded
+/// refinement).
+fn read_listener_capture(value: &JsValue, context: &mut Context) -> JsResult<bool> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(false);
+    }
+    if value.is_boolean() {
+        return Ok(value.as_boolean().unwrap_or(false));
+    }
+    let options = value
+        .as_object()
+        .ok_or_else(|| type_error("the listener options must be an object or a boolean"))?;
+    let capture = options.get(JsString::from("capture"), context)?;
+    if capture.is_undefined() {
+        return Ok(false);
+    }
+    if !capture.is_boolean() {
+        return Err(type_error(
+            "the listener options' capture must be a boolean",
+        ));
+    }
+    Ok(capture.as_boolean().unwrap_or(false))
 }
 
 /// Reads one boolean flag off an object. A missing or non-boolean flag reads
@@ -1021,6 +1197,275 @@ mod tests {
             engine.evaluate("ids").expect("valid source"),
             ScriptValue::String("true,true".to_owned()),
             "the dispatch fields point at the target"
+        );
+    }
+
+    // --- Event propagation v0 (leg 53, D61) ---------------------------------
+    //
+    // The realm tree exists (the D58 node state carries `parent`; hydration
+    // links it), so a dispatch walks the propagation path: capture phase
+    // (outermost inward), at-target (registration order), bubble phase
+    // (innermost outward, gated on the event's `bubbles` flag).
+
+    /// The three-level attached tree the propagation tests share, written
+    /// inline in each fixture: the realm body carries `div`, which carries
+    /// `inner` — the propagation path for `inner` is window → document →
+    /// body → div → inner (D61).
+    #[test]
+    fn should_bubble_an_event_to_ancestor_listeners_when_the_event_bubbles() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     inner.addEventListener('x', function (e) { \
+                         order += 'inner:' + (e.target === inner) + ',' \
+                             + (e.currentTarget === inner) + ',' + (this === inner) + ';'; \
+                     }); \
+                     div.addEventListener('x', function (e) { \
+                         order += 'div:' + (e.target === inner) + ',' \
+                             + (e.currentTarget === div) + ',' + (this === div) + ';'; \
+                     }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("inner:true,true,true;div:true,true,true;".to_owned()),
+            "the event fires at the target, then bubbles to the parent — the target \
+             stays, currentTarget/`this` track the firing node"
+        );
+    }
+
+    #[test]
+    fn should_not_reach_ancestor_listeners_when_the_event_does_not_bubble() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     inner.addEventListener('x', function () { order += 'inner'; }); \
+                     div.addEventListener('x', function () { order += 'div'; }); \
+                     inner.dispatchEvent(new Event('x')); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("inner".to_owned()),
+            "a non-bubbling event fires at the target only (the spec default)"
+        );
+    }
+
+    #[test]
+    fn should_run_capture_listeners_from_the_outermost_node_inward() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     window.addEventListener('x', function () { order += 'window,'; }, \
+                         { capture: true }); \
+                     div.addEventListener('x', function (e) { \
+                         order += 'div:' + (e.currentTarget === div) + ','; \
+                     }, { capture: true }); \
+                     inner.addEventListener('x', function () { order += 'inner'; }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("window,div:true,inner".to_owned()),
+            "the capture phase runs outermost inward — window before div before the target"
+        );
+    }
+
+    #[test]
+    fn should_run_at_target_listeners_in_registration_order_regardless_of_capture() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     inner.addEventListener('x', function () { order += 'a'; }); \
+                     inner.addEventListener('x', function () { order += 'b'; }, \
+                         { capture: true }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("ab".to_owned()),
+            "at the target, capture and non-capture listeners fire in registration order"
+        );
+    }
+
+    #[test]
+    fn should_accept_the_boolean_capture_shorthand_when_options_is_a_boolean() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     div.addEventListener('x', function () { order += 'div,'; }, true); \
+                     inner.addEventListener('x', function () { order += 'inner'; }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("div,inner".to_owned()),
+            "the boolean options shorthand registers a capture listener (the browser form)"
+        );
+    }
+
+    #[test]
+    fn should_stop_between_nodes_when_stop_propagation_is_called_on_a_child() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     inner.addEventListener('x', function (e) { \
+                         order += 'a'; \
+                         e.stopPropagation(); \
+                         order += 'b'; \
+                     }); \
+                     inner.addEventListener('x', function () { order += 'c'; }); \
+                     div.addEventListener('x', function () { order += 'div'; }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("abc".to_owned()),
+            "stopPropagation scopes to other nodes — the same-target listeners still run, \
+             the parent stays silent"
+        );
+    }
+
+    #[test]
+    fn should_stop_the_whole_dispatch_when_a_capture_listener_stops_propagation() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     div.addEventListener('x', function (e) { \
+                         order += 'div'; \
+                         e.stopPropagation(); \
+                     }, { capture: true }); \
+                     inner.addEventListener('x', function () { order += 'inner'; }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("div".to_owned()),
+            "a capture-phase stopPropagation halts the dispatch before the target"
+        );
+    }
+
+    #[test]
+    fn should_stop_everything_after_the_target_when_stop_immediate_propagation_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var order = ''; \
+                     inner.addEventListener('x', function (e) { \
+                         order += 'a'; \
+                         e.stopImmediatePropagation(); \
+                         order += 'b'; \
+                     }); \
+                     inner.addEventListener('x', function () { order += 'c'; }); \
+                     div.addEventListener('x', function () { order += 'div'; }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("ab".to_owned()),
+            "stopImmediatePropagation skips the rest of the target and all later nodes"
+        );
+    }
+
+    #[test]
+    fn should_not_reach_the_window_when_the_target_is_detached() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; var g = 0; \
+                     el.addEventListener('x', function () { n += 1; }); \
+                     addEventListener('x', function () { g += 1; }); \
+                     el.dispatchEvent(new Event('x', { bubbles: true })); \
+                     n + ',' + g"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,0".to_owned()),
+            "a detached node's path is the node alone — the window never joins"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_parent_chain_is_cyclic() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var div = document.createElement('div'); \
+                 document.body.appendChild(div); \
+                 document.body.__rowser_script_dom.parent = document.body; \
+                 div.dispatchEvent(new Event('x', { bubbles: true }))",
+            )
+            .expect_err("a self-loop parent chain fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(!message(&error).is_empty(), "the error carries a message");
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_listener_options_are_malformed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("addEventListener('x', function () {}, 42);")
+            .expect_err("a non-object, non-boolean options argument fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate("addEventListener('x', function () {}, { capture: 'yes' });")
+            .expect_err("a non-boolean capture flag fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
         );
     }
 }
