@@ -17,8 +17,10 @@
 //! D61), then selector queries (`querySelector`/`querySelectorAll` over the
 //! realm tree — the `rowser-css` selector subset, D62), then the document
 //! event trio (`document` as a first-class event target — document
-//! delegation over the D61 propagation path, D63). `fetch`/XHR ride
-//! later slices; the engine type never leaks past this crate's public API.
+//! delegation over the D61 propagation path, D63), then inline script
+//! execution (the page-load script pass over the source tree — report-and-
+//! continue, D73). `fetch`/XHR ride later slices; the engine type never
+//! leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
@@ -27,6 +29,7 @@ mod engine;
 mod events;
 mod hydration;
 mod query;
+mod scripts;
 mod timers;
 
-pub use engine::{JsEngine, ScriptError, ScriptValue};
+pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};

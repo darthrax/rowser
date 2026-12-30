@@ -1054,6 +1054,10 @@ impl WindowApp {
             );
             return;
         }
+        // D73: the page-load script step over the fetched document — the
+        // new page's inline scripts execute; failures report and the page
+        // survives (report-and-continue).
+        execute_page_scripts(&mut script, page.document(), &result.final_url.to_string());
         let content_height = page.content_height();
         self.base_url = Some(result.final_url);
         self.page = Some(page);
@@ -1264,6 +1268,21 @@ fn resolve_url_page(
     Ok((page, scroll, framebuffer, result.final_url))
 }
 
+/// The page-load script step (D73): the presented page's inline classic
+/// scripts execute in document order over the hydrated realm — the D72
+/// RAWTEXT bodies are now run. Report-and-continue (the browser posture):
+/// each failure reports with its 1-based position and the page survives;
+/// the realm-level failures stay fail-closed at the hydrate step (D36).
+fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, origin: &str) {
+    let report = script.execute_inline_scripts(document);
+    for (position, error) in report.errors.iter().enumerate() {
+        eprintln!(
+            "rowser-app: inline script {} failed at {origin} ({error})",
+            position + 1
+        );
+    }
+}
+
 /// Presents the embedded default start page (D50), the real content of the
 /// HTML file at `html` when given (leg 17, D36), or the document fetched
 /// from `url` (leg 61, D69), through the wgpu
@@ -1317,6 +1336,15 @@ pub(crate) fn run(
     script
         .hydrate(page.document())
         .map_err(WindowError::Script)?;
+    // D73: the page-load script step — the presented page's inline classic
+    // scripts execute over the hydrated realm; a script's failure reports
+    // and the page survives (report-and-continue).
+    let origin = match (url, html) {
+        (Some(url), _) => url.to_string(),
+        (None, Some(path)) => path.display().to_string(),
+        (None, None) => "the default page".to_owned(),
+    };
+    execute_page_scripts(&mut script, page.document(), &origin);
     let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
     let mut app = WindowApp {
         deadline: exit_after.map(|duration| Instant::now() + duration),
@@ -1425,6 +1453,7 @@ mod tests {
         script
             .hydrate(page.document())
             .expect("the presented page hydrates");
+        execute_page_scripts(&mut script, page.document(), "the test page");
         WindowApp {
             deadline: None,
             failure: None,
@@ -1540,6 +1569,72 @@ mod tests {
         // carry no listeners; the surface just builds).
         let app = app_over(default_page::HTML);
         assert!(app.script.is_some(), "the script surface builds");
+    }
+
+    // --- Inline script execution (leg 65, D73) --------------------------------
+    //
+    // The page-load script step: the presented page's inline classic
+    // scripts execute in document order over the hydrated realm — the
+    // D72 RAWTEXT bodies are now run. Report-and-continue: a script's
+    // failure reports and the page survives.
+
+    #[test]
+    fn should_execute_an_inline_script_when_the_page_loads() {
+        // The windowed build path runs the page's inline script — the
+        // script's global binding survives into the presented realm.
+        let mut app = app_over("<body><script>window.__ran = 6 * 7;</script></body>");
+        let ran = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("window.__ran")
+            .expect("valid source");
+        assert_eq!(
+            ran,
+            rowser_script::ScriptValue::Number(42.0),
+            "the inline script executed at page load"
+        );
+    }
+
+    #[test]
+    fn should_report_a_failing_inline_script_and_keep_the_page() {
+        // Report-and-continue (the browser posture): the throwing script
+        // reports (the helper logged it); the sibling still runs and the
+        // page survives.
+        let mut app = app_over(
+            "<body><script>throw new Error('boom');</script>\
+             <script>window.__after = 1;</script></body>",
+        );
+        assert!(app.script.is_some(), "the page survived the failure");
+        let after = app
+            .script
+            .as_mut()
+            .expect("the script surface")
+            .evaluate("window.__after")
+            .expect("valid source");
+        assert_eq!(
+            after,
+            rowser_script::ScriptValue::Number(1.0),
+            "the sibling script ran despite the failure"
+        );
+    }
+
+    #[test]
+    fn should_skip_external_scripts_when_the_page_loads() {
+        // A `src` script rides the fetch glue (the recorded later slice) —
+        // the page-load pass never evaluates its body.
+        let mut app = app_over("<body><script src=\"app.js\">window.__no = 1;</script></body>");
+        let typeof_no = app
+            .script
+            .as_mut()
+            .expect("the script surface")
+            .evaluate("typeof window.__no")
+            .expect("valid source");
+        assert_eq!(
+            typeof_no,
+            rowser_script::ScriptValue::String("undefined".to_owned()),
+            "the src script's body never evaluated"
+        );
     }
 
     // --- Keyboard button activation (leg 56, D64) -----------------------------

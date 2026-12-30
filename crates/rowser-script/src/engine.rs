@@ -231,6 +231,68 @@ impl JsEngine {
             .map_err(|error| classify(&error))?;
         Ok(true)
     }
+
+    /// Runs the page-load script pass over a document (D73): every inline
+    /// classic script the gate admits (the `scripts` module's set — no
+    /// `src`, no `nomodule`, a JavaScript-or-absent `type`) evaluates in
+    /// document order over the hydrated realm.
+    ///
+    /// **Report-and-continue** (the browser posture): each script
+    /// evaluates independently; a script's failure — its own
+    /// [`ScriptError`] — lands in the [`InlineScriptReport`] and never
+    /// fails the page or its siblings. The method is infallible at the
+    /// realm level: the collection walks finite, acyclic source data, and
+    /// every evaluation outcome is data (the D56–D59 fail-closed class
+    /// governs the hydrate step, which this pass follows).
+    ///
+    /// The v0 ordering is the whole-document approximation: the page
+    /// hydrates first, so a script sees every element regardless of its
+    /// own position (the parse-time-execution refinement stays recorded).
+    /// Promise jobs and timers a script schedules do not run here — they
+    /// ride the event-loop tick (the recorded next slice).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::{JsEngine, ScriptValue};
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// let document = rowser_dom::parse("<script>window.__ran = 6 * 7;</script>");
+    /// engine.hydrate(&document).expect("the page hydrates");
+    /// let report = engine.execute_inline_scripts(&document);
+    /// assert_eq!(report.executed, 1);
+    /// assert!(report.errors.is_empty());
+    /// assert_eq!(
+    ///     engine.evaluate("window.__ran").expect("valid source"),
+    ///     ScriptValue::Number(42.0),
+    /// );
+    /// ```
+    pub fn execute_inline_scripts(&mut self, document: &Document) -> InlineScriptReport {
+        let mut report = InlineScriptReport::default();
+        for body in crate::scripts::collect_inline_scripts(document) {
+            match self.context.eval(Source::from_bytes(&body)) {
+                Ok(_) => report.executed += 1,
+                Err(error) => report.errors.push(classify(&error)),
+            }
+        }
+        report
+    }
+}
+
+/// The outcome of one inline-script pass over a hydrated page (D73).
+///
+/// Report-and-continue accounting: [`executed`](Self::executed) counts the
+/// gated-in scripts that evaluated without failing, and
+/// [`errors`](Self::errors) carries each failure in document order — no
+/// script's failure ever fails the page or its siblings (the browser
+/// posture).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineScriptReport {
+    /// The gated-in scripts that evaluated without failing.
+    pub executed: usize,
+    /// The failures in document order, each carrying the engine's
+    /// rendered message (the [`ScriptError`] taxonomy).
+    pub errors: Vec<ScriptError>,
 }
 
 /// The completion value of a JavaScript evaluation at the seam boundary (D55).
