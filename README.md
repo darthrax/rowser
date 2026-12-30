@@ -67,7 +67,9 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > strip, review card; leg 36 adds batch 8 — eight media and utility
 > shapes: video player, image gallery, avatar list, keyboard
 > shortcuts, badge row, loading skeleton, code diff, notification
-> stack — seventy-five fixtures), while the
+> stack; leg 37 adds batch 9 — eight data and productivity shapes:
+> calendar week, chart bars, file list, kanban column, release notes,
+> sitemap, table of contents, toolbar — eighty-three fixtures), while the
 > `scripts/verify.sh`
 > Rust gate is green. This repository holds
 > the plan, the locked decisions, the
