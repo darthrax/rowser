@@ -4,11 +4,14 @@
 //! D3/D13): the vendored engine owns only ECMAScript; all bindings, timers, and the
 //! DOM bridge are our code. Phase 3 lands the seam in slices — this module is the
 //! first: pure ECMAScript evaluation behind a typed, fail-closed boundary
-//! ([`JsEngine`], D55). DOM bridging, timers, and `fetch`/XHR ride later slices;
-//! the engine type never leaks past this crate's public API.
+//! ([`JsEngine`], D55), then the event-loop surface (promise-job flushing and the
+//! `setTimeout`/`clearTimeout` timer queue over a host-driven virtual clock, D56).
+//! DOM bridging and `fetch`/XHR ride later slices; the engine type never leaks past
+//! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
 mod engine;
+mod timers;
 
 pub use engine::{JsEngine, ScriptError, ScriptValue};

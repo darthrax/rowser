@@ -15,6 +15,8 @@
 use boa_engine::{Context, JsError, JsValue, Source};
 use std::fmt;
 
+use crate::timers;
+
 /// A persistent JavaScript evaluation realm behind the typed seam (D55).
 ///
 /// One [`JsEngine`] owns one vendored-engine context, so state declared in
@@ -24,13 +26,17 @@ use std::fmt;
 /// the shell's event loop owns it (a recorded D55 refinement).
 #[derive(Debug)]
 pub struct JsEngine {
-    context: Context,
+    /// The vendored-engine realm. Crate-visible: the timer bindings (D56)
+    /// drive the realm through the seam's typed methods.
+    pub(crate) context: Context,
 }
 
 impl JsEngine {
     /// Builds the engine with the vendored engine's default realm (builtins,
-    /// globals). Fail-closed: a construction failure is an
-    /// [`ScriptError::Engine`], never a panic.
+    /// globals), plus the event-loop surface the shell drives: the timer
+    /// globals `setTimeout`/`clearTimeout` over a hidden realm store, and the
+    /// host-driven virtual clock (D56). Fail-closed: a construction failure
+    /// is a [`ScriptError::Engine`], never a panic.
     ///
     /// # Examples
     ///
@@ -40,9 +46,10 @@ impl JsEngine {
     /// let engine = JsEngine::new().expect("the engine builds");
     /// ```
     pub fn new() -> Result<Self, ScriptError> {
-        let context = Context::builder()
+        let mut context = Context::builder()
             .build()
             .map_err(|error| ScriptError::Engine(error.to_string()))?;
+        timers::install(&mut context)?;
         Ok(Self { context })
     }
 
@@ -55,8 +62,8 @@ impl JsEngine {
     /// recursion, loop iterations) is a [`ScriptError::Engine`]. Every error
     /// carries the engine's rendered message.
     ///
-    /// v0 evaluates synchronously and does not run scheduled promise jobs
-    /// (recorded D55 refinement — the job queue rides the event-loop slice).
+    /// v0 evaluates synchronously; scheduled promise jobs do not run here —
+    /// they ride [`run_jobs`](JsEngine::run_jobs) and the timer pass (D56).
     ///
     /// # Examples
     ///
@@ -75,6 +82,29 @@ impl JsEngine {
             Ok(value) => Ok(to_script_value(&value)),
             Err(error) => Err(classify(&error)),
         }
+    }
+
+    /// Runs every pending promise job (microtask) to completion — the
+    /// event loop's microtask checkpoint (D56). Fail-closed on a job's own
+    /// failure via the [`ScriptError`] taxonomy.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::{JsEngine, ScriptValue};
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .evaluate("var done = 0; Promise.resolve().then(function () { done = 1; });")
+    ///     .expect("valid source");
+    /// engine.run_jobs().expect("the jobs flush");
+    /// assert_eq!(
+    ///     engine.evaluate("done").expect("valid source"),
+    ///     ScriptValue::Number(1.0)
+    /// );
+    /// ```
+    pub fn run_jobs(&mut self) -> Result<(), ScriptError> {
+        self.context.run_jobs().map_err(|error| classify(&error))
     }
 }
 
@@ -132,8 +162,9 @@ impl std::error::Error for ScriptError {}
 /// Classifies a vendored-engine error onto the seam taxonomy: parse failures
 /// surface as native `SyntaxError`s, the engine's runtime limits surface as
 /// engine errors, and everything else (thrown values, `TypeError` & co.) is
-/// a runtime failure.
-fn classify(error: &JsError) -> ScriptError {
+/// a runtime failure. Crate-visible: the timer bindings (D56) map their own
+/// native failures through it.
+pub(crate) fn classify(error: &JsError) -> ScriptError {
     let is_syntax = error.as_native().is_some_and(|native| native.is_syntax());
     if is_syntax {
         ScriptError::Syntax(error.to_string())

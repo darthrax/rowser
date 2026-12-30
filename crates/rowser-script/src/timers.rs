@@ -1,0 +1,575 @@
+//! Event-loop v0: promise-job flushing and the timer queue over the JS seam
+//! (docs/decisions.md D56, leg 48).
+//!
+//! The seam's first host bindings live here: `setTimeout`/`clearTimeout` as
+//! non-constructible globals, backed by a hidden timer store in the realm
+//! (nextId/clock/entries), and the host-driven virtual clock the shell's
+//! event loop will drive. Firing is deadline-ordered (ties in registration
+//! order, the HTML timer-task order), the due set is snapshotted before
+//! firing, and promise jobs drain between callbacks (the event-loop order).
+//! Every failure stays fail-closed on the [`ScriptError`](crate::ScriptError)
+//! taxonomy — nothing panics, and no vendored-engine type crosses this
+//! crate's API.
+
+use boa_engine::{
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    object::ObjectInitializer,
+    property::{Attribute, PropertyKey},
+};
+
+use crate::engine::{JsEngine, ScriptError, classify};
+
+/// Maps a vendored-engine failure onto the seam taxonomy ([`classify`] in
+/// the engine module, by value — the timer bindings own every error they
+/// map; D55's taxonomy, D56's call sites).
+fn seam_error(error: JsError) -> ScriptError {
+    classify(&error)
+}
+
+/// The hidden global property carrying the timer store (nextId/clock/
+/// entries). Page script could inspect or tamper with it — the v0 realm has
+/// no isolation beyond the seam (recorded D56 refinement).
+const STORE_PROPERTY: &str = "__rowser_script_timer_store";
+
+/// Installs the timer store and the `setTimeout`/`clearTimeout` globals into
+/// a fresh realm. Called from [`JsEngine::new`](crate::JsEngine::new);
+/// fail-closed — a construction failure is a [`ScriptError::Engine`].
+pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
+    let entries = ObjectInitializer::new(context).build();
+    let store = ObjectInitializer::new(context)
+        .property(JsString::from("nextId"), 1u32, Attribute::all())
+        .property(JsString::from("clock"), 0u64, Attribute::all())
+        .property(JsString::from("entries"), entries, Attribute::all())
+        .build();
+    context
+        .global_object()
+        .set(JsString::from(STORE_PROPERTY), store, true, context)
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+
+    context
+        .register_global_builtin_callable(
+            JsString::from("setTimeout"),
+            2,
+            NativeFunction::from_fn_ptr(set_timeout_shim),
+        )
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    context
+        .register_global_builtin_callable(
+            JsString::from("clearTimeout"),
+            2,
+            NativeFunction::from_fn_ptr(clear_timeout_shim),
+        )
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    Ok(())
+}
+
+impl JsEngine {
+    /// Sets the virtual clock (milliseconds since realm start) the timer
+    /// queue fires against. The clock is host-driven: the shell's event loop
+    /// advances it (wall time today, whatever it needs later); page script
+    /// never does. Fail-closed on a malformed store (a [`ScriptError`]
+    /// mapping of the realm's own failure — the store is ours to write).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::JsEngine;
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .evaluate("var fired = 0; setTimeout(function () { fired = 1; }, 50);")
+    ///     .expect("valid source");
+    /// engine.set_clock(50).expect("the clock advances");
+    /// assert_eq!(engine.run_due_timers().expect("the timer fires"), 1);
+    /// ```
+    pub fn set_clock(&mut self, milliseconds: u64) -> Result<(), ScriptError> {
+        let context = &mut self.context;
+        let store = timer_store(context).map_err(seam_error)?;
+        store
+            .set(
+                JsString::from("clock"),
+                JsValue::from(milliseconds),
+                true,
+                context,
+            )
+            .map_err(seam_error)?;
+        Ok(())
+    }
+
+    /// Fires every timer whose deadline has arrived at the current virtual
+    /// clock, and returns how many ran.
+    ///
+    /// The due set is snapshotted before firing (a timer scheduled during the
+    /// pass waits for the next one), entries fire in deadline order with ties
+    /// in registration order, and promise jobs drain between callbacks (the
+    /// event-loop order). A callback that throws ends the pass with the
+    /// error — its entry is already consumed, and the remaining due timers
+    /// stay queued for the next pass (browsers report-and-continue; the v0
+    /// seam fails closed — recorded D56 refinement).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::JsEngine;
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .evaluate("var fired = 0; setTimeout(function () { fired = 1; }, 100);")
+    ///     .expect("valid source");
+    /// assert_eq!(engine.run_due_timers().expect("nothing due yet"), 0);
+    /// engine.set_clock(100).expect("the clock advances");
+    /// assert_eq!(engine.run_due_timers().expect("the timer fires"), 1);
+    /// ```
+    pub fn run_due_timers(&mut self) -> Result<u32, ScriptError> {
+        let context = &mut self.context;
+        let store = timer_store(context).map_err(seam_error)?;
+        let clock = read_clock(&store, context).map_err(seam_error)?;
+        let entries = entries_object(&store, context).map_err(seam_error)?;
+
+        let mut due = collect_due_entries(&entries, clock, context).map_err(seam_error)?;
+        due.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+        let this = JsValue::from(context.global_object());
+        let mut fired = 0u32;
+        for (_deadline, id, callback) in due {
+            // Consume the entry before firing: a throwing callback is spent,
+            // like a browser's timer task.
+            entries
+                .delete_property_or_throw(JsString::from(id.to_string()), context)
+                .map_err(seam_error)?;
+            let callable = callback
+                .as_callable()
+                .ok_or_else(|| {
+                    JsError::from_native(
+                        JsNativeError::typ()
+                            .with_message("a scheduled timer callback is no longer callable"),
+                    )
+                })
+                .map_err(seam_error)?;
+            callable.call(&this, &[], context).map_err(seam_error)?;
+            // The event-loop order: microtasks drain between timer callbacks.
+            context.run_jobs().map_err(seam_error)?;
+            fired += 1;
+        }
+        Ok(fired)
+    }
+}
+
+/// Collects the entries whose deadline has arrived at `clock`, as
+/// `(deadline, id, callback)` triples. Malformed entries (a non-object value,
+/// an unreadable deadline, a non-numeric key) are skipped rather than due —
+/// the store is host-written and page-tampering is a recorded refinement.
+fn collect_due_entries(
+    entries: &JsObject,
+    clock: u64,
+    context: &mut Context,
+) -> Result<Vec<(u64, u32, JsValue)>, JsError> {
+    let mut due = Vec::new();
+    for key in entries.own_property_keys(context)? {
+        let id = match &key {
+            PropertyKey::Index(index) => index.get(),
+            PropertyKey::String(text) => match text.to_std_string_lossy().parse::<u32>() {
+                Ok(id) => id,
+                Err(_) => continue,
+            },
+            PropertyKey::Symbol(_) => continue,
+        };
+        let entry = match entries
+            .get(JsString::from(id.to_string()), context)?
+            .as_object()
+        {
+            Some(entry) => entry,
+            None => continue,
+        };
+        let deadline = entry
+            .get(JsString::from("due"), context)?
+            .to_number(context)?;
+        if !deadline.is_finite() || deadline < 0.0 {
+            continue;
+        }
+        let deadline = deadline as u64;
+        if deadline > clock {
+            continue;
+        }
+        let callback = entry.get(JsString::from("callback"), context)?;
+        due.push((deadline, id, callback));
+    }
+    Ok(due)
+}
+
+/// The `setTimeout(callback, delay)` global (D56): schedules `callback` to
+/// run when the virtual clock reaches `clock + delay`, and returns the timer
+/// id. The callback must be callable (the browser string form is a recorded
+/// refinement — not in v0); the delay coerces by ToNumber and clamps
+/// negatives/NaN/infinities to zero (the browser clamp). Fail-closed: a
+/// non-callable callback or a malformed store is a native `TypeError`.
+fn set_timeout_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let callback = args.get_or_undefined(0).clone();
+    if !callback.is_callable() {
+        return Err(JsError::from_native(
+            JsNativeError::typ().with_message("setTimeout expects a callable callback"),
+        ));
+    }
+    let delay = args.get_or_undefined(1).to_number(context)?;
+    let delay = if delay.is_finite() && delay > 0.0 {
+        delay as u64
+    } else {
+        0
+    };
+
+    let store = timer_store(context)?;
+    let next_id = read_next_id(&store, context)?;
+    let clock = read_clock(&store, context)?;
+    let due = clock.saturating_add(delay);
+
+    let entry = ObjectInitializer::new(context)
+        .property(JsString::from("callback"), callback, Attribute::all())
+        .property(JsString::from("due"), due, Attribute::all())
+        .build();
+    let id = next_id;
+    let incremented = id.checked_add(1).ok_or_else(|| {
+        JsError::from_native(JsNativeError::typ().with_message("the timer id space is exhausted"))
+    })?;
+    let entries = entries_object(&store, context)?;
+    entries.set(JsString::from(id.to_string()), entry, true, context)?;
+    store.set(
+        JsString::from("nextId"),
+        JsValue::from(incremented),
+        true,
+        context,
+    )?;
+    Ok(JsValue::from(id))
+}
+
+/// The `clearTimeout(id)` global (D56): removes the timer entry, if any.
+/// An unknown or non-numeric id is a no-op (the browser behaviour); the
+/// return is always `undefined`.
+fn clear_timeout_shim(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_number(context)?;
+    if id.is_finite() && id >= 0.0 {
+        let store = timer_store(context)?;
+        let entries = entries_object(&store, context)?;
+        entries.delete_property_or_throw(JsString::from((id as u64).to_string()), context)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+/// The hidden timer store off the realm's global object. Fail-closed: a
+/// missing or non-object store is a native `TypeError` (the realm was built
+/// by [`install`] — anything else is tampering or corruption).
+fn timer_store(context: &mut Context) -> JsResult<JsObject> {
+    let value = context
+        .global_object()
+        .get(JsString::from(STORE_PROPERTY), context)?;
+    value.as_object().ok_or_else(|| {
+        JsError::from_native(
+            JsNativeError::typ().with_message("the timer store is missing from the realm"),
+        )
+    })
+}
+
+/// The store's `entries` table. Fail-closed like [`timer_store`].
+fn entries_object(store: &JsObject, context: &mut Context) -> JsResult<JsObject> {
+    let value = store.get(JsString::from("entries"), context)?;
+    value.as_object().ok_or_else(|| {
+        JsError::from_native(
+            JsNativeError::typ().with_message("the timer entries table is malformed"),
+        )
+    })
+}
+
+/// The store's `nextId` counter as a [`u32`] (the id space — `PropertyKey`'s
+/// numeric keys cap at `NonMaxU32`). Fail-closed on a malformed counter.
+fn read_next_id(store: &JsObject, context: &mut Context) -> JsResult<u32> {
+    let value = store
+        .get(JsString::from("nextId"), context)?
+        .to_number(context)?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(JsError::from_native(
+            JsNativeError::typ().with_message("the timer id counter is malformed"),
+        ));
+    }
+    u32::try_from(value as u64).map_err(|_| {
+        JsError::from_native(JsNativeError::typ().with_message("the timer id space is exhausted"))
+    })
+}
+
+/// The store's `clock` as milliseconds. Fail-closed on a malformed clock.
+fn read_clock(store: &JsObject, context: &mut Context) -> JsResult<u64> {
+    let value = store
+        .get(JsString::from("clock"), context)?
+        .to_number(context)?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(JsError::from_native(
+            JsNativeError::typ().with_message("the timer clock is malformed"),
+        ));
+    }
+    Ok(value as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JsEngine, ScriptError};
+    use crate::engine::ScriptValue;
+
+    #[test]
+    fn should_flush_queued_promise_jobs_when_run_jobs_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var y = 0; Promise.resolve().then(function () { y = 1; });")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.evaluate("y").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "the job is pending before run_jobs"
+        );
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("y").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the flushed job ran"
+        );
+    }
+
+    #[test]
+    fn should_fire_a_scheduled_timer_when_the_clock_reaches_its_delay() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("setTimeout(function () { fired = 7; }, 100);")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("no timers due at clock 0"),
+            0,
+            "nothing fires before the delay elapses"
+        );
+        assert_eq!(
+            engine.evaluate("typeof fired").expect("valid source"),
+            ScriptValue::String("undefined".to_owned()),
+            "the callback has not run"
+        );
+        engine.set_clock(100).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the due timer fires"
+        );
+        assert_eq!(
+            engine.evaluate("fired").expect("valid source"),
+            ScriptValue::Number(7.0),
+            "the callback ran"
+        );
+    }
+
+    #[test]
+    fn should_return_a_numeric_timer_id_when_set_timeout_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("typeof setTimeout(function () {}, 1)")
+                .expect("valid source evaluates"),
+            ScriptValue::String("number".to_owned()),
+            "the timer id is a number"
+        );
+    }
+
+    #[test]
+    fn should_start_timer_ids_at_one_and_keep_them_monotonic_when_timers_are_scheduled_in_sequence()
+    {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var a = setTimeout(function () {}, 1); \
+                     var b = setTimeout(function () {}, 1); \
+                     var c = setTimeout(function () {}, 1); \
+                     a + ',' + b + ',' + c"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,2,3".to_owned()),
+            "ids start at 1 and increase"
+        );
+    }
+
+    #[test]
+    fn should_fire_timers_in_deadline_order_when_delays_differ() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var order = []; \
+                 setTimeout(function () { order.push('a'); }, 200); \
+                 setTimeout(function () { order.push('b'); }, 50);",
+            )
+            .expect("valid source evaluates");
+        engine.set_clock(200).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("both timers are due"),
+            2,
+            "both due timers fire"
+        );
+        assert_eq!(
+            engine.evaluate("order.join(',')").expect("valid source"),
+            ScriptValue::String("b,a".to_owned()),
+            "the shorter delay fires first (deadline order, not registration order)"
+        );
+    }
+
+    #[test]
+    fn should_cancel_a_timer_when_clear_timeout_removes_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var tid = setTimeout(function () { fired = 1; }, 10);")
+            .expect("valid source evaluates");
+        engine
+            .evaluate("clearTimeout(tid);")
+            .expect("valid source evaluates");
+        engine.set_clock(100).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("nothing is due"),
+            0,
+            "the cancelled timer never fires"
+        );
+        assert_eq!(
+            engine.evaluate("typeof fired").expect("valid source"),
+            ScriptValue::String("undefined".to_owned()),
+            "the cancelled callback never ran"
+        );
+    }
+
+    #[test]
+    fn should_ignore_clear_timeout_when_the_id_is_unknown() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("clearTimeout(999);")
+                .expect("an unknown id is a no-op"),
+            ScriptValue::Undefined,
+            "clearTimeout returns undefined"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_the_callback_is_not_callable() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("setTimeout(42, 10);")
+            .expect_err("a non-callable callback fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_stop_firing_and_report_the_error_when_a_timer_callback_throws() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "setTimeout(function () { throw new Error('boom'); }, 1); \
+                 setTimeout(function () { fired = 1; }, 1);",
+            )
+            .expect("valid source evaluates");
+        engine.set_clock(1).expect("the clock advances");
+        let error = engine
+            .run_due_timers()
+            .expect_err("a throwing callback fails the pass closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .run_due_timers()
+                .expect("the remaining timer still fires"),
+            1,
+            "the pass stops at the throw; the next pass fires what remains"
+        );
+        assert_eq!(
+            engine.evaluate("fired").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the surviving callback ran"
+        );
+    }
+
+    #[test]
+    fn should_flush_jobs_between_timer_callbacks_when_a_callback_enqueues_a_job() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var seq = []; \
+                 setTimeout(function () { seq.push('t1'); \
+                     Promise.resolve().then(function () { seq.push('job'); }); }, 0); \
+                 setTimeout(function () { seq.push('t2'); }, 0);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("both timers are due"),
+            2,
+            "both timers fire"
+        );
+        assert_eq!(
+            engine.evaluate("seq.join(',')").expect("valid source"),
+            ScriptValue::String("t1,job,t2".to_owned()),
+            "the first callback's job runs before the second callback (the event-loop order)"
+        );
+    }
+
+    #[test]
+    fn should_not_fire_a_timer_scheduled_during_the_run_in_the_same_pass() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var inner = 0; \
+                 setTimeout(function () { setTimeout(function () { inner = 1; }, 0); }, 0);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the outer timer fires"),
+            1,
+            "only the outer timer fires (the due set is snapshotted before firing)"
+        );
+        assert_eq!(
+            engine.evaluate("inner").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "the nested timer waits for the next pass"
+        );
+        assert_eq!(
+            engine.run_due_timers().expect("the nested timer fires"),
+            1,
+            "the next pass fires it"
+        );
+        assert_eq!(
+            engine.evaluate("inner").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the nested callback ran"
+        );
+    }
+
+    #[test]
+    fn should_reject_constructing_a_timer_with_new_when_set_timeout_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("new setTimeout();")
+            .expect_err("the global is not a constructor");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_clamp_a_negative_delay_to_zero_when_set_timeout_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("setTimeout(function () { fired = 1; }, -500);")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the clamped timer is due"),
+            1,
+            "a negative delay clamps to zero and fires immediately"
+        );
+    }
+}
