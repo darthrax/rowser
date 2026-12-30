@@ -6,3 +6,13 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Tier-A storage crate (docs/decisions.md D2/D10): rusqlite over SQLite.
+# `bundled` compiles the SQLite amalgamation with the build's C compiler —
+# one deterministic database engine across every tier-1 platform and
+# architecture, no system-SQLite version drift. Default features off (the
+# statement cache and the wasm FFI shim ride unneeded for the v0 store);
+# the bundled build needs only `cc`. MIT OR Apache-2.0 (SQLite itself is
+# public domain); version pinned in Cargo.lock.
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
