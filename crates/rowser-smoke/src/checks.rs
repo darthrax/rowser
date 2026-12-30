@@ -349,6 +349,59 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   #b0bec5 ring pinned by side Pixels; toast 1's #eceff1 interior
 ///   split around the title ink (Ink at (15, 31); core Pixel at
 ///   (18, 32)); toast 2's interior fully uniform (unmapped).
+///
+/// Batch 9 (leg 37) data and productivity shapes — the same discipline
+/// (measure before derive, unmapped text inside painted regions, every
+/// candidate region pre-verified pixel-exact by the Check-semantics
+/// verification script before encoding: 53/53 in one cycle). New
+/// measurement notes join the record: the empty fixed-size band
+/// convention generalizes to %-width chart bars (75/50/25/60% of 640 =
+/// 480/320/160/384 — chart-bars) and thin day bands (calendar-week's
+/// 200x12); the border-box rule repeats on full-width rows (file-list's
+/// auto-width 640-wide ring: border 1 + padding 6 + band 10 + padding
+/// 6 + border 1 = 24 tall); the nested-band convention extends to
+/// border+padding offsets (file-list's name band at border 1 + padding
+/// 6; toolbar's btn at bar padding 8 + btn margin 4; toc's panel head/
+/// items at border 1 + padding 8); mapped-glyph ink over a painted
+/// dark band stays pinnable (kanban's h1 "ABC" core Pixel black over
+/// #455a64 — the batch-5/8 fact on a fourth surface); the last
+/// child's margin-bottom stays inside a bordered+padded parent (toc's
+/// panel: the item's trailing mb 4 fits the panel content box — the
+/// batch-6 details fact on a border panel); the stacked-block gap rule
+/// repeats (calendar/file-list gaps 8 = mb 4 + mt 4; kanban 12 = mb 6 +
+/// mt 6); a padded heading band paints padding + line + padding (kanban
+/// h1: 8 + 16 + 8 = 32 tall, full 640 width).
+///
+/// - `calendar-week`: five 200x12 day bands at y 20/40/60/80/100 —
+///   plain #b0bec5, the .today override (#26a69a at y 60), the .weekend
+///   override twice (#ffcc80 at y 80/100), over the mapped h1 ink.
+/// - `chart-bars`: four %-width bars at x 0 — 75/50/25% #42a5f5 at y
+///   20/42/64 (480/320/160 px) and the 60% #ef5350 accent at y 86
+///   (384 px), height 14, over the mapped h1 ink.
+/// - `file-list`: three full-width border rings (640x24 at y
+///   20/52/84 — 1 border + 6 padding + 10 band + 6 padding + 1 border)
+///   each carrying a 160x10 #cfd8dc name band at (7, row+7); the ring
+///   pinned by top/bottom/right Pixels, the row gap (mb 4 + mt 4 = 8)
+///   white.
+/// - `kanban-column`: the padded dark h1 band (640x32, "ABC" ink core
+///   Pixel at (10, 9) over #455a64) over three card rings (258x48 at y
+///   46/106/166 — 240 px content + 16 px padding + 2 px border), each
+///   with a 240x8 #78909c title band at (9, card+9) and a uniform white
+///   interior below (the unmapped task text paints nothing).
+/// - `release-notes`: two 120x16 version bands at y 22/66 — #7e57c2
+///   and the .latest override (#00c853) — separated by the white note
+///   gaps (unmapped text; ver mb 6 + line 16 + ver mt 6 = 28).
+/// - `sitemap`: two 140x14 #546e7a heading bands at y 24/110 (margin
+///   8px 0 4px 0) over the white link-line gaps (unmapped text).
+/// - `toc`: the bordered panel (218x110 at (0, 16) — 200 px content +
+///   16 px padding + 2 px border) with the ring pinned by four border
+///   Pixels, the 200x12 #37474f panel head at (9, 25), and the 200x10
+///   #eceff1 item bands at (9, 49/67) — the panel height carries the
+///   last item's trailing mb 4 inside the padded content box.
+/// - `toolbar`: the full-width dark bar (640x64 at y 16 — padding 8 +
+///   two 24 px btn rows + padding 8) with the two 64x16 #78909c btns
+///   at (12, 28/52) — bar padding 8 + btn margin 4 — and the white doc
+///   gap (bar mb 10) below.
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -3576,6 +3629,363 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: [176, 190, 197],
             }, // toast 2 bottom border
         ],
+        "calendar-week" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 20,
+                width: 200,
+                height: 12,
+                rgb: [176, 190, 197],
+            }, // day 1 band (#b0bec5)
+            Check::Rect {
+                x: 0,
+                y: 60,
+                width: 200,
+                height: 12,
+                rgb: [38, 166, 154],
+            }, // .today override band (#26a69a)
+            Check::Rect {
+                x: 0,
+                y: 80,
+                width: 200,
+                height: 12,
+                rgb: [255, 204, 128],
+            }, // .weekend override band, sat (#ffcc80)
+            Check::Rect {
+                x: 0,
+                y: 100,
+                width: 200,
+                height: 12,
+                rgb: [255, 204, 128],
+            }, // .weekend override band, sun
+            Check::Rect {
+                x: 0,
+                y: 112,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail: nothing paints below the last day band
+        ],
+        "chart-bars" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 20,
+                width: 480,
+                height: 14,
+                rgb: [66, 165, 245],
+            }, // 75% bar: 480 of 640
+            Check::Rect {
+                x: 0,
+                y: 42,
+                width: 320,
+                height: 14,
+                rgb: [66, 165, 245],
+            }, // 50% bar: 320 of 640
+            Check::Rect {
+                x: 0,
+                y: 64,
+                width: 160,
+                height: 14,
+                rgb: [66, 165, 245],
+            }, // 25% bar: 160 of 640
+            Check::Rect {
+                x: 0,
+                y: 86,
+                width: 384,
+                height: 14,
+                rgb: [239, 83, 80],
+            }, // 60% accent bar (#ef5350): 384 of 640
+            Check::Rect {
+                x: 0,
+                y: 100,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail: nothing paints below the last bar
+        ],
+        "file-list" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Pixel {
+                x: 0,
+                y: 20,
+                rgb: [144, 164, 174],
+            }, // row 1 top border
+            Check::Rect {
+                x: 7,
+                y: 27,
+                width: 160,
+                height: 10,
+                rgb: [207, 216, 220],
+            }, // name band 1 at the border+padding offset (1+6)
+            Check::Pixel {
+                x: 0,
+                y: 43,
+                rgb: [144, 164, 174],
+            }, // row 1 bottom border
+            Check::Rect {
+                x: 0,
+                y: 44,
+                width: 640,
+                height: 8,
+                rgb: [255, 255, 255],
+            }, // row gap: mb 4 + mt 4, unmapped names paint nothing
+            Check::Rect {
+                x: 7,
+                y: 59,
+                width: 160,
+                height: 10,
+                rgb: [207, 216, 220],
+            }, // name band 2
+            Check::Pixel {
+                x: 639,
+                y: 65,
+                rgb: [144, 164, 174],
+            }, // row 2 right border
+        ],
+        "kanban-column" => &[
+            Check::Ink {
+                x: 9,
+                y: 8,
+                width: 23,
+                height: 12,
+            }, // h1 ABC ink over the dark band (pen 8 = h1 padding)
+            Check::Pixel {
+                x: 10,
+                y: 9,
+                rgb: [0, 0, 0],
+            }, // glyph core over the band
+            Check::Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+                rgb: [69, 90, 100],
+            }, // h1 band left of the ink
+            Check::Pixel {
+                x: 100,
+                y: 46,
+                rgb: [176, 190, 197],
+            }, // card 1 top border
+            Check::Rect {
+                x: 9,
+                y: 55,
+                width: 240,
+                height: 8,
+                rgb: [120, 144, 156],
+            }, // title band 1 at the border+padding offset (1+8)
+            Check::Pixel {
+                x: 100,
+                y: 93,
+                rgb: [176, 190, 197],
+            }, // card 1 bottom border
+            Check::Rect {
+                x: 1,
+                y: 63,
+                width: 256,
+                height: 30,
+                rgb: [255, 255, 255],
+            }, // card 1 interior below the title: unmapped task text
+            Check::Pixel {
+                x: 100,
+                y: 106,
+                rgb: [176, 190, 197],
+            }, // card 2 top border
+            Check::Rect {
+                x: 9,
+                y: 115,
+                width: 240,
+                height: 8,
+                rgb: [120, 144, 156],
+            }, // title band 2
+        ],
+        "release-notes" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 22,
+                width: 120,
+                height: 16,
+                rgb: [126, 87, 194],
+            }, // version band 1 (#7e57c2)
+            Check::Rect {
+                x: 0,
+                y: 38,
+                width: 640,
+                height: 22,
+                rgb: [255, 255, 255],
+            }, // gap 6 (ver mb) + note line 16: unmapped text
+            Check::Rect {
+                x: 0,
+                y: 66,
+                width: 120,
+                height: 16,
+                rgb: [0, 200, 83],
+            }, // .latest override band (#00c853)
+            Check::Rect {
+                x: 0,
+                y: 82,
+                width: 640,
+                height: 22,
+                rgb: [255, 255, 255],
+            }, // gap 6 (ver mb) + note line 16
+        ],
+        "sitemap" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 24,
+                width: 140,
+                height: 14,
+                rgb: [84, 110, 122],
+            }, // heading band 1 (#546e7a)
+            Check::Rect {
+                x: 0,
+                y: 38,
+                width: 640,
+                height: 22,
+                rgb: [255, 255, 255],
+            }, // gap 6 (head mb 4 + link mt 2) + link line: unmapped
+            Check::Rect {
+                x: 0,
+                y: 110,
+                width: 140,
+                height: 14,
+                rgb: [84, 110, 122],
+            }, // heading band 2
+            Check::Rect {
+                x: 0,
+                y: 124,
+                width: 640,
+                height: 22,
+                rgb: [255, 255, 255],
+            }, // gap 6 + link line
+        ],
+        "toc" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Pixel {
+                x: 100,
+                y: 16,
+                rgb: [207, 216, 220],
+            }, // panel top border
+            Check::Rect {
+                x: 9,
+                y: 25,
+                width: 200,
+                height: 12,
+                rgb: [55, 71, 79],
+            }, // panel head band (#37474f) at the border+padding offset
+            Check::Pixel {
+                x: 0,
+                y: 70,
+                rgb: [207, 216, 220],
+            }, // panel left border
+            Check::Rect {
+                x: 9,
+                y: 49,
+                width: 200,
+                height: 10,
+                rgb: [236, 239, 241],
+            }, // item band 1 (#eceff1)
+            Check::Rect {
+                x: 9,
+                y: 67,
+                width: 200,
+                height: 10,
+                rgb: [236, 239, 241],
+            }, // item band 2
+            Check::Pixel {
+                x: 217,
+                y: 125,
+                rgb: [207, 216, 220],
+            }, // panel bottom border
+            Check::Pixel {
+                x: 217,
+                y: 70,
+                rgb: [207, 216, 220],
+            }, // panel right border
+        ],
+        "toolbar" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 12,
+                rgb: [55, 71, 79],
+            }, // bar above btn 1 (full width, padding 8)
+            Check::Rect {
+                x: 12,
+                y: 28,
+                width: 64,
+                height: 16,
+                rgb: [120, 144, 156],
+            }, // btn 1 at the bar padding + btn margin offset (8+4)
+            Check::Rect {
+                x: 0,
+                y: 44,
+                width: 640,
+                height: 8,
+                rgb: [55, 71, 79],
+            }, // bar between the btns (btn mb 4 + mt 4)
+            Check::Rect {
+                x: 12,
+                y: 52,
+                width: 64,
+                height: 16,
+                rgb: [120, 144, 156],
+            }, // btn 2
+            Check::Rect {
+                x: 0,
+                y: 68,
+                width: 640,
+                height: 12,
+                rgb: [55, 71, 79],
+            }, // bar below btn 2 (padding 8)
+            Check::Rect {
+                x: 0,
+                y: 80,
+                width: 640,
+                height: 26,
+                rgb: [255, 255, 255],
+            }, // doc gap (bar mb 10) + unmapped doc line + tail
+        ],
         _ => &[],
     }
 }
@@ -3971,9 +4381,11 @@ mod tests {
             "blog-index",
             "blockquote",
             "breadcrumbs",
+            "calendar-week",
             "cards",
             "cart-line",
             "cart-summary",
+            "chart-bars",
             "chat-thread",
             "code-block",
             "code-diff",
@@ -3989,6 +4401,7 @@ mod tests {
             "faq",
             "fieldset-box",
             "figure-caption",
+            "file-list",
             "filter-form",
             "footer",
             "footer-nav",
@@ -3999,6 +4412,7 @@ mod tests {
             "image",
             "image-gallery",
             "kbd-shortcuts",
+            "kanban-column",
             "layout-flex",
             "links",
             "list-group",
@@ -4019,6 +4433,7 @@ mod tests {
             "profile-card",
             "progress",
             "promo-strip",
+            "release-notes",
             "review-card",
             "search-form",
             "search-results",
@@ -4026,6 +4441,7 @@ mod tests {
             "shipping-options",
             "sidebar",
             "signup-form",
+            "sitemap",
             "stats-row",
             "status-board",
             "styles",
@@ -4035,6 +4451,8 @@ mod tests {
             "tabs",
             "text-rtl",
             "timeline",
+            "toc",
+            "toolbar",
             "typography",
             "video-player",
         ] {
