@@ -2273,8 +2273,10 @@ dependencies = [
  "rowser-css",
  "rowser-dom",
  "rowser-layout",
+ "rowser-net",
  "rowser-render",
  "rowser-script",
+ "rowser-shell",
  "rowser-text",
  "winit",
 ]
@@ -2342,6 +2344,9 @@ dependencies = [
 [[package]]
 name = "rowser-shell"
 version = "0.1.0"
+dependencies = [
+ "rowser-net",
+]
 
 [[package]]
 name = "rowser-smoke"

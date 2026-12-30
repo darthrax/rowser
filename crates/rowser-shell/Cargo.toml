@@ -6,3 +6,9 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Our own net stack (Tier-C policy over the Tier-A connector seam): the
+# navigation surface rides `Client::fetch` — the shell owns wall time and
+# the cookie jar's lifetime (docs/decisions.md D68).
+rowser-net = { path = "../rowser-net" }

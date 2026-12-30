@@ -27,6 +27,13 @@ rowser-layout = { path = "../rowser-layout" }
 # D60). The vendored engine (Boa) sits behind rowser-script's typed seam —
 # no engine type crosses that boundary.
 rowser-script = { path = "../rowser-script" }
+# Our own Phase 3 shell crate (Tier C): the navigation surface the windowed
+# click→navigate wiring rides (docs/decisions.md D68) — the shell owns wall
+# time and the cookie jar's lifetime over the net stack.
+rowser-shell = { path = "../rowser-shell" }
+# Our own net stack (Tier-C policy over the Tier-A connector seam): the
+# URL model the navigation surface resolves link hrefs against (D65/D68).
+rowser-net = { path = "../rowser-net" }
 
 [[bin]]
 name = "rowser-app"

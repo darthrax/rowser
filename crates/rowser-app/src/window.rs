@@ -14,7 +14,7 @@
 //! cleanly.
 //!
 //! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33; leg 34;
-//! leg 40; leg 52, D60; leg 56, D64): keyboard (arrow/page/home/end, form
+//! leg 40; leg 52, D60; leg 56, D64; leg 60, D68): keyboard (arrow/page/home/end, form
 //! editing, Space, select option navigation, button activation), wheel, left-click, and window-resize events drive
 //! the pure state machines — [`crate::scroll::ScrollState`] for scrolling,
 //! [`crate::hit`] for hit-testing and focus, and [`crate::form::FormState`]
@@ -30,7 +30,11 @@
 //! surface (leg 52, D60 — the windowed click→dispatch wiring; button
 //! activation, D43). Enter/Space on a focused `<button>` dispatch the same
 //! `click` (leg 56, D64 — keyboard button activation over the same identity
-//! path).
+//! path). A left-click on a link navigates (leg 60, D68): the shell's
+//! navigation surface fetches the href resolved against the document's base
+//! URL and the windowed state rebuilds over the fetched document (the v0
+//! file/default-page entries have no URL — absolute links navigate, relative
+//! hrefs fail closed until the page loads from a URL).
 //!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
@@ -61,8 +65,10 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
+use rowser_net::Url;
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{JsEngine, ScriptError};
+use rowser_shell::{Navigation, NavigationResult};
 
 use crate::content::{self, ContentError, Page};
 use crate::default_page;
@@ -143,6 +149,18 @@ struct WindowApp {
     /// `None` mirrors the placeholder's page-less state — the windowed
     /// entry always builds one (D50).
     script: Option<JsEngine>,
+    /// The navigation surface (leg 60, D68): the shell's navigation core
+    /// over the net stack — clicked links navigate through it. `None`
+    /// mirrors the recorded v0 state: the windowed entry presents
+    /// file/default pages with no URL to navigate from; production
+    /// injection rides the URL-entry leg together with the trust-anchors
+    /// decision (D67's recorded roots-source question).
+    navigation: Option<Navigation>,
+    /// The presented document's base URL (leg 60, D68): the base clicked
+    /// link hrefs resolve against; `None` until the page loads from a URL
+    /// (the v0 file/default-page entries have none — a relative href
+    /// fail-closes without one).
+    base_url: Option<Url>,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
     scroll: ScrollState,
@@ -663,6 +681,17 @@ impl WindowApp {
         let click_index = target
             .as_ref()
             .and_then(|hit| hit.run.identity.as_ref().map(|identity| identity.index));
+        // Leg 60 (D68): the hit run's link identity — an anchor whose
+        // identity carries an `href` (D39) — extracted with the toggle
+        // path before the mutation phase; the navigation rides after the
+        // dispatch (a page script sees the click first).
+        let link_href = target.as_ref().and_then(|hit| {
+            hit.run
+                .identity
+                .as_ref()
+                .filter(|identity| identity.tag == "a")
+                .and_then(|identity| identity.href.clone())
+        });
         if let Some(path) = toggle_path {
             changed |= self.toggle_at(&path);
         }
@@ -686,6 +715,118 @@ impl WindowApp {
                 Err(err) => eprintln!("rowser-app: click dispatch failed ({err})"),
             }
         }
+        // Leg 60 (D68): a clicked link navigates — the shell's navigation
+        // surface fetches the resolved href and the windowed state
+        // rebuilds over the fetched document.
+        if let Some(href) = link_href {
+            self.navigate_to_link(&href);
+        }
+    }
+
+    /// Navigates to a clicked link (leg 60, D68): resolves the href
+    /// against the document's base URL, fetches through the shell's
+    /// navigation surface (wall time + jar lifetime — D68), and rebuilds
+    /// the windowed state over the fetched document.
+    ///
+    /// Without a navigation surface the click focuses the link and
+    /// nothing else (the recorded v0 state — production injection rides
+    /// the URL-entry leg together with the trust-anchors decision).
+    fn navigate_to_link(&mut self, href: &str) {
+        // Without a navigation surface, the click is focus-only; the
+        // check comes first so a file-based page (no URL, D68) never
+        // reports resolution noise for links it cannot follow.
+        if self.navigation.is_none() {
+            return;
+        }
+        let Some(url) = self.resolve_link_url(href) else {
+            return;
+        };
+        // The surface was just checked; this re-proves the `Some` for the
+        // borrow checker rather than re-deciding policy.
+        let Some(navigation) = self.navigation.as_mut() else {
+            return;
+        };
+        match navigation.navigate(&url) {
+            Ok(result) => self.apply_navigated_result(result),
+            Err(err) => eprintln!("rowser-app: navigation to {url} failed ({err})"),
+        }
+    }
+
+    /// Resolves a clicked link's href against the document's base URL
+    /// (leg 60, D68): with a base, [`Url::resolve`] carries the absolute
+    /// and relative shapes; without one, only an absolute href resolves
+    /// — a relative href fail-closes (reported; the window survives).
+    fn resolve_link_url(&self, href: &str) -> Option<Url> {
+        match &self.base_url {
+            Some(base) => match base.resolve(href) {
+                Ok(url) => Some(url),
+                Err(err) => {
+                    eprintln!("rowser-app: cannot resolve link {href:?} against {base}: {err}");
+                    None
+                }
+            },
+            None => match Url::parse(href) {
+                Ok(url) => Some(url),
+                Err(_) => {
+                    eprintln!(
+                        "rowser-app: the page has no base URL; cannot resolve relative link {href:?}"
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    /// Rebuilds the windowed state over a fetched document (leg 60,
+    /// D68): the page pipeline builds the new document at the current
+    /// canvas width (the D48 posture), the script surface re-hydrates it,
+    /// and the interaction state resets — a new document invalidates
+    /// every focus/form path, and the scroll returns to the top.
+    ///
+    /// A build or hydration failure keeps the presented page (the D26
+    /// degrade policy — the new document never partially replaces the
+    /// old).
+    fn apply_navigated_result(&mut self, result: NavigationResult) {
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, height) = self.canvas;
+        let page = match content::build(&result.html, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: navigation to {} fetched, but the page failed to build ({err})",
+                    result.final_url
+                );
+                return;
+            }
+        };
+        let mut script = match JsEngine::new() {
+            Ok(script) => script,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: navigation to {} fetched, but the script surface failed to build ({err})",
+                    result.final_url
+                );
+                return;
+            }
+        };
+        if let Err(err) = script.hydrate(page.document()) {
+            eprintln!(
+                "rowser-app: navigation to {} fetched, but the page failed to hydrate ({err})",
+                result.final_url
+            );
+            return;
+        }
+        let content_height = page.content_height();
+        self.base_url = Some(result.final_url);
+        self.page = Some(page);
+        self.script = Some(script);
+        self.scroll = ScrollState::new(content_height, height as f32);
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        self.present();
     }
 
     /// Rebuilds the display list with the current focus, caret, and
@@ -909,6 +1050,8 @@ pub(crate) fn run(
         degraded: false,
         page: Some(page),
         script: Some(script),
+        navigation: None,
+        base_url: None,
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -934,6 +1077,9 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use rowser_render::Color;
 
@@ -1005,6 +1151,8 @@ mod tests {
             degraded: false,
             page: Some(page),
             script: Some(script),
+            navigation: None,
+            base_url: None,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -1805,6 +1953,177 @@ mod tests {
             app.focus.focused(),
             None,
             "a degenerate surface maps to no hit"
+        );
+    }
+
+    // --- Link navigation (leg 60, D68) ---------------------------------------
+
+    /// The navigation mock's shared request recorder: `(url, Cookie
+    /// header)` pairs in request order. The handle lives outside the mock
+    /// so a test reads it while the navigation surface owns the connector.
+    type NavCaptured = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    /// Navigation-surface test double: canned responses keyed by the exact
+    /// request URL + request recorder (the D66 mock shape; the seam is
+    /// `Send + Sync`).
+    struct NavMock {
+        responses: BTreeMap<String, Vec<u8>>,
+        captured: NavCaptured,
+    }
+
+    impl NavMock {
+        /// Builds the mock; the second element is the recorder handle.
+        fn new(pages: &[(&str, &str)]) -> (Arc<Self>, NavCaptured) {
+            let captured: NavCaptured = Arc::new(Mutex::new(Vec::new()));
+            let mock = Arc::new(Self {
+                responses: pages
+                    .iter()
+                    .map(|(url, body)| ((*url).to_string(), http_response(body)))
+                    .collect(),
+                captured: captured.clone(),
+            });
+            (mock, captured)
+        }
+    }
+
+    impl rowser_net::Connector for NavMock {
+        fn exchange(&self, request: &rowser_net::Request) -> Result<Vec<u8>, rowser_net::NetError> {
+            let url = request.url.to_string();
+            let cookie = request.header("cookie").map(str::to_string);
+            self.captured
+                .lock()
+                .expect("the recorder mutex is not poisoned")
+                .push((url.clone(), cookie));
+            self.responses.get(&url).cloned().ok_or_else(|| {
+                rowser_net::NetError::Connector(format!("no canned response for {url}"))
+            })
+        }
+    }
+
+    /// One raw `200 OK` response over `body`.
+    fn http_response(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// Builds a windowed app over `html` with a navigation surface injected
+    /// (the D68 seam — the mock connector serves the canned pages) and the
+    /// document's base URL.
+    fn app_navigating(html: &str, mock: Arc<NavMock>, base_url: Option<Url>) -> WindowApp {
+        let mut app = app_over(html);
+        app.navigation = Some(Navigation::new(mock));
+        app.base_url = base_url;
+        app
+    }
+
+    /// Collects every text node in document order — the navigation tests'
+    /// assertion surface: which document the window presents.
+    fn document_text(document: &rowser_dom::Document) -> String {
+        fn walk(node: &rowser_dom::Node, out: &mut String) {
+            match node {
+                rowser_dom::Node::Text(text) => out.push_str(&text.text),
+                rowser_dom::Node::Element(element) => {
+                    for child in &element.children {
+                        walk(child, out);
+                    }
+                }
+                rowser_dom::Node::Doctype(_) | rowser_dom::Node::Comment(_) => {}
+            }
+        }
+        let mut out = String::new();
+        for node in &document.children {
+            walk(node, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn should_navigate_when_clicking_an_absolute_link() {
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/b.html", "<b>BC</b>")]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://nav.test/b.html"),
+            "the click navigated and the base URL tracks the page"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "BC", "page B is presented");
+        assert_eq!(app.scroll.offset(), 0.0, "navigation resets the scroll");
+    }
+
+    #[test]
+    fn should_resolve_a_relative_link_against_the_base_url() {
+        let (mock, captured) = NavMock::new(&[("http://nav.test/dir/b.html", "<b>BC</b>")]);
+        let mut app = app_navigating(
+            "<a href=\"b.html\">AB</a>",
+            mock,
+            Some(Url::parse("http://nav.test/dir/a.html").unwrap()),
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://nav.test/dir/b.html"),
+            "the relative href resolved against the base"
+        );
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "http://nav.test/dir/b.html");
+    }
+
+    #[test]
+    fn should_keep_the_presented_page_when_navigation_fails() {
+        // The mock serves nothing: the fetch fails, the window survives
+        // (the D26 degrade policy), and the base URL stays with the
+        // presented page.
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<a href=\"http://nav.test/b.html\">AB</a>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").unwrap()),
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://nav.test/a.html"),
+            "a failed navigation keeps the presented page's URL"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(
+            document_text(page.document()),
+            "AB",
+            "page A is still presented"
+        );
+    }
+
+    #[test]
+    fn should_not_fetch_a_relative_link_without_a_base_url() {
+        // The v0 file/default-page entries have no URL (D68): a relative
+        // href fail-closes — no fetch, the page survives.
+        let (mock, captured) = NavMock::new(&[("http://nav.test/b.html", "<b>BC</b>")]);
+        let mut app = app_navigating("<a href=\"b.html\">AB</a>", mock, None);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(app.base_url, None, "no navigation happened");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert!(requests.is_empty(), "the relative href was not fetched");
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(
+            document_text(page.document()),
+            "AB",
+            "page A is still presented"
         );
     }
 }
