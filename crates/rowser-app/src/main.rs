@@ -3,7 +3,8 @@
 //! Modes: a headless-safe smoke entry (`--smoke`), `--version`, the windowed
 //! event loop (default mode) which presents the embedded default start page
 //! (leg 42, docs/decisions.md D50) — or the real content of an HTML file
-//! given as a positional argument (leg 17, D36) — through the wgpu backend
+//! given as a positional argument (leg 17, D36) — or the document fetched
+//! from a `--url` URL (leg 61, D69) — through the wgpu backend
 //! when a usable GPU exists and falls back to the empty window otherwise
 //! (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run for
 //! headless/CI use, a headless screenshot of the placeholder page
@@ -13,6 +14,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+
+use rowser_net::Url;
 
 mod content;
 mod default_page;
@@ -34,11 +37,17 @@ enum Mode {
     Version,
     /// Open the window — presenting the embedded default start page (D50),
     /// or the real content of the HTML file at `html` when given (leg 17,
-    /// D36), through wgpu when possible — and run the event loop;
-    /// `exit_after` optionally bounds the run for headless/CI use (`None` =
-    /// run until the window closes).
+    /// D36), or the document fetched from `url` (leg 61, D69), through
+    /// wgpu when possible — and run the event loop; `exit_after`
+    /// optionally bounds the run for headless/CI use (`None` = run until
+    /// the window closes). `html` and `url` are mutually exclusive (the
+    /// parse enforces it).
     Window {
         html: Option<PathBuf>,
+        /// The URL whose document the window presents (leg 61, D69) — the
+        /// production navigation entry: the document is fetched before the
+        /// event loop starts (the D36 fail-fast posture).
+        url: Option<Url>,
         exit_after: Option<Duration>,
         /// Initial scroll offset in px (leg 18, D37), clamped to the page's
         /// scrollable range; 0 = top.
@@ -74,12 +83,14 @@ fn parse(args: &[String]) -> Mode {
 }
 
 /// Parse the window-mode arguments: an optional HTML positional (the page
-/// to present), an optional `--exit-after <ms>` bound, and an optional
-/// `--scroll <px>` initial offset, in any order. Anything else — unknown
-/// flags, duplicate options, extra positionals, empty or non-positive
-/// values — is a usage error.
+/// to present), an optional `--url <url>` document source (leg 61, D69 —
+/// mutually exclusive with the positional), an optional `--exit-after <ms>`
+/// bound, and an optional `--scroll <px>` initial offset, in any order.
+/// Anything else — unknown flags, duplicate options, extra positionals,
+/// empty or non-positive values, an unparseable URL — is a usage error.
 fn window_mode(args: &[String]) -> Option<Mode> {
     let mut html: Option<PathBuf> = None;
+    let mut url: Option<Url> = None;
     let mut exit_after: Option<Duration> = None;
     let mut scroll: Option<f32> = None;
     let mut index = 0;
@@ -103,8 +114,20 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 scroll = Some(px);
                 index += 2;
             }
+            "--url" => {
+                if url.is_some() || html.is_some() {
+                    return None;
+                }
+                let value = args.get(index + 1)?;
+                // Argument-level validation: the value must be a parseable
+                // URL (the D65 model). Scheme support stays the net
+                // stack's job — the connector fail-closes non-http/https
+                // schemes at fetch time, before any window (D69).
+                url = Some(Url::parse(value).ok()?);
+                index += 2;
+            }
             value if !value.is_empty() && !value.starts_with('-') => {
-                if html.is_some() {
+                if html.is_some() || url.is_some() {
                     return None;
                 }
                 html = Some(PathBuf::from(value));
@@ -115,6 +138,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
     }
     Some(Mode::Window {
         html,
+        url,
         exit_after,
         scroll: scroll.unwrap_or(0.0),
     })
@@ -133,9 +157,10 @@ fn main() -> ExitCode {
         }
         Mode::Window {
             html,
+            url,
             exit_after,
             scroll,
-        } => match window::run(exit_after, html.as_deref(), scroll) {
+        } => match window::run(exit_after, html.as_deref(), url.as_ref(), scroll) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("rowser-app: {err}");
@@ -158,8 +183,8 @@ fn main() -> ExitCode {
         },
         Mode::Usage => {
             eprintln!(
-                "usage: rowser-app [--smoke | --version | [<html>] [--exit-after <ms>] \
-                 [--scroll <px>] | --screenshot <path> | --render <html> <png>]"
+                "usage: rowser-app [--smoke | --version | [<html>] [--url <http-or-https-url>] \
+                 [--exit-after <ms>] [--scroll <px>] | --screenshot <path> | --render <html> <png>]"
             );
             ExitCode::from(2)
         }
@@ -169,6 +194,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{Mode, parse};
+    use rowser_net::Url;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -188,6 +214,7 @@ mod tests {
             parse(&[]),
             Mode::Window {
                 html: None,
+                url: None,
                 exit_after: None,
                 scroll: 0.0,
             }
@@ -200,6 +227,7 @@ mod tests {
             parse(&["--exit-after".to_string(), "250".to_string()]),
             Mode::Window {
                 html: None,
+                url: None,
                 exit_after: Some(Duration::from_millis(250)),
                 scroll: 0.0,
             }
@@ -212,6 +240,7 @@ mod tests {
             parse(&["page.html".to_string()]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
+                url: None,
                 exit_after: None,
                 scroll: 0.0,
             }
@@ -228,6 +257,7 @@ mod tests {
             ]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
+                url: None,
                 exit_after: Some(Duration::from_millis(250)),
                 scroll: 0.0,
             }
@@ -244,6 +274,7 @@ mod tests {
             ]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
+                url: None,
                 exit_after: Some(Duration::from_millis(250)),
                 scroll: 0.0,
             }
@@ -314,6 +345,7 @@ mod tests {
             ]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
+                url: None,
                 exit_after: None,
                 scroll: 250.0,
             }
@@ -332,6 +364,7 @@ mod tests {
             ]),
             Mode::Window {
                 html: Some(PathBuf::from("page.html")),
+                url: None,
                 exit_after: Some(Duration::from_millis(500)),
                 scroll: 0.0,
             }
@@ -382,6 +415,89 @@ mod tests {
         assert_eq!(
             parse(&["extra".to_string(), "args".to_string()]),
             Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_url_flag_in_window_mode() {
+        // The URL entry (leg 61, D69): `--url <url>` opens the window on
+        // the document fetched from the URL — the production navigation
+        // entry the D68 wiring waited on.
+        assert_eq!(
+            parse(&["--url".to_string(), "http://example.test/".to_string()]),
+            Mode::Window {
+                html: None,
+                url: Some(Url::parse("http://example.test/").unwrap()),
+                exit_after: None,
+                scroll: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_unparseable_or_empty_url_values() {
+        // Argument-level validation: the value must be a parseable URL
+        // (the D65 model); scheme support stays the net stack's job (the
+        // connector fail-closes non-http/https schemes at fetch time).
+        assert_eq!(
+            parse(&["--url".to_string(), "not a url".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(parse(&["--url".to_string(), String::new()]), Mode::Usage);
+    }
+
+    #[test]
+    fn should_reject_url_together_with_a_positional_page() {
+        // Two document sources in one run are a usage error, in either
+        // order.
+        assert_eq!(
+            parse(&[
+                "--url".to_string(),
+                "http://example.test/".to_string(),
+                "page.html".to_string()
+            ]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "page.html".to_string(),
+                "--url".to_string(),
+                "http://example.test/".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_duplicate_url() {
+        assert_eq!(
+            parse(&[
+                "--url".to_string(),
+                "http://a.test/".to_string(),
+                "--url".to_string(),
+                "http://b.test/".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_url_with_the_other_window_options() {
+        assert_eq!(
+            parse(&[
+                "--exit-after".to_string(),
+                "250".to_string(),
+                "--url".to_string(),
+                "http://example.test/".to_string(),
+                "--scroll".to_string(),
+                "100".to_string()
+            ]),
+            Mode::Window {
+                html: None,
+                url: Some(Url::parse("http://example.test/").unwrap()),
+                exit_after: Some(Duration::from_millis(250)),
+                scroll: 100.0,
+            }
         );
     }
 

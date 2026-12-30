@@ -1,8 +1,9 @@
 //! Windowed mode: the winit event loop presenting a page — the embedded
-//! default start page (leg 42, docs/decisions.md D50), or the real content
-//! of an HTML file given as a positional argument (leg 17, D36) — through
-//! the wgpu backend (D4, D26), with the D4 empty-window fallback when no
-//! usable GPU exists.
+//! default start page (leg 42, docs/decisions.md D50), the real content
+//! of an HTML file given as a positional argument (leg 17, D36), or the
+//! document fetched from a `--url` URL (leg 61, D69) — through the wgpu
+//! backend (D4, D26), with the D4 empty-window fallback when no usable
+//! GPU exists.
 //!
 //! Lifecycle (D26): [`GpuBackend::probe`] runs first and never touches the
 //! window — its failure means "no usable GPU" and the window stays as the
@@ -34,7 +35,8 @@
 //! navigation surface fetches the href resolved against the document's base
 //! URL and the windowed state rebuilds over the fetched document (the v0
 //! file/default-page entries have no URL — absolute links navigate, relative
-//! hrefs fail closed until the page loads from a URL).
+//! hrefs fail closed until the page loads from a URL; the `--url` entry
+//! loads pages from a URL, leg 61/D69).
 //!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
@@ -54,6 +56,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -65,10 +68,10 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
-use rowser_net::Url;
+use rowser_net::{SocketConnector, Url, bundled_roots};
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{JsEngine, ScriptError};
-use rowser_shell::{Navigation, NavigationResult};
+use rowser_shell::{NavError, Navigation, NavigationResult};
 
 use crate::content::{self, ContentError, Page};
 use crate::default_page;
@@ -97,6 +100,11 @@ pub(crate) enum WindowError {
     /// Resolved before the event loop starts, so it is fatal without
     /// consuming the window (the D36 discipline).
     Script(ScriptError),
+    /// Fetching the URL entry's document failed (leg 61, D69): the net
+    /// stack or the UTF-8 decode (the D68 taxonomy rides through).
+    /// Resolved before the event loop starts, so it is fatal without
+    /// consuming the window (the D36 discipline).
+    Navigation(NavError),
     /// wgpu rendering failed after the window had been consumed by the
     /// renderer (fatal; nothing is left to show).
     Gpu(GpuError),
@@ -112,6 +120,7 @@ impl fmt::Display for WindowError {
             Self::Script(err) => {
                 write!(f, "failed to build the page's script surface: {err}")
             }
+            Self::Navigation(err) => write!(f, "failed to fetch the document: {err}"),
             Self::Gpu(err) => write!(f, "windowed rendering failed: {err}"),
         }
     }
@@ -994,19 +1003,44 @@ pub(crate) fn resolve_initial_page(
         Some(path) => Cow::Owned(fs::read_to_string(path).map_err(WindowError::Read)?),
         None => Cow::Borrowed(default_page::HTML),
     };
+    build_initial_page(&html_text, initial_scroll)
+}
+
+/// Builds the initial page over `html_text` at the D24 gate canvas — the
+/// shared build step behind every document source (leg 61, D69).
+fn build_initial_page(
+    html_text: &str,
+    initial_scroll: f32,
+) -> Result<(Page, ScrollState, Framebuffer), WindowError> {
     let text = TextContext {
         font_data: SAMPLE_FONT,
         face_index: 0,
     };
-    let page = content::build(&html_text, SAMPLE_WIDTH, &text).map_err(WindowError::Content)?;
+    let page = content::build(html_text, SAMPLE_WIDTH, &text).map_err(WindowError::Content)?;
     let mut scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
     scroll.scroll_to(initial_scroll);
     let framebuffer = content::raster(&page, scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
     Ok((page, scroll, framebuffer))
 }
 
-/// Presents the embedded default start page (D50), or the real content of
-/// the HTML file at `html` when given (leg 17, D36), through the wgpu
+/// The URL entry (leg 61, D69): fetch the document through the navigation
+/// surface and build the initial page over it. Fail-fast (the D36
+/// discipline): an unfetchable or undecodable URL never consumes a window.
+/// The final URL after any redirects becomes the document's base URL — the
+/// anchor the D68 click→navigate wiring resolves hrefs against.
+fn resolve_url_page(
+    url: &Url,
+    navigation: &mut Navigation,
+    initial_scroll: f32,
+) -> Result<(Page, ScrollState, Framebuffer, Url), WindowError> {
+    let result = navigation.navigate(url).map_err(WindowError::Navigation)?;
+    let (page, scroll, framebuffer) = build_initial_page(&result.html, initial_scroll)?;
+    Ok((page, scroll, framebuffer, result.final_url))
+}
+
+/// Presents the embedded default start page (D50), the real content of the
+/// HTML file at `html` when given (leg 17, D36), or the document fetched
+/// from `url` (leg 61, D69), through the wgpu
 /// backend when a usable GPU exists; otherwise keeps the plain empty
 /// window (D4 fallback). The page's script surface (engine + hydration,
 /// D60) resolves with it — fail-fast. `initial_scroll` (px) is the starting
@@ -1015,9 +1049,10 @@ pub(crate) fn resolve_initial_page(
 ///
 /// # Errors
 ///
-/// Returns [`WindowError::Read`] or [`WindowError::Content`] if the page
-/// cannot be read or rendered — resolved before the event loop starts, so
-/// no window is created ([`resolve_initial_page`]) —
+/// Returns [`WindowError::Read`], [`WindowError::Navigation`], or
+/// [`WindowError::Content`] if the initial document cannot be read,
+/// fetched, or rendered — resolved before the event loop starts, so no
+/// window is created ([`resolve_initial_page`]/[`resolve_url_page`]) —
 /// [`WindowError::EventLoop`] if the event loop cannot be created or run,
 /// [`WindowError::Window`] if window creation fails, and
 /// [`WindowError::Gpu`] if wgpu rendering fails after the window was
@@ -1025,12 +1060,28 @@ pub(crate) fn resolve_initial_page(
 pub(crate) fn run(
     exit_after: Option<Duration>,
     html: Option<&Path>,
+    url: Option<&Url>,
     initial_scroll: f32,
 ) -> Result<(), WindowError> {
-    // Resolve the page before the event loop starts (D36/D50): a missing,
-    // unreadable, or invalid page fails fast with a clear error instead of
-    // opening a window that cannot show it.
-    let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
+    // Resolve the document before the event loop starts (D36/D50/D69): a
+    // missing, unreadable, unfetchable, or invalid page fails fast with a
+    // clear error instead of opening a window that cannot show it. The URL
+    // entry fetches through the production navigation surface (the
+    // SocketConnector over the bundled roots, D69) and hands the surface
+    // plus the document's base URL to the windowed state — the D68
+    // click→navigate wiring goes live for URL-loaded pages.
+    let (page, scroll, framebuffer, navigation, base_url) = match url {
+        Some(url) => {
+            let mut nav = Navigation::new(Arc::new(SocketConnector::new(bundled_roots())));
+            let (page, scroll, framebuffer, final_url) =
+                resolve_url_page(url, &mut nav, initial_scroll)?;
+            (page, scroll, framebuffer, Some(nav), Some(final_url))
+        }
+        None => {
+            let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
+            (page, scroll, framebuffer, None, None)
+        }
+    };
     // D60: the page's script surface — the engine hydrates the presented
     // page's document, and the windowed click→dispatch wiring resolves a
     // hit run's element identity onto a hydrated realm element through it.
@@ -1050,8 +1101,8 @@ pub(crate) fn run(
         degraded: false,
         page: Some(page),
         script: Some(script),
-        navigation: None,
-        base_url: None,
+        navigation,
+        base_url,
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -1078,6 +1129,7 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -1087,8 +1139,13 @@ mod tests {
     fn should_fail_fast_when_the_html_file_cannot_be_read() {
         // The page is resolved before the event loop starts (D36), so a
         // missing file fails deterministically without a display.
-        let err = run(None, Some(Path::new("/nonexistent/rowser-page.html")), 0.0)
-            .expect_err("a missing HTML file must fail the run");
+        let err = run(
+            None,
+            Some(Path::new("/nonexistent/rowser-page.html")),
+            None,
+            0.0,
+        )
+        .expect_err("a missing HTML file must fail the run");
         assert!(matches!(err, WindowError::Read(_)), "got {err:?}");
     }
 
@@ -2125,5 +2182,43 @@ mod tests {
             "AB",
             "page A is still presented"
         );
+    }
+
+    // --- URL entry (leg 61, D69) ---------------------------------------------
+
+    #[test]
+    fn should_fail_fast_when_the_url_entry_fetch_fails() {
+        // The URL entry fetches before the event loop starts (the D36
+        // discipline, leg 61/D69): an unreachable URL fails with a clear
+        // error and never consumes a window. Offline-deterministic — a
+        // bound-then-dropped listener refuses the connection (the D67
+        // connect-refused shape); no display needed.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let err =
+            run(None, None, Some(&url), 0.0).expect_err("an unreachable URL must fail the run");
+        assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn should_fetch_the_url_entry_document_and_track_its_final_url() {
+        // The mock connector serves the document (the D68 NavMock shape):
+        // the page builds over the fetched body, and the final URL rides
+        // back as the base URL the D68 click→navigate wiring resolves
+        // hrefs against.
+        let (mock, _captured) = NavMock::new(&[("http://entry.test/", "<b>AB</b>")]);
+        let mut navigation = Navigation::new(mock);
+        let url = Url::parse("http://entry.test/").unwrap();
+        let (page, scroll, _framebuffer, final_url) =
+            resolve_url_page(&url, &mut navigation, 0.0).expect("the canned page must fetch");
+        assert_eq!(
+            document_text(page.document()),
+            "AB",
+            "the fetched document is presented"
+        );
+        assert_eq!(scroll.offset(), 0.0);
+        assert_eq!(final_url, url, "the final URL tracks the fetched document");
     }
 }
