@@ -39,6 +39,15 @@ impl Method {
             Method::Other(token) => token,
         }
     }
+
+    /// Is the method safe (RFC 7231 — GET/HEAD/OPTIONS/TRACE)? The
+    /// SameSite Lax rule (leg 77, D85) rides it: a cross-site top-level
+    /// navigation carries the Lax cookie only for a safe method. The
+    /// `Other` escape never counts as safe in v0 — an unlisted token
+    /// (including `TRACE`) fail-closes (the boundary posture).
+    pub fn is_safe(&self) -> bool {
+        matches!(self, Method::Get | Method::Head | Method::Options)
+    }
 }
 
 impl fmt::Display for Method {

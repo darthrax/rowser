@@ -17,8 +17,11 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-/// The `SameSite` attribute values (stored in v0; enforcement is a recorded
-/// refinement — docs/decisions.md D65).
+/// The `SameSite` attribute values (enforced at request attachment since
+/// leg 77, D85 — the jar's [`CookieJar::header_with_site`] gates the
+/// outgoing header per the request site).
+///
+/// [`CookieJar::header_with_site`]: CookieJar::header_with_site
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameSite {
     /// `SameSite=Strict`.
@@ -298,6 +301,96 @@ fn slot_key(cookie: &Cookie, origin_host: &str) -> (String, bool, String) {
     (domain, host_only, effective_path)
 }
 
+/// Is `host` an IP-like host (all digits and dots — a dotted-decimal quad
+/// or similar)? The suffix rules would misfire on them (a quad's labels
+/// suffix-match unrelated addresses), so both the domain match and the
+/// SameSite site rule exact-match IP-like hosts (the D65 v0 heuristic).
+fn is_ip_like_host(host: &str) -> bool {
+    host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Do `a` and `b` share a site (leg 77, D85 — the v0 host suffix rule)?
+///
+/// The v0 site rule: the hosts are equal, or one is a **dot-boundary
+/// suffix** of the other (the D84 Domain-suffix shape — `www.example.test`
+/// and `example.test` share the registrable domain). IP-like hosts
+/// exact-match only (the [`is_ip_like_host`] heuristic — the suffix rule
+/// would misfire on dotted-decimal quads). Comparison is ASCII
+/// case-folded (the parse normalizes hosts, the fold is defensive).
+///
+/// The browser's real site rule is the eTLD+1 registrable domain over the
+/// public suffix list; the suffix rule is the v0 subset (the D65
+/// `domain_match` posture extends — eTLD+1 is a recorded refinement).
+///
+/// ```
+/// use rowser_net::same_site;
+///
+/// assert!(same_site("www.example.test", "example.test"));
+/// assert!(!same_site("example.test", "other.test"));
+/// ```
+pub fn same_site(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    if a == b {
+        return true;
+    }
+    if is_ip_like_host(&a) || is_ip_like_host(&b) {
+        return false;
+    }
+    a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+}
+
+/// The request-site context the SameSite enforcement needs (leg 77,
+/// D85): who initiated the request, whether it is a top-level navigation,
+/// and whether its method is safe. The app builds it from the page's base
+/// URL; the jar's [`CookieJar::header_with_site`] filters the outgoing
+/// header with it.
+///
+/// [`CookieJar::header_with_site`]: CookieJar::header_with_site
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestSite {
+    /// The host of the page that initiated the request, or `None` for a
+    /// direct/address-bar entry (no cross-site context exists — every
+    /// cookie rides).
+    pub initiator_host: Option<String>,
+    /// Whether the request is a top-level navigation (the document load —
+    /// a link click or a form submission), as opposed to a subresource
+    /// fetch/XHR.
+    pub top_level_navigation: bool,
+    /// Whether the request's method is safe (GET/HEAD/OPTIONS — the Lax
+    /// top-level rule; [`Method::is_safe`]).
+    pub safe_method: bool,
+}
+
+/// Does the cookie ride the request under the SameSite rules (leg 77,
+/// D85)? The stored attribute gates the outgoing header:
+///
+/// - no attribute → rides (the v0 posture: enforcement rides the stored
+///   attribute; the browser's default-Lax is a recorded refinement);
+/// - `None` → always rides (the Secure pairing is a recorded refinement);
+/// - `Strict` → same-site requests only; no initiator (direct entry) rides;
+/// - `Lax` → same-site requests, plus cross-site top-level **safe**
+///   navigations (the link-click/address-bar GET shape); a cross-site
+///   subresource fetch or an unsafe top-level method blocks.
+///
+/// The site comparison is the [`same_site`] v0 host suffix rule.
+fn same_site_allows(cookie: &Cookie, request_host: &str, site: &RequestSite) -> bool {
+    match cookie.same_site {
+        None => true,
+        Some(SameSite::None) => true,
+        Some(SameSite::Strict) => match &site.initiator_host {
+            None => true,
+            Some(initiator) => same_site(initiator, request_host),
+        },
+        Some(SameSite::Lax) => match &site.initiator_host {
+            None => true,
+            Some(initiator) => {
+                same_site(initiator, request_host)
+                    || (site.top_level_navigation && site.safe_method)
+            }
+        },
+    }
+}
+
 /// Does `host` domain-match the entry's domain (RFC 6265 §5.1.3, v0 subset)?
 fn domain_match(host: &str, entry: &Entry) -> bool {
     if entry.host_only {
@@ -308,7 +401,7 @@ fn domain_match(host: &str, entry: &Entry) -> bool {
     }
     // IP-like hosts exact-match only (the suffix rule would misfire on
     // dotted-decimal quads — a recorded v0 heuristic).
-    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if is_ip_like_host(host) {
         return false;
     }
     host.len() > entry.domain.len() && host.ends_with(&format!(".{}", entry.domain))
@@ -445,6 +538,25 @@ impl CookieJar {
     /// when no cookie matches.
     pub fn header(&self, url: &Url, now_ms: u64) -> Option<String> {
         Self::serialize_header(&self.matching(url, now_ms))
+    }
+
+    /// The `Cookie` request header for `url` at clock `now_ms`, gated by
+    /// the request-site context (leg 77, D85): the matching cookies minus
+    /// the ones the SameSite rules block for the request's site (the
+    /// [`same_site_allows`] filter — `Strict` rides same-site requests
+    /// only, `Lax` additionally rides cross-site top-level safe
+    /// navigations, `None` always rides, an attribute-less cookie rides
+    /// unrestricted — the v0 posture). The outgoing order is the
+    /// [`CookieJar::header`] order (longer paths first, then insertion).
+    ///
+    /// [`same_site_allows`]: same_site_allows
+    pub fn header_with_site(&self, url: &Url, now_ms: u64, site: &RequestSite) -> Option<String> {
+        let allowed: Vec<&Cookie> = self
+            .matching(url, now_ms)
+            .into_iter()
+            .filter(|cookie| same_site_allows(cookie, &url.host, site))
+            .collect();
+        Self::serialize_header(&allowed)
     }
 
     /// The cookies script may see for `url` at clock `now_ms` (leg 76,
@@ -1390,5 +1502,214 @@ mod tests {
             Some("sess=ok"),
             "the parent-domain cookie rides the subdomain (the suffix rule)"
         );
+    }
+
+    // --- SameSite enforcement (leg 77, D85) --------------------------------
+    //
+    // The stored `SameSite` attribute gates the outgoing `Cookie` header
+    // per request site: `Strict` rides same-site requests only, `Lax`
+    // additionally rides cross-site top-level safe navigations, `None`
+    // always rides. The site rule is the v0 host suffix rule (the D65
+    // `domain_match`/D84 suffix posture — eTLD+1 is a recorded refinement).
+
+    /// The request-site shape the enforcement tests drive (the D85 subset).
+    fn site(initiator: Option<&str>, top_level: bool, safe_method: bool) -> RequestSite {
+        RequestSite {
+            initiator_host: initiator.map(str::to_string),
+            top_level_navigation: top_level,
+            safe_method,
+        }
+    }
+
+    #[test]
+    fn should_treat_equal_hosts_as_same_site() {
+        assert!(same_site("example.test", "example.test"));
+        assert!(same_site("EXAMPLE.test", "example.test"), "case-folded");
+    }
+
+    #[test]
+    fn should_treat_dot_boundary_suffixes_as_same_site() {
+        // The v0 site rule: one host is a dot-boundary suffix of the other
+        // (the D84 Domain-suffix shape — `www.example.test` and
+        // `example.test` share the registrable domain).
+        assert!(same_site("www.example.test", "example.test"));
+        assert!(same_site("example.test", "www.example.test"), "symmetric");
+        assert!(same_site("a.b.example.test", "example.test"));
+    }
+
+    #[test]
+    fn should_treat_unrelated_hosts_as_different_sites() {
+        assert!(!same_site("example.test", "other.test"));
+        // The dash is not a dot boundary — `evil-example.test` is not a
+        // suffix of `example.test` (the boundary rule's whole point).
+        assert!(!same_site("example.test", "evil-example.test"));
+        assert!(!same_site("sub.example.test", "other.test"));
+    }
+
+    #[test]
+    fn should_exact_match_ip_like_hosts() {
+        // The D65 `domain_match` heuristic: an IP-like host never rides the
+        // suffix rule (a dotted-decimal quad would misfire).
+        assert!(same_site("1.2.3.4", "1.2.3.4"));
+        assert!(!same_site("1.2.3.4", "2.3.4"));
+        assert!(!same_site("example.test", "1.2.3.4"));
+    }
+
+    #[test]
+    fn should_ride_a_strict_cookie_on_a_same_site_request() {
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sid=1; SameSite=Strict"));
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("example.test"), false, true),
+        );
+        assert_eq!(header.as_deref(), Some("sid=1"), "same-site rides");
+    }
+
+    #[test]
+    fn should_block_a_strict_cookie_on_a_cross_site_request() {
+        // The cookie must match the request URL for the gate to be the
+        // blocker: a domain cookie spans `www.example.test`, and the
+        // initiator `other.test` is cross-site from it.
+        let mut jar = CookieJar::new();
+        jar.insert(
+            "example.test",
+            cookie("sid=1; Domain=example.test; SameSite=Strict"),
+        );
+        let header = jar.header_with_site(
+            &url("http://www.example.test/"),
+            NOW_MS,
+            &site(Some("other.test"), true, true),
+        );
+        assert_eq!(header, None, "cross-site Strict never rides");
+    }
+
+    #[test]
+    fn should_ride_a_strict_cookie_without_an_initiator() {
+        // The direct/address-bar shape: no cross-site context exists, so
+        // the Strict cookie rides (the browser shape for direct entry).
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sid=1; SameSite=Strict"));
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(None, true, true),
+        );
+        assert_eq!(header.as_deref(), Some("sid=1"));
+    }
+
+    #[test]
+    fn should_ride_a_lax_cookie_on_a_same_site_request() {
+        // `www.example.test` is same-site with the request host (the v0
+        // suffix rule) — the Lax cookie rides regardless of the
+        // top-level/method flags.
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sid=1; SameSite=Lax"));
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("www.example.test"), false, true),
+        );
+        assert_eq!(
+            header.as_deref(),
+            Some("sid=1"),
+            "same-site rides regardless"
+        );
+    }
+
+    #[test]
+    fn should_ride_a_lax_cookie_on_a_cross_site_top_level_safe_request() {
+        // The Lax defining behavior: a cross-site top-level GET navigation
+        // carries the cookie (the link-click shape).
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sid=1; SameSite=Lax"));
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("other.test"), true, true),
+        );
+        assert_eq!(header.as_deref(), Some("sid=1"));
+    }
+
+    #[test]
+    fn should_block_a_lax_cookie_on_a_cross_site_top_level_unsafe_request() {
+        // A cross-site top-level POST (the form-submission shape) does not
+        // carry the Lax cookie.
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sid=1; SameSite=Lax"));
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("other.test"), true, false),
+        );
+        assert_eq!(header, None);
+    }
+
+    #[test]
+    fn should_block_a_lax_cookie_on_a_cross_site_subresource_request() {
+        // A cross-site fetch/XHR (non-top-level) never carries the Lax
+        // cookie — regardless of method.
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sid=1; SameSite=Lax"));
+        let header = jar.header_with_site(
+            &url("http://example.test/api"),
+            NOW_MS,
+            &site(Some("other.test"), false, true),
+        );
+        assert_eq!(header, None);
+    }
+
+    #[test]
+    fn should_ride_a_none_cookie_cross_site() {
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sid=1; SameSite=None"));
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("other.test"), false, true),
+        );
+        assert_eq!(header.as_deref(), Some("sid=1"), "None always rides");
+    }
+
+    #[test]
+    fn should_ride_a_cookie_without_the_attribute_cross_site() {
+        // The v0 posture: enforcement rides the stored attribute — a
+        // cookie without `SameSite` rides unrestricted (the browser's
+        // default-Lax is a recorded refinement, D85).
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("sess=1"));
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("other.test"), false, true),
+        );
+        assert_eq!(header.as_deref(), Some("sess=1"));
+    }
+
+    #[test]
+    fn should_drop_only_blocked_cookies_from_the_header() {
+        // The mixed jar: the blocked pair drops, the riding pairs keep
+        // their outgoing order (longer paths first, then insertion).
+        let mut jar = CookieJar::new();
+        jar.insert("example.test", cookie("blocked=1; SameSite=Strict"));
+        jar.insert("example.test", cookie("lax=1; SameSite=Lax"));
+        jar.insert("example.test", cookie("free=1"));
+        // The cross-site request is a top-level safe navigation: the
+        // Strict pair drops, the Lax pair rides the safe-top-level rule,
+        // the attribute-less pair rides.
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("other.test"), true, true),
+        );
+        assert_eq!(header.as_deref(), Some("lax=1; free=1"));
+        // The same jar on a same-site request carries everything.
+        let header = jar.header_with_site(
+            &url("http://example.test/"),
+            NOW_MS,
+            &site(Some("example.test"), false, true),
+        );
+        assert_eq!(header.as_deref(), Some("blocked=1; lax=1; free=1"));
     }
 }

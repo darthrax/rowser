@@ -15,7 +15,8 @@
 //!   serialization (WHATWG-inspired subset).
 //! - [`cookies`]: the cookie policy — `Set-Cookie` parsing and the jar
 //!   (RFC 6265-inspired subset): domain/path matching, expiry, the secure
-//!   policy, `Cookie`-header serialization, and the profile-file
+//!   policy, `Cookie`-header serialization, the SameSite site gate
+//!   (leg 77, D85 — [`RequestSite`] + [`same_site`]), and the profile-file
 //!   persistence (leg 72, D80 — persistent cookies ride the file across
 //!   restarts; session cookies stay memory-only).
 //! - [`message`]: the HTTP message model — methods, requests, responses,
@@ -45,11 +46,13 @@
 //! Deliberate v0 limits (refinements, not gaps): no HTTP2/connection
 //! reuse/compression/cache yet (the hyper leg), no TLS session resumption,
 //! no post-quantum key exchange (the ring provider; aws-lc-rs recorded),
-//! host-only vs domain cookies ride the set-time origin host, `SameSite` is
-//! stored but not enforced, and the `Expires` parser covers the RFC 1123
-//! subset. See docs/decisions.md D65 (policy core), D66 (transport),
-//! D67 (socket connector), D81 (cross-origin policy), and D82 (CSP
-//! directive machinery) for the full recorded-refinement lists.
+//! host-only vs domain cookies ride the set-time origin host, the SameSite
+//! site rule is the v0 host suffix rule (eTLD+1 recorded — leg 77, D85),
+//! and the `Expires` parser covers the RFC 1123 subset. See
+//! docs/decisions.md D65 (policy core), D66 (transport),
+//! D67 (socket connector), D81 (cross-origin policy), D82 (CSP
+//! directive machinery), and D85 (SameSite enforcement) for the full
+//! recorded-refinement lists.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 3).
 
@@ -63,7 +66,10 @@ mod socket;
 mod url;
 
 pub use client::{Client, Connector};
-pub use cookies::{Cookie, CookieError, CookieFileError, CookieJar, SameSite, parse_set_cookie};
+pub use cookies::{
+    Cookie, CookieError, CookieFileError, CookieJar, RequestSite, SameSite, parse_set_cookie,
+    same_site,
+};
 pub use csp::{CspPolicy, CspPolicyError, CspViolation, csp_connect_check};
 pub use http1::{ResponseHead, decode_chunked, frame_body, parse_response_head, serialize_request};
 pub use message::{Method, NetError, Request, Response};

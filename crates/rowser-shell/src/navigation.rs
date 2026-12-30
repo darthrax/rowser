@@ -13,7 +13,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rowser_net::{Client, Connector, CookieJar, NetError, Request, Url};
+use rowser_net::{Client, Connector, CookieJar, NetError, Request, RequestSite, Url};
 
 /// The outcome of one navigation: the final URL after any redirects, the
 /// response status, the response headers, and the document body decoded
@@ -157,7 +157,21 @@ impl Navigation {
     /// assert_eq!(result.html, "AB");
     /// ```
     pub fn navigate(&mut self, url: &Url) -> Result<NavigationResult, NavError> {
-        self.fetch_request(Request::get(url.clone()))
+        self.fetch_request(Request::get(url.clone()), None)
+    }
+
+    /// Navigates to `url` under the SameSite site gate (leg 77, D85): the
+    /// cookie attachment rides [`Client::fetch_with_site`] — the stored
+    /// `SameSite` attribute gates the outgoing header per the request's
+    /// site (the [`RequestSite`] context the caller's page shape builds).
+    ///
+    /// [`Client::fetch_with_site`]: rowser_net::Client::fetch_with_site
+    pub fn navigate_with_site(
+        &mut self,
+        url: &Url,
+        site: &RequestSite,
+    ) -> Result<NavigationResult, NavError> {
+        self.fetch_request(Request::get(url.clone()), Some(site))
     }
 
     /// Fetches `url` with a POST carrying `body` as
@@ -178,19 +192,44 @@ impl Navigation {
     pub fn submit(&mut self, url: &Url, body: &[u8]) -> Result<NavigationResult, NavError> {
         let mut request = Request::post(url.clone(), body.to_vec());
         request.set_header("Content-Type", "application/x-www-form-urlencoded");
-        self.fetch_request(request)
+        self.fetch_request(request, None)
     }
 
-    /// The shared fetch-and-decode half of [`Self::navigate`] and
-    /// [`Self::submit`]: the client fetches with the shell's wall time
-    /// (the D56 posture) and the body decodes as UTF-8 fail-closed (the
-    /// D68 posture — v0 is UTF-8-only; encoding sniffing is a recorded
+    /// Submits `body` to `url` under the SameSite site gate (leg 77,
+    /// D85): the POST shape of [`Self::submit_with_site`] — the cookie
+    /// attachment rides [`Client::fetch_with_site`] per the [`RequestSite`]
+    /// context (the form-submission path carries the unsafe-method flag).
+    ///
+    /// [`Self::submit_with_site`]: Self::submit_with_site
+    pub fn submit_with_site(
+        &mut self,
+        url: &Url,
+        body: &[u8],
+        site: &RequestSite,
+    ) -> Result<NavigationResult, NavError> {
+        let mut request = Request::post(url.clone(), body.to_vec());
+        request.set_header("Content-Type", "application/x-www-form-urlencoded");
+        self.fetch_request(request, Some(site))
+    }
+
+    /// The shared fetch-and-decode half of [`Self::navigate`],
+    /// [`Self::navigate_with_site`], [`Self::submit`], and
+    /// [`Self::submit_with_site`]: the client fetches with the shell's
+    /// wall time (the D56 posture) — the site context (`None` —
+    /// unrestricted, the D66 posture) rides [`Client::fetch_with_site`]
+    /// when present — and the body decodes as UTF-8 fail-closed (the D68
+    /// posture — v0 is UTF-8-only; encoding sniffing is a recorded
     /// refinement).
-    fn fetch_request(&mut self, request: Request) -> Result<NavigationResult, NavError> {
-        let response = self
-            .client
-            .fetch(&request, wall_now_ms())
-            .map_err(NavError::Net)?;
+    fn fetch_request(
+        &mut self,
+        request: Request,
+        site: Option<&RequestSite>,
+    ) -> Result<NavigationResult, NavError> {
+        let response = match site {
+            Some(site) => self.client.fetch_with_site(&request, wall_now_ms(), site),
+            None => self.client.fetch(&request, wall_now_ms()),
+        }
+        .map_err(NavError::Net)?;
         let html = String::from_utf8(response.body).map_err(|_| NavError::InvalidEncoding)?;
         Ok(NavigationResult {
             final_url: response.url,
@@ -498,6 +537,130 @@ mod tests {
             requests[1].1.as_deref(),
             Some("sess=1"),
             "the jar rides the redirect's next request"
+        );
+    }
+
+    // --- SameSite navigation gating (leg 77, D85) --------------------------
+    //
+    // The site-aware navigation seam: `navigate_with_site`/`submit_with_site`
+    // carry the request-site context into the client's cookie attachment
+    // (the D65 jar policy rides; the context is the caller's page shape).
+
+    /// Builds a jar carrying one SameSite cookie for `host`.
+    fn jar_with(host: &str, header: &str) -> CookieJar {
+        let mut jar = CookieJar::new();
+        jar.insert(
+            host,
+            rowser_net::parse_set_cookie(header, 0).expect("the test cookie must parse"),
+        );
+        jar
+    }
+
+    /// The request-site shape the navigation tests drive (the D85 subset).
+    fn site(initiator: &str, top_level: bool, safe_method: bool) -> RequestSite {
+        RequestSite {
+            initiator_host: Some(initiator.to_string()),
+            top_level_navigation: top_level,
+            safe_method,
+        }
+    }
+
+    #[test]
+    fn should_not_ride_a_strict_cookie_on_a_cross_site_navigation() {
+        // The link-click shape: a cross-site top-level navigation never
+        // carries the Strict cookie (the login-cookie protection).
+        let (connector, captured) =
+            MockConnector::new(&[("http://example.test/page", response(200, "OK", &[], b"AA"))]);
+        let mut navigation = Navigation::with_jar(
+            connector,
+            jar_with("example.test", "sid=1; SameSite=Strict"),
+        );
+        navigation
+            .navigate_with_site(
+                &Url::parse("http://example.test/page").unwrap(),
+                &site("other.test", true, true),
+            )
+            .expect("the page must fetch");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(
+            requests[0].1, None,
+            "the cross-site Strict cookie stays off the wire"
+        );
+    }
+
+    #[test]
+    fn should_ride_a_lax_cookie_on_a_cross_site_top_level_navigation() {
+        // The Lax defining behavior: a cross-site top-level GET navigation
+        // carries the cookie.
+        let (connector, captured) =
+            MockConnector::new(&[("http://example.test/page", response(200, "OK", &[], b"AA"))]);
+        let mut navigation =
+            Navigation::with_jar(connector, jar_with("example.test", "sid=1; SameSite=Lax"));
+        navigation
+            .navigate_with_site(
+                &Url::parse("http://example.test/page").unwrap(),
+                &site("other.test", true, true),
+            )
+            .expect("the page must fetch");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(requests[0].1.as_deref(), Some("sid=1"));
+    }
+
+    #[test]
+    fn should_block_a_lax_cookie_on_a_cross_site_form_post() {
+        // The form-submission shape: a cross-site top-level POST does not
+        // carry the Lax cookie (the unsafe-method gate).
+        let (connector, captured) = MockConnector::new(&[(
+            "http://example.test/search",
+            response(200, "OK", &[], b"AA"),
+        )]);
+        let mut navigation =
+            Navigation::with_jar(connector, jar_with("example.test", "sid=1; SameSite=Lax"));
+        navigation
+            .submit_with_site(
+                &Url::parse("http://example.test/search").unwrap(),
+                b"q=1",
+                &site("other.test", true, false),
+            )
+            .expect("the form must fetch");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(
+            requests[0].1, None,
+            "the cross-site POST carries no Lax cookie"
+        );
+    }
+
+    #[test]
+    fn should_keep_contextless_navigation_unrestricted() {
+        // The D66 posture pin: `navigate` carries no page context, so the
+        // cookie rides unrestricted (the site gate rides the `_with_site`
+        // seam — the URL-entry/address-bar shape).
+        let (connector, captured) =
+            MockConnector::new(&[("http://example.test/page", response(200, "OK", &[], b"AA"))]);
+        let mut navigation = Navigation::with_jar(
+            connector,
+            jar_with("example.test", "sid=1; SameSite=Strict"),
+        );
+        navigation
+            .navigate(&Url::parse("http://example.test/page").unwrap())
+            .expect("the page must fetch");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("sid=1"),
+            "the contextless navigation attaches without the site gate"
         );
     }
 }

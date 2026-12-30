@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use crate::cookies::{CookieJar, parse_set_cookie};
+use crate::cookies::{CookieJar, RequestSite, parse_set_cookie};
 use crate::http1::{frame_body, parse_response_head};
 use crate::message::{Method, NetError, Request, Response};
 use crate::url::Url;
@@ -73,6 +73,10 @@ impl Client {
     /// the shell wires wall time later): it filters cookie expiry on read
     /// and anchors `Set-Cookie` insertion on every hop.
     ///
+    /// No request-site context rides this entry: the cookie attachment is
+    /// unrestricted (the D66 posture — the site gate rides
+    /// [`Client::fetch_with_site`]).
+    ///
     /// # Redirect policy (v0 subset)
     ///
     /// - Followed statuses: 301/302/303/307/308 **with** a `Location`;
@@ -109,12 +113,48 @@ impl Client {
     /// assert_eq!(response.body, b"hi");
     /// ```
     pub fn fetch(&mut self, request: &Request, now_ms: u64) -> Result<Response, NetError> {
+        self.fetch_inner(request, now_ms, None)
+    }
+
+    /// Fetch a request with the SameSite site gate (leg 77, D85): the
+    /// cookie attachment rides [`CookieJar::header_with_site`] — the
+    /// stored `SameSite` attribute gates the outgoing header per the
+    /// request's site (the [`RequestSite`] context: the initiator host,
+    /// the top-level flag, the method's safety). The context rides every
+    /// redirect hop unchanged (the initiator never changes mid-chain —
+    /// the redirect method conversion does not re-gate).
+    ///
+    /// [`CookieJar::header_with_site`]: CookieJar::header_with_site
+    pub fn fetch_with_site(
+        &mut self,
+        request: &Request,
+        now_ms: u64,
+        site: &RequestSite,
+    ) -> Result<Response, NetError> {
+        self.fetch_inner(request, now_ms, Some(site))
+    }
+
+    /// The shared fetch-and-redirect loop: `site` is the request-site
+    /// context for the cookie attachment (`None` — unrestricted,
+    /// [`Client::fetch`]).
+    fn fetch_inner(
+        &mut self,
+        request: &Request,
+        now_ms: u64,
+        site: Option<&RequestSite>,
+    ) -> Result<Response, NetError> {
         let mut current = request.clone();
         let mut hops = 0usize;
         loop {
             // Attach the jar's cookies for this hop's URL (the jar filters
-            // expiry/secure/path/domain against the host-driven clock).
-            if let Some(header) = self.jar.header(&current.url, now_ms) {
+            // expiry/secure/path/domain against the host-driven clock;
+            // with a request-site context the SameSite rules gate the
+            // outgoing header — leg 77, D85).
+            let header = match site {
+                Some(site) => self.jar.header_with_site(&current.url, now_ms, site),
+                None => self.jar.header(&current.url, now_ms),
+            };
+            if let Some(header) = header {
                 current.set_header("Cookie", header);
             }
             let raw = self.connector.exchange(&current)?;
@@ -189,7 +229,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    use crate::{CookieJar, Url, UrlError, parse_set_cookie};
+    use crate::{CookieJar, RequestSite, Url, UrlError, parse_set_cookie};
 
     /// A mock connector: canned raw response bytes, capturing each request.
     struct MockConnector {
@@ -280,6 +320,110 @@ mod tests {
         let request = Request::get(url("http://example.com/"));
         client.fetch(&request, 0).unwrap();
         assert_eq!(connector.requests()[0].header("cookie"), None);
+    }
+
+    // --- SameSite attachment (leg 77, D85) --------------------------------
+
+    /// The request-site shape the client tests drive (the D85 subset).
+    fn site(initiator: Option<&str>, top_level: bool, safe_method: bool) -> RequestSite {
+        RequestSite {
+            initiator_host: initiator.map(str::to_string),
+            top_level_navigation: top_level,
+            safe_method,
+        }
+    }
+
+    #[test]
+    fn should_attach_cookies_with_site_context_under_fetch_with_site() {
+        // The same-site shape: the Strict cookie rides the wire.
+        let (connector, mut client) = client_with(vec![ok_html(b"ok")]);
+        client.jar_mut().insert(
+            "example.test",
+            parse_set_cookie("sid=1; SameSite=Strict", 0).unwrap(),
+        );
+        let request = Request::get(url("http://example.test/"));
+        client
+            .fetch_with_site(&request, 0, &site(Some("example.test"), false, true))
+            .unwrap();
+        assert_eq!(connector.requests()[0].header("cookie"), Some("sid=1"));
+    }
+
+    #[test]
+    fn should_not_attach_a_strict_cookie_cross_site_under_fetch_with_site() {
+        // The cross-site shape: the Strict cookie stays off the wire.
+        // The cookie must match the request URL for the gate to be the
+        // blocker: a domain cookie spans `www.example.test`, and the
+        // initiator `other.test` is cross-site from it.
+        let (connector, mut client) = client_with(vec![ok_html(b"ok")]);
+        client.jar_mut().insert(
+            "example.test",
+            parse_set_cookie("sid=1; Domain=example.test; SameSite=Strict", 0).unwrap(),
+        );
+        let request = Request::get(url("http://www.example.test/"));
+        client
+            .fetch_with_site(&request, 0, &site(Some("other.test"), true, true))
+            .unwrap();
+        assert_eq!(connector.requests()[0].header("cookie"), None);
+    }
+
+    #[test]
+    fn should_ride_the_site_context_across_redirect_hops() {
+        // The redirect shape: the site context rides every hop — the
+        // cross-site hop's Strict cookie stays off the wire even though
+        // the first hop set it (the initiator never changes mid-chain).
+        let (connector, mut client) = client_with(vec![
+            response_bytes(302, &[("Location", "http://b.test/next")], b""),
+            ok_html(b"final"),
+        ]);
+        client.jar_mut().insert(
+            "b.test",
+            parse_set_cookie("sid=1; SameSite=Strict", 0).unwrap(),
+        );
+        let request = Request::get(url("http://a.test/start"));
+        client
+            .fetch_with_site(&request, 0, &site(Some("a.test"), true, true))
+            .unwrap();
+        let captured = connector.requests();
+        assert_eq!(captured.len(), 2, "both hops rode");
+        assert_eq!(
+            captured[1].header("cookie"),
+            None,
+            "the cross-site hop carries no Strict cookie"
+        );
+    }
+
+    #[test]
+    fn should_keep_plain_fetch_unrestricted_without_site_context() {
+        // The D66 posture pin: `fetch` carries no page context, so the
+        // cookie rides unrestricted — the Strict cookie rides a `fetch`
+        // to its own host, where `fetch_with_site` under a cross-site
+        // initiator blocks the very same cookie.
+        let (connector, mut client) = client_with(vec![ok_html(b"ok")]);
+        client.jar_mut().insert(
+            "example.test",
+            parse_set_cookie("sid=1; SameSite=Strict", 0).unwrap(),
+        );
+        let request = Request::get(url("http://example.test/"));
+        client.fetch(&request, 0).unwrap();
+        assert_eq!(
+            connector.requests()[0].header("cookie"),
+            Some("sid=1"),
+            "plain fetch attaches without the site gate"
+        );
+        let (connector, mut client) = client_with(vec![ok_html(b"ok")]);
+        client.jar_mut().insert(
+            "example.test",
+            parse_set_cookie("sid=1; SameSite=Strict", 0).unwrap(),
+        );
+        let request = Request::get(url("http://example.test/"));
+        client
+            .fetch_with_site(&request, 0, &site(Some("other.test"), false, true))
+            .unwrap();
+        assert_eq!(
+            connector.requests()[0].header("cookie"),
+            None,
+            "the site gate blocks the same cookie under a cross-site initiator"
+        );
     }
 
     #[test]

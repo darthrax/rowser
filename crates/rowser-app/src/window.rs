@@ -92,7 +92,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
 use rowser_net::{
-    CookieJar, CspPolicy, Method, Request, SocketConnector, Url, bundled_roots,
+    CookieJar, CspPolicy, Method, Request, RequestSite, SocketConnector, Url, bundled_roots,
     cors_response_check, csp_connect_check, is_mixed_content, is_simple_request, parse_set_cookie,
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
@@ -497,6 +497,21 @@ impl WindowApp {
         self.persist_cookies();
     }
 
+    /// The request-site context for the SameSite enforcement (leg 77,
+    /// D85): the current page's host is the initiator (`None` for the
+    /// file/default entries — no cross-site context exists, every cookie
+    /// rides), the top-level flag says whether the request is a document
+    /// load (the link/form paths) or a subresource fetch (the drain),
+    /// and `safe_method` carries the request method's safety (the Lax
+    /// top-level rule — [`Method::is_safe`]).
+    fn page_site(&self, top_level_navigation: bool, safe_method: bool) -> RequestSite {
+        RequestSite {
+            initiator_host: self.base_url.as_ref().map(|page| page.host.clone()),
+            top_level_navigation,
+            safe_method,
+        }
+    }
+
     /// Rides one queued fetch through the net stack under the D81
     /// cross-origin policy (leg 73): the URL parses (a parse failure
     /// settles the fetch as a network error — the D75 posture), the page
@@ -521,6 +536,12 @@ impl WindowApp {
                 };
             }
         };
+        // The request-site context (leg 77, D85): the page is the
+        // initiator (the drain is non-top-level); the method's safety
+        // rides the request. Built before the navigation borrow — the
+        // site context keys off `base_url`, the gate keys off the
+        // surface.
+        let site = self.page_site(false, fetch_method(&fetch.method).is_safe());
         let Some(navigation) = self.navigation.as_mut() else {
             return FetchOutcome::NetworkError {
                 message: "the window has no fetch client for this page".to_owned(),
@@ -578,12 +599,22 @@ impl WindowApp {
                 };
             }
             gate_origin = page_origin;
-            credentialed = navigation.jar().header(&url, now_ms).is_some();
+            // The credentialed shape rides the SameSite gate (leg 77,
+            // D85): the jar attaches only what the site rules let ride —
+            // a blocked Strict/Lax cookie makes the request
+            // non-credentialed (the D81 shape's honest key).
+            credentialed = navigation
+                .jar()
+                .header_with_site(&url, now_ms, &site)
+                .is_some();
             if let Some(origin) = gate_origin.as_deref() {
                 request.set_header("Origin", origin.to_owned());
             }
         }
-        match navigation.client_mut().fetch(&request, now_ms) {
+        match navigation
+            .client_mut()
+            .fetch_with_site(&request, now_ms, &site)
+        {
             Ok(response) => {
                 // D81: the CORS response gate — a cross-origin response is
                 // visible to script only when the headers admit the page.
@@ -1051,16 +1082,24 @@ impl WindowApp {
         let result = match facts.method.as_deref() {
             None | Some("get") => {
                 let url = submit::with_form_query(action_url.clone(), &encoded);
+                // The request-site context (leg 77, D85): the current
+                // page is the initiator; a GET form submission is a
+                // top-level safe navigation.
+                let site = self.page_site(true, true);
                 let Some(navigation) = self.navigation.as_mut() else {
                     return;
                 };
-                navigation.navigate(&url)
+                navigation.navigate_with_site(&url, &site)
             }
             Some("post") => {
+                // A POST form submission is a top-level unsafe
+                // navigation — the Lax cookie does not ride it
+                // cross-site (the D85 method gate).
+                let site = self.page_site(true, false);
                 let Some(navigation) = self.navigation.as_mut() else {
                     return;
                 };
-                navigation.submit(&action_url, encoded.as_bytes())
+                navigation.submit_with_site(&action_url, encoded.as_bytes(), &site)
             }
             Some(other) => {
                 eprintln!(
@@ -1472,12 +1511,16 @@ impl WindowApp {
         let Some(url) = self.resolve_link_url(href) else {
             return;
         };
+        // The request-site context (leg 77, D85): the current page is the
+        // initiator; a link navigation is a top-level safe GET (the Lax
+        // top-level rule — the D85 site gate).
+        let site = self.page_site(true, true);
         // The surface was just checked; this re-proves the `Some` for the
         // borrow checker rather than re-deciding policy.
         let Some(navigation) = self.navigation.as_mut() else {
             return;
         };
-        match navigation.navigate(&url) {
+        match navigation.navigate_with_site(&url, &site) {
             Ok(result) => self.apply_navigated_result(result),
             Err(err) => eprintln!("rowser-app: navigation to {url} failed ({err})"),
         }
@@ -3669,6 +3712,224 @@ mod tests {
                 .expect("the drain resolves")
                 .is_empty(),
             "the unbound write enqueued nothing"
+        );
+    }
+
+    // --- SameSite enforcement over the drain and the navigations (leg 77,
+    // D85): the stored attribute gates the outgoing Cookie header per the
+    // page's request site — the drain carries the page as initiator
+    // (non-top-level), the link navigation a top-level safe GET, the form
+    // POST an unsafe one. The site rule is the v0 host suffix rule (the
+    // D84 posture — eTLD+1 is a recorded refinement).
+
+    /// Seeds one cookie into the window's jar (the test-side jar access —
+    /// the navigation surface owns the client).
+    fn seed_cookie(app: &mut WindowApp, host: &str, header: &str) {
+        let cookie = parse_set_cookie(header, 0).expect("the test cookie must parse");
+        app.navigation
+            .as_mut()
+            .expect("the test app must carry a navigation surface")
+            .client_mut()
+            .jar_mut()
+            .insert(host, cookie);
+    }
+
+    #[test]
+    fn should_not_ride_a_strict_cookie_on_a_cross_site_fetch() {
+        // The drain shape: a cross-site fetch never carries the Strict
+        // cookie — and the blocked cookie makes the request
+        // non-credentialed, so the wildcard ACAO admits (the contrast
+        // with D81's `should_block_a_wildcard_allow_origin_once_cookies_ride`,
+        // where the riding cookie makes it credentialed).
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/api",
+            headered_response("API-OK", &[("Access-Control-Allow-Origin", "*")]),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        seed_cookie(&mut app, "api.test", "sid=1; SameSite=Strict");
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0),
+            "the non-credentialed request rode and the response was visible"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the request rode the wire");
+        assert_eq!(
+            requests[0].1, None,
+            "the cross-site Strict cookie stayed off the wire"
+        );
+    }
+
+    #[test]
+    fn should_ride_a_lax_cookie_on_a_same_site_fetch() {
+        // The same-site shape: `sub.nav.test` is a dot-boundary suffix of
+        // the initiating `nav.test` — same site under the v0 rule, so the
+        // Lax cookie rides (the credentialed CORS shape admits over the
+        // explicit origin + permission).
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://sub.nav.test/data",
+            headered_response(
+                "DATA",
+                &[
+                    ("Access-Control-Allow-Origin", "http://nav.test"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+            ),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://sub.nav.test/data').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        seed_cookie(&mut app, "nav.test", "sid=1; Domain=nav.test; SameSite=Lax");
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0),
+            "the credentialed same-site request was visible"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("sid=1"),
+            "the same-site Lax cookie rode"
+        );
+    }
+
+    #[test]
+    fn should_not_ride_a_lax_cookie_on_a_cross_site_fetch() {
+        // The cross-site subresource shape: a cross-site fetch never
+        // carries the Lax cookie (the drain is non-top-level).
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/api",
+            headered_response("API-OK", &[("Access-Control-Allow-Origin", "*")]),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        seed_cookie(&mut app, "api.test", "sid=1; SameSite=Lax");
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0),
+            "the non-credentialed request rode"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(
+            requests[0].1, None,
+            "the cross-site Lax cookie stayed off the wire"
+        );
+    }
+
+    #[test]
+    fn should_ride_a_cookie_without_the_attribute_on_a_cross_site_fetch() {
+        // The v0 posture pin: enforcement rides the stored attribute — a
+        // cookie without `SameSite` rides cross-site (the browser's
+        // default-Lax is a recorded refinement, D85). The riding cookie
+        // makes the request credentialed, so the explicit origin +
+        // permission admit.
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/api",
+            headered_response(
+                "API-OK",
+                &[
+                    ("Access-Control-Allow-Origin", "http://nav.test"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+            ),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        seed_cookie(&mut app, "api.test", "sess=1");
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("sess=1"),
+            "the attribute-less cookie rode cross-site"
+        );
+    }
+
+    #[test]
+    fn should_not_ride_a_strict_cookie_on_a_cross_site_link_navigation() {
+        // The link-click shape: a cross-site top-level navigation never
+        // carries the Strict cookie (the login-cookie protection — the
+        // initiator is the current page's host).
+        let (mock, captured) = NavMock::new(&[("http://other.test/x", "<b>X</b>")]);
+        let mut app = app_navigating(
+            "<a href=\"http://other.test/x\">AB</a>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        seed_cookie(&mut app, "other.test", "sid=1; SameSite=Strict");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the link navigation rode");
+        assert_eq!(
+            requests[0].1, None,
+            "the cross-site Strict cookie stayed off the document request"
+        );
+    }
+
+    #[test]
+    fn should_ride_a_lax_cookie_on_a_cross_site_link_navigation() {
+        // The Lax defining behavior over the link path: a cross-site
+        // top-level GET navigation carries the cookie.
+        let (mock, captured) = NavMock::new(&[("http://other.test/x", "<b>X</b>")]);
+        let mut app = app_navigating(
+            "<a href=\"http://other.test/x\">AB</a>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        seed_cookie(&mut app, "other.test", "sid=1; SameSite=Lax");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("sid=1"),
+            "the cross-site top-level GET carried the Lax cookie"
+        );
+    }
+
+    #[test]
+    fn should_block_a_lax_cookie_on_a_cross_site_form_post() {
+        // The form-submission shape: a cross-site top-level POST does not
+        // carry the Lax cookie (the unsafe-method gate).
+        let (mut app, captured) = form_app(
+            "<body><form action=\"http://other.test/s\" method=\"POST\"><input name=\"q\" value=\"x\">\
+             <button>Go</button></form></body>",
+            Some("http://form.test/page"),
+            &[("http://other.test/s", "X")],
+        );
+        seed_cookie(&mut app, "other.test", "sid=1; SameSite=Lax");
+        app.cursor = Some(PhysicalPosition::new(8.0, 8.0));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the button click submitted");
+        assert_eq!(requests[0].2, "POST");
+        assert_eq!(
+            requests[0].1, None,
+            "the cross-site POST carried no Lax cookie"
         );
     }
 
