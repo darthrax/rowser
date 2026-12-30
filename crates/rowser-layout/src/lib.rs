@@ -20,8 +20,11 @@
 //! containers (their algorithms are later slices), percentage heights
 //! behave as `auto`, text-align is start-only, and the text seam uses one
 //! fixed font (family matching and per-face font data land at display-list
-//! glue time). The byte-compared screenshot reference (D24) is untouched —
-//! `rowser-app` still renders its placeholder until the glue slice.
+//! glue time). Tables lay out at leg 43 (D51): rows as horizontal cell
+//! strips with equal columns (no spanning, no content-based auto widths —
+//! recorded refinements). The byte-compared screenshot reference (D24) is
+//! untouched: `--screenshot` still renders the placeholder sample, while
+//! the windowed entry presents real content by default (D50).
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 2).
 

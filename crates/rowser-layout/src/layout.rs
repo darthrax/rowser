@@ -34,8 +34,8 @@ use rowser_css::Stylesheet;
 use rowser_dom::Document;
 use rowser_text::{LineBox, PlacedGlyph, TextDirection, font_metrics, layout_lines};
 
-use crate::box_tree::{BoxChild, LayoutBox, RunIdentity, build};
-use crate::style::BoxStyle;
+use crate::box_tree::{BoxChild, InlineSegment, LayoutBox, RunIdentity, build};
+use crate::style::{BoxStyle, Display};
 use crate::values::{BorderStyle, Length, Side};
 
 /// The font bytes and face the inline flow shapes with (the app picks a
@@ -251,32 +251,24 @@ impl<'a> TextLayout<'a> {
     }
 }
 
-/// Lays out one box at `y_cursor` (where its margin-top starts) inside
-/// `containing`; returns the laid box plus its resolved margin-box height
-/// (the cursor advance for the parent, D34: no margin collapsing).
-fn layout_box(
-    b: &LayoutBox,
-    containing: Containing,
-    y_cursor: f32,
-    text: &TextLayout<'_>,
-) -> Result<(LaidBox, f32), LayoutError> {
-    let style = &b.style;
-    // Margins may be negative (CSS); padding and border clamp to ≥ 0.
-    let margin_left = style.margin.resolve(Side::Left, containing.width);
-    let margin_right = style.margin.resolve(Side::Right, containing.width);
-    let margin_top = style.margin.resolve(Side::Top, containing.width);
-    let margin_bottom = style.margin.resolve(Side::Bottom, containing.width);
+/// One box's resolved chrome per side: padding + border (the border
+/// occupies nothing unless the style is solid — D34). Percentages resolve
+/// against `containing_width` (the v0 percentage basis).
+struct Chrome {
+    /// The left chrome (border + padding) in px.
+    left: f32,
+    /// The right chrome in px.
+    right: f32,
+    /// The top chrome in px.
+    top: f32,
+    /// The bottom chrome in px.
+    bottom: f32,
+}
 
-    let padding_left = style.padding.resolve(Side::Left, containing.width).max(0.0);
-    let padding_right = style
-        .padding
-        .resolve(Side::Right, containing.width)
-        .max(0.0);
-    let padding_top = style.padding.resolve(Side::Top, containing.width).max(0.0);
-    let padding_bottom = style
-        .padding
-        .resolve(Side::Bottom, containing.width)
-        .max(0.0);
+/// Resolves one box's padding + border per side (leg 43: the shared seam
+/// the block path and the table-cell path both size against).
+fn resolve_chrome(style: &BoxStyle, containing_width: f32) -> Chrome {
+    let pad = |side| style.padding.resolve(side, containing_width).max(0.0);
     // Borders paint only when the style is solid; otherwise they occupy
     // nothing (D34).
     let (border_left, border_right, border_top, border_bottom) =
@@ -284,241 +276,119 @@ fn layout_box(
             (
                 style
                     .border_width
-                    .resolve(Side::Left, containing.width)
+                    .resolve(Side::Left, containing_width)
                     .max(0.0),
                 style
                     .border_width
-                    .resolve(Side::Right, containing.width)
+                    .resolve(Side::Right, containing_width)
                     .max(0.0),
                 style
                     .border_width
-                    .resolve(Side::Top, containing.width)
+                    .resolve(Side::Top, containing_width)
                     .max(0.0),
                 style
                     .border_width
-                    .resolve(Side::Bottom, containing.width)
+                    .resolve(Side::Bottom, containing_width)
                     .max(0.0),
             )
         } else {
             (0.0, 0.0, 0.0, 0.0)
         };
+    Chrome {
+        left: pad(Side::Left) + border_left,
+        right: pad(Side::Right) + border_right,
+        top: pad(Side::Top) + border_top,
+        bottom: pad(Side::Bottom) + border_bottom,
+    }
+}
+
+/// Lays out one box at `y_cursor` (where its margin-top starts) inside
+/// `containing`: the generic block path resolves the box's position and
+/// content width from its margins and `width` declaration, then delegates
+/// to [`layout_box_at`].
+fn layout_box(
+    b: &LayoutBox,
+    containing: Containing,
+    y_cursor: f32,
+    text: &TextLayout<'_>,
+) -> Result<(LaidBox, f32), LayoutError> {
+    let style = &b.style;
+    // Margins may be negative (CSS).
+    let margin_left = style.margin.resolve(Side::Left, containing.width);
+    let margin_right = style.margin.resolve(Side::Right, containing.width);
+    let margin_top = style.margin.resolve(Side::Top, containing.width);
+
+    let chrome = resolve_chrome(style, containing.width);
 
     // Content width: fixed, percentage of the containing block (content-box
     // sizing: percentages do not subtract padding), or auto — which fills
-    // the containing block *minus* margins, padding, and borders, so the
-    // border box spans the available width (CSS 2.1 §10.3.3). Rust's
-    // f32::max ignores NaN, so degenerate inputs settle at 0.
+    // the containing block *minus* margins, chrome, so the border box spans
+    // the available width (CSS 2.1 §10.3.3). Rust's f32::max ignores NaN,
+    // so degenerate inputs settle at 0.
     let content_width = match style.width {
         Length::Px(value) => value.max(0.0),
         Length::Percent(percent) => (percent / 100.0 * containing.width).max(0.0),
-        Length::Auto => (containing.width
-            - margin_left
-            - margin_right
-            - padding_left
-            - padding_right
-            - border_left
-            - border_right)
-            .max(0.0),
+        Length::Auto => {
+            (containing.width - margin_left - margin_right - chrome.left - chrome.right).max(0.0)
+        }
     };
 
     let border_box_x = containing.x + margin_left;
     let border_box_y = y_cursor + margin_top;
-    let border_box_width =
-        content_width + padding_left + padding_right + border_left + border_right;
+    layout_box_at(
+        b,
+        containing,
+        border_box_x,
+        border_box_y,
+        content_width,
+        text,
+    )
+}
+
+/// Lays out one box at an explicit border-box origin and content width
+/// (leg 43): the geometry core both the generic block path (derived from
+/// the containing block) and the table-cell path (sized to its column)
+/// share. Returns the laid box plus its resolved margin-box height (the
+/// cursor advance for the parent, D34: no margin collapsing).
+fn layout_box_at(
+    b: &LayoutBox,
+    containing: Containing,
+    border_box_x: f32,
+    border_box_y: f32,
+    content_width: f32,
+    text: &TextLayout<'_>,
+) -> Result<(LaidBox, f32), LayoutError> {
+    let style = &b.style;
+    let chrome = resolve_chrome(style, containing.width);
+    let border_box_width = content_width + chrome.left + chrome.right;
     // Content top: inside border and padding; the inline/block cursor
     // advances through it (absolute y).
-    let mut cursor = border_box_y + border_top + padding_top;
-    let content_x = border_box_x + border_left + padding_left;
-
+    let mut cursor = border_box_y + chrome.top;
+    let content_x = border_box_x + chrome.left;
     let child_containing = Containing::new(content_width, content_x);
-    let text_fits = style.font_size_px.is_finite() && style.font_size_px > 0.0;
-    let width_fits = content_width.is_finite() && content_width > 0.0;
-    let ascent_px = text.ascent_per_em * style.font_size_px;
-    let mut children = Vec::with_capacity(b.children.len());
-    for child in &b.children {
-        match child {
-            BoxChild::Inline(segments) => {
-                let mut laid_segments = Vec::with_capacity(segments.len());
-                for segment in segments {
-                    if segment.runs.is_empty() {
-                        // A `<br>`-closed empty segment: one blank line at
-                        // the block's font metrics (D34/D39).
-                        let blank = LaidLine {
-                            baseline_y: cursor + ascent_px,
-                            line: LineBox {
-                                glyphs: Vec::new(),
-                                width_px: 0.0,
-                            },
-                        };
-                        cursor += text.line_height_per_em * style.font_size_px;
-                        laid_segments.push(LaidSegment {
-                            lines: vec![blank],
-                            runs: Vec::new(),
-                        });
-                        continue;
-                    }
-                    if !(text_fits && width_fits) {
-                        // Otherwise (zero width or font size): the segment
-                        // contributes no lines — the v0 guard (D34).
-                        laid_segments.push(LaidSegment {
-                            lines: Vec::new(),
-                            runs: Vec::new(),
-                        });
-                        continue;
-                    }
-                    // D39: the runs' texts concatenate to the segment's
-                    // normalized text (the box tree's guarantee); shape at
-                    // the block's font size and attribute glyphs back to
-                    // runs by cluster containment.
-                    let joined: String = segment.runs.iter().map(|run| run.text.as_str()).collect();
-                    let mut ranges = Vec::with_capacity(segment.runs.len());
-                    let mut offset = 0usize;
-                    for run in &segment.runs {
-                        ranges.push(offset..offset + run.text.len());
-                        offset += run.text.len();
-                    }
-                    let paragraph = layout_lines(
-                        text.font_data,
-                        text.face_index,
-                        &joined,
-                        TextDirection::LeftToRight,
-                        style.font_size_px,
-                        content_width,
-                    )
-                    .map_err(LayoutError::Text)?;
-                    let line_height_px = paragraph.line_height_px;
-                    // D45: intrinsic control boxes — an empty-valued
-                    // control run (intrinsic-marked with empty text)
-                    // lays out as a fixed-width box at its pen position
-                    // instead of shaped text (there is none). A box-only
-                    // segment (no shaped text at all) gets one synthesized
-                    // blank line.
-                    let control_box_width = INTRINSIC_BOX_WIDTH_EM * style.font_size_px;
-                    let mut line_boxes: Vec<LineBox> = paragraph.lines;
-                    if line_boxes.is_empty()
-                        && segment
-                            .runs
-                            .iter()
-                            .any(|run| run.intrinsic_box && run.text.is_empty())
-                    {
-                        line_boxes.push(LineBox {
-                            glyphs: Vec::new(),
-                            width_px: 0.0,
-                        });
-                    }
-                    // Assign each box to a line: the first line with a glyph
-                    // at or after the run's offset, else the last line (the
-                    // box ends the segment's text).
-                    let assignments: Vec<(usize, usize, usize)> = segment
-                        .runs
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, run)| run.intrinsic_box && run.text.is_empty())
-                        .map(|(run_index, _)| {
-                            let offset = ranges[run_index].start;
-                            let line_index = line_boxes
-                                .iter()
-                                .position(|line| {
-                                    line.glyphs
-                                        .iter()
-                                        .any(|placed| placed.glyph.cluster as usize >= offset)
-                                })
-                                .unwrap_or(line_boxes.len() - 1);
-                            (line_index, run_index, offset)
-                        })
-                        .collect();
-                    let mut laid_runs: Vec<LaidRun> = segment
-                        .runs
-                        .iter()
-                        .map(|run| LaidRun {
-                            text: run.text.clone(),
-                            style: run.style.clone(),
-                            identity: run.identity.clone(),
-                            intrinsic_box: run.intrinsic_box,
-                            fragments: Vec::new(),
-                        })
-                        .collect();
-                    let mut lines = Vec::with_capacity(line_boxes.len());
-                    for (line_index, mut line) in line_boxes.into_iter().enumerate() {
-                        let baseline_y = cursor + ascent_px;
-                        // Place this line's intrinsic boxes (run order): each
-                        // at its pen — the original glyph positions plus the
-                        // prior boxes' widths on this line — then shift the
-                        // glyphs at or after each box's offset past it, so
-                        // following content clears the box (v0: the box does
-                        // not participate in line breaking; recorded).
-                        let mut extra = 0.0;
-                        for &(box_line, run_index, offset) in &assignments {
-                            if box_line != line_index {
-                                continue;
-                            }
-                            let pen =
-                                pen_at(&line.glyphs, offset, style.font_size_px, text.units_per_em)
-                                    + extra;
-                            laid_runs[run_index].fragments.push(RectF {
-                                x: content_x + pen,
-                                y: baseline_y - ascent_px,
-                                width: control_box_width,
-                                height: text.em_height_per_em * style.font_size_px,
-                            });
-                            extra += control_box_width;
-                        }
-                        if extra > 0.0 {
-                            for placed in &mut line.glyphs {
-                                let cluster = placed.glyph.cluster as usize;
-                                let boxes_before = assignments
-                                    .iter()
-                                    .filter(|&&(bl, _, o)| bl == line_index && o <= cluster)
-                                    .count();
-                                placed.x_px += boxes_before as f32 * control_box_width;
-                            }
-                        }
-                        for (run_index, range) in ranges.iter().enumerate() {
-                            if let Some(fragment) = run_fragment(
-                                &line,
-                                &joined,
-                                range.clone(),
-                                content_x,
-                                baseline_y,
-                                ascent_px,
-                                text.em_height_per_em * style.font_size_px,
-                                style.font_size_px,
-                                text.units_per_em,
-                            ) {
-                                laid_runs[run_index].fragments.push(fragment);
-                            }
-                        }
-                        cursor += line_height_px;
-                        lines.push(LaidLine { baseline_y, line });
-                    }
-                    laid_segments.push(LaidSegment {
-                        lines,
-                        runs: laid_runs,
-                    });
-                }
-                children.push(LaidChild::Inline(LaidInline {
-                    left: content_x,
-                    segments: laid_segments,
-                }));
-            }
-            BoxChild::Block(child_box) => {
-                let (laid, margin_box_height) =
-                    layout_box(child_box, child_containing, cursor, text)?;
-                cursor += margin_box_height;
-                children.push(LaidChild::Block(laid));
-            }
-        }
-    }
+
+    let (children, next_cursor) = if style.display == Display::Table {
+        // Leg 43 (D51): the table flow — captions, row strips, strays.
+        layout_table_flow(b, &child_containing, content_x, cursor, text)?
+    } else {
+        layout_child_list(
+            b.children.iter(),
+            &child_containing,
+            style.font_size_px,
+            cursor,
+            text,
+        )?
+    };
+    cursor = next_cursor;
 
     // Auto height fits the consumed content; fixed px heights win (v0:
     // overflow is ignored); percentage heights behave as auto (D34).
-    let content_top = border_box_y + border_top + padding_top;
+    let content_top = border_box_y + chrome.top;
     let content_height = match style.height {
         Length::Px(value) if value.is_finite() && value > 0.0 => value,
         _ => (cursor - content_top).max(0.0),
     };
-    let border_box_height =
-        padding_top + content_height + padding_bottom + border_top + border_bottom;
+    let border_box_height = content_height + chrome.top + chrome.bottom;
 
     let laid = LaidBox {
         style: style.clone(),
@@ -530,9 +400,398 @@ fn layout_box(
         },
         children,
     };
+    let margin_top = style.margin.resolve(Side::Top, containing.width);
+    let margin_bottom = style.margin.resolve(Side::Bottom, containing.width);
     Ok((laid, margin_top + border_box_height + margin_bottom))
 }
 
+/// Lays out a list of box-tree children (blocks recursing, inline groups
+/// flowing through [`layout_inline_segment`] at the containing block's
+/// `font_size_px`) at `cursor`, returning the laid children and the
+/// advanced cursor. The generic block loop and the table flow's
+/// caption/stray paths share it (leg 43).
+fn layout_child_list<'a>(
+    children: impl Iterator<Item = &'a BoxChild>,
+    containing: &Containing,
+    font_size_px: f32,
+    cursor: f32,
+    text: &TextLayout<'_>,
+) -> Result<(Vec<LaidChild>, f32), LayoutError> {
+    let mut cursor = cursor;
+    let mut laid_children = Vec::new();
+    for child in children {
+        match child {
+            BoxChild::Inline(segments) => {
+                let mut laid_segments = Vec::with_capacity(segments.len());
+                for segment in segments {
+                    let (laid_segment, height) = layout_inline_segment(
+                        segment,
+                        cursor,
+                        font_size_px,
+                        containing.width,
+                        containing.x,
+                        text,
+                    )?;
+                    cursor += height;
+                    laid_segments.push(laid_segment);
+                }
+                laid_children.push(LaidChild::Inline(LaidInline {
+                    left: containing.x,
+                    segments: laid_segments,
+                }));
+            }
+            BoxChild::Block(child_box) => {
+                let (laid, margin_box_height) = layout_box(child_box, *containing, cursor, text)?;
+                cursor += margin_box_height;
+                laid_children.push(LaidChild::Block(laid));
+            }
+        }
+    }
+    Ok((laid_children, cursor))
+}
+
+/// Lays out one `<br>`-delimited segment of inline content at `cursor`
+/// inside a block's content area (leg 43: the D39/D45 machinery extracted
+/// from the block loop so the table flow's stray path shares it). The
+/// segment shapes at `font_size_px` (the containing block's — D39's
+/// per-inline styling refinement stands). Returns the laid segment plus
+/// the height it consumed.
+fn layout_inline_segment(
+    segment: &InlineSegment,
+    mut cursor: f32,
+    font_size_px: f32,
+    content_width: f32,
+    content_x: f32,
+    text: &TextLayout<'_>,
+) -> Result<(LaidSegment, f32), LayoutError> {
+    let start = cursor;
+    if segment.runs.is_empty() {
+        // A `<br>`-closed empty segment: one blank line at
+        // the block's font metrics (D34/D39).
+        let blank = LaidLine {
+            baseline_y: cursor + text.ascent_per_em * font_size_px,
+            line: LineBox {
+                glyphs: Vec::new(),
+                width_px: 0.0,
+            },
+        };
+        cursor += text.line_height_per_em * font_size_px;
+        return Ok((
+            LaidSegment {
+                lines: vec![blank],
+                runs: Vec::new(),
+            },
+            cursor - start,
+        ));
+    }
+    let text_fits = font_size_px.is_finite() && font_size_px > 0.0;
+    let width_fits = content_width.is_finite() && content_width > 0.0;
+    if !(text_fits && width_fits) {
+        // Otherwise (zero width or font size): the segment
+        // contributes no lines — the v0 guard (D34).
+        return Ok((
+            LaidSegment {
+                lines: Vec::new(),
+                runs: Vec::new(),
+            },
+            0.0,
+        ));
+    }
+    // D39: the runs' texts concatenate to the segment's
+    // normalized text (the box tree's guarantee); shape at the block's font size and attribute glyphs back to
+    // runs by cluster containment.
+    let joined: String = segment.runs.iter().map(|run| run.text.as_str()).collect();
+    let mut ranges = Vec::with_capacity(segment.runs.len());
+    let mut offset = 0usize;
+    for run in &segment.runs {
+        ranges.push(offset..offset + run.text.len());
+        offset += run.text.len();
+    }
+    let paragraph = layout_lines(
+        text.font_data,
+        text.face_index,
+        &joined,
+        TextDirection::LeftToRight,
+        font_size_px,
+        content_width,
+    )
+    .map_err(LayoutError::Text)?;
+    let line_height_px = paragraph.line_height_px;
+    let ascent_px = text.ascent_per_em * font_size_px;
+    // D45: intrinsic control boxes — an empty-valued
+    // control run (intrinsic-marked with empty text)
+    // lays out as a fixed-width box at its pen position
+    // instead of shaped text (there is none). A box-only
+    // segment (no shaped text at all) gets one synthesized
+    // blank line.
+    let control_box_width = INTRINSIC_BOX_WIDTH_EM * font_size_px;
+    let mut line_boxes: Vec<LineBox> = paragraph.lines;
+    if line_boxes.is_empty()
+        && segment
+            .runs
+            .iter()
+            .any(|run| run.intrinsic_box && run.text.is_empty())
+    {
+        line_boxes.push(LineBox {
+            glyphs: Vec::new(),
+            width_px: 0.0,
+        });
+    }
+    // Assign each box to a line: the first line with a glyph
+    // at or after the run's offset, else the last line (the
+    // box ends the segment's text).
+    let assignments: Vec<(usize, usize, usize)> = segment
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(_, run)| run.intrinsic_box && run.text.is_empty())
+        .map(|(run_index, _)| {
+            let offset = ranges[run_index].start;
+            let line_index = line_boxes
+                .iter()
+                .position(|line| {
+                    line.glyphs
+                        .iter()
+                        .any(|placed| placed.glyph.cluster as usize >= offset)
+                })
+                .unwrap_or(line_boxes.len() - 1);
+            (line_index, run_index, offset)
+        })
+        .collect();
+    let mut laid_runs: Vec<LaidRun> = segment
+        .runs
+        .iter()
+        .map(|run| LaidRun {
+            text: run.text.clone(),
+            style: run.style.clone(),
+            identity: run.identity.clone(),
+            intrinsic_box: run.intrinsic_box,
+            fragments: Vec::new(),
+        })
+        .collect();
+    let mut lines = Vec::with_capacity(line_boxes.len());
+    for (line_index, mut line) in line_boxes.into_iter().enumerate() {
+        let baseline_y = cursor + ascent_px;
+        // Place this line's intrinsic boxes (run order): each
+        // at its pen — the original glyph positions plus the
+        // prior boxes' widths on this line — then shift the
+        // glyphs at or after each box's offset past it, so
+        // following content clears the box (v0: the box does
+        // not participate in line breaking; recorded).
+        let mut extra = 0.0;
+        for &(box_line, run_index, offset) in &assignments {
+            if box_line != line_index {
+                continue;
+            }
+            let pen = pen_at(&line.glyphs, offset, font_size_px, text.units_per_em) + extra;
+            laid_runs[run_index].fragments.push(RectF {
+                x: content_x + pen,
+                y: baseline_y - ascent_px,
+                width: control_box_width,
+                height: text.em_height_per_em * font_size_px,
+            });
+            extra += control_box_width;
+        }
+        if extra > 0.0 {
+            for placed in &mut line.glyphs {
+                let cluster = placed.glyph.cluster as usize;
+                let boxes_before = assignments
+                    .iter()
+                    .filter(|&&(bl, _, o)| bl == line_index && o <= cluster)
+                    .count();
+                placed.x_px += boxes_before as f32 * control_box_width;
+            }
+        }
+        for (run_index, range) in ranges.iter().enumerate() {
+            if let Some(fragment) = run_fragment(
+                &line,
+                &joined,
+                range.clone(),
+                content_x,
+                baseline_y,
+                ascent_px,
+                text.em_height_per_em * font_size_px,
+                font_size_px,
+                text.units_per_em,
+            ) {
+                laid_runs[run_index].fragments.push(fragment);
+            }
+        }
+        cursor += line_height_px;
+        lines.push(LaidLine { baseline_y, line });
+    }
+    Ok((
+        LaidSegment {
+            lines,
+            runs: laid_runs,
+        },
+        cursor - start,
+    ))
+}
+
+/// Lays out a `display: table` box's content (leg 43, D51): caption
+/// blocks first, then the row strips (row groups expanded to their rows),
+/// then the stray children below. Returns the laid children and the
+/// advanced cursor.
+fn layout_table_flow(
+    table: &LayoutBox,
+    child_containing: &Containing,
+    content_x: f32,
+    cursor: f32,
+    text: &TextLayout<'_>,
+) -> Result<(Vec<LaidChild>, f32), LayoutError> {
+    let mut captions: Vec<&BoxChild> = Vec::new();
+    let mut rows: Vec<&LayoutBox> = Vec::new();
+    let mut strays: Vec<&BoxChild> = Vec::new();
+    collect_table_participants(&table.children, &mut captions, &mut rows, &mut strays);
+
+    let mut laid_children = Vec::new();
+    // Captions: generic blocks above the rows (v0 keeps them inside the
+    // table's content box — the UA caption box outside it is recorded).
+    let (caption_children, mut cursor) = layout_child_list(
+        captions.into_iter(),
+        child_containing,
+        table.style.font_size_px,
+        cursor,
+        text,
+    )?;
+    laid_children.extend(caption_children);
+
+    // Columns: the widest row's cell count; equal column widths split the
+    // table's content width (v0: no content-based auto sizing — recorded).
+    let column_count = rows
+        .iter()
+        .map(|row| row.children.iter().filter(|child| is_cell(child)).count())
+        .max()
+        .unwrap_or(0);
+    let col_width = if column_count > 0 {
+        child_containing.width / column_count as f32
+    } else {
+        0.0
+    };
+    for row in rows {
+        let (row_laid, height) = layout_row_strip(
+            row,
+            col_width,
+            content_x,
+            cursor,
+            child_containing.width,
+            text,
+        )?;
+        cursor += height;
+        laid_children.push(LaidChild::Block(row_laid));
+    }
+
+    // Strays: the remaining children (blocks and inline groups) below the
+    // rows — the v0 total path for the invalid shapes, no content dropped.
+    let (stray_children, cursor) = layout_child_list(
+        strays.into_iter(),
+        child_containing,
+        table.style.font_size_px,
+        cursor,
+        text,
+    )?;
+    laid_children.extend(stray_children);
+    Ok((laid_children, cursor))
+}
+
+/// Partitions a table's children into captions, rows (row groups expanded
+/// recursively — their non-row children join the strays), and strays
+/// (leg 43, D51). Source order is preserved within each bucket.
+fn collect_table_participants<'a>(
+    children: &'a [BoxChild],
+    captions: &mut Vec<&'a BoxChild>,
+    rows: &mut Vec<&'a LayoutBox>,
+    strays: &mut Vec<&'a BoxChild>,
+) {
+    for child in children {
+        if let BoxChild::Block(block) = child {
+            match block.style.display {
+                Display::TableCaption => captions.push(child),
+                Display::TableRow => rows.push(block),
+                Display::TableRowGroup => {
+                    collect_table_participants(&block.children, captions, rows, strays)
+                }
+                _ => strays.push(child),
+            }
+        } else {
+            strays.push(child);
+        }
+    }
+}
+
+/// Whether a box-tree child is a table cell (leg 43, D51).
+fn is_cell(child: &BoxChild) -> bool {
+    matches!(child, BoxChild::Block(block) if block.style.display == Display::TableCell)
+}
+
+/// Lays out one table row as a horizontal strip of cell boxes (leg 43,
+/// D51): each cell's border box spans its column's width, its content
+/// width is the column minus the cell's horizontal chrome, and the row's
+/// non-cell children lay out below the strip. The row's own margin/
+/// padding/border are ignored for geometry (recorded); its background/
+/// border still paint over the strip rect (the generic paint). Returns
+/// the laid row box plus its height.
+fn layout_row_strip(
+    row: &LayoutBox,
+    col_width: f32,
+    row_x: f32,
+    row_y: f32,
+    row_width: f32,
+    text: &TextLayout<'_>,
+) -> Result<(LaidBox, f32), LayoutError> {
+    let containing = Containing::new(row_width, row_x);
+    let mut cells: Vec<LaidBox> = Vec::new();
+    let mut strip_height: f32 = 0.0;
+    let mut strays: Vec<&BoxChild> = Vec::new();
+    for child in &row.children {
+        if is_cell(child) {
+            let BoxChild::Block(cell) = child else {
+                unreachable!("is_cell checked")
+            };
+            // The cell's border box spans its column; the column's width
+            // is the percentage basis for the cell's chrome (v0).
+            let column = cells.len();
+            let cell_x = row_x + column as f32 * col_width;
+            let chrome = resolve_chrome(&cell.style, col_width);
+            let content_width = (col_width - chrome.left - chrome.right).max(0.0);
+            let (laid, _) = layout_box_at(
+                cell,
+                Containing::new(col_width, cell_x),
+                cell_x,
+                row_y,
+                content_width,
+                text,
+            )?;
+            strip_height = strip_height.max(laid.border_box.height);
+            cells.push(laid);
+        } else {
+            strays.push(child);
+        }
+    }
+    // The row's non-cell children stack below the strip.
+    let (stray_children, stray_cursor) = layout_child_list(
+        strays.into_iter(),
+        &containing,
+        row.style.font_size_px,
+        row_y + strip_height,
+        text,
+    )?;
+    let height = strip_height + (stray_cursor - (row_y + strip_height)).max(0.0);
+    let mut children: Vec<LaidChild> = cells.into_iter().map(LaidChild::Block).collect();
+    children.extend(stray_children);
+    let laid = LaidBox {
+        style: row.style.clone(),
+        border_box: RectF {
+            x: row_x,
+            y: row_y,
+            width: row_width,
+            height,
+        },
+        children,
+    };
+    Ok((laid, height))
+}
 /// The v0 intrinsic width of an empty control's box (leg 30, D45): 10 em
 /// — a barebones stand-in for the UA default input width (the `size`
 /// attribute is not honored; a recorded refinement).
@@ -1152,5 +1411,247 @@ mod tests {
         let fragment = segment.runs[0].fragments[0];
         assert_close(fragment.x, 0.0, "the A ink at the origin");
         assert_close(fragment.width, 8.0, "A's advance, not the box width");
+    }
+
+    // ---- Table layout v0 (leg 43, D51) ----
+
+    /// The table box's laid children as row boxes (panicking otherwise).
+    fn table_rows(table: &LaidBox) -> Vec<&LaidBox> {
+        table
+            .children
+            .iter()
+            .map(|child| match child {
+                LaidChild::Block(row) => row,
+                other => panic!("expected row boxes, found {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A row box's laid children as cell boxes (panicking otherwise).
+    fn row_cells(row: &LaidBox) -> Vec<&LaidBox> {
+        row.children
+            .iter()
+            .map(|child| match child {
+                LaidChild::Block(cell) => cell,
+                other => panic!("expected cell boxes, found {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_lay_out_table_cells_in_equal_columns() {
+        let result = layout_html(
+            "<body><table><tr><td>A</td><td>B</td></tr>\
+             <tr><td>C</td><td>D</td></tr></table></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(table) = &result.root.children[0] else {
+            panic!("expected the table as the root's block child");
+        };
+        // Auto width fills the viewport; two equal columns of 320.
+        assert_close(table.border_box.x, 0.0, "the table at the origin");
+        assert_close(table.border_box.width, 640.0, "auto width fills");
+        assert_close(table.border_box.height, 32.0, "two 16 px rows");
+        let rows = table_rows(table);
+        assert_eq!(rows.len(), 2, "two row strips");
+        assert_close(rows[0].border_box.y, 0.0, "row 1 at the top");
+        assert_close(rows[0].border_box.height, 16.0, "one text line");
+        assert_close(rows[1].border_box.y, 16.0, "row 2 stacks below");
+        let cells_0 = row_cells(rows[0]);
+        assert_eq!(cells_0.len(), 2);
+        assert_close(cells_0[0].border_box.x, 0.0, "cell (0,0) at column 0");
+        assert_close(cells_0[0].border_box.width, 320.0, "column width");
+        assert_close(cells_0[1].border_box.x, 320.0, "cell (0,1) at column 1");
+        assert_close(cells_0[1].border_box.width, 320.0, "column width");
+        let cells_1 = row_cells(rows[1]);
+        assert_close(cells_1[0].border_box.x, 0.0, "cell (1,0) at column 0");
+        assert_close(cells_1[1].border_box.x, 320.0, "cell (1,1) at column 1");
+        assert_close(result.height_px, 32.0, "the document fits the table");
+    }
+
+    #[test]
+    fn should_size_cell_content_by_column_minus_chrome() {
+        // A fixed-width table splits its content width into equal columns;
+        // a cell's border box spans its column, and its content width is
+        // the column minus the cell's horizontal padding + border.
+        let result = layout_html(
+            "<body><style>table { width: 400px }\n\
+             td { padding: 10px; border: 1px solid #000 }</style>\n\
+             <table><tr><td>A</td><td>B</td></tr></table></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(table) = &result.root.children[0] else {
+            panic!("expected the table as the root's block child");
+        };
+        assert_close(table.border_box.width, 400.0, "the fixed content width");
+        let rows = table_rows(table);
+        let cells = row_cells(rows[0]);
+        assert_close(cells[0].border_box.x, 0.0, "cell 1 at the content left");
+        assert_close(cells[0].border_box.width, 200.0, "column width");
+        assert_close(cells[1].border_box.x, 200.0, "cell 2 at column 1");
+        // Chrome: padding 10 + border 1 per side = 22 horizontal.
+        let content_x = cells[0].border_box.x + 1.0 + 10.0;
+        let LaidChild::Inline(inline) = &cells[0].children[0] else {
+            panic!("expected the cell's inline content");
+        };
+        assert_close(inline.left, content_x, "the content starts inside chrome");
+        let fragment = &inline.segments[0].runs[0].fragments[0];
+        assert_close(fragment.x, content_x, "the A ink at the content left");
+        assert_close(
+            cells[0].border_box.height,
+            16.0 + 20.0 + 2.0,
+            "line + padding + border",
+        );
+    }
+
+    #[test]
+    fn should_lay_out_the_caption_first_and_expand_row_groups() {
+        // The table.html shape: a caption block above the rows, and
+        // thead/tbody row groups expanding to their row strips.
+        let result = layout_html(
+            "<body><table><caption>C</caption>\n\
+             <thead><tr><th>A</th><th>B</th></tr></thead>\n\
+             <tbody><tr><td>C</td><td>D</td></tr></tbody></table></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(table) = &result.root.children[0] else {
+            panic!("expected the table as the root's block child");
+        };
+        let children = table_rows(table);
+        // Caption first (a generic block), then the two row strips.
+        assert_eq!(children.len(), 3, "caption + thead row + tbody row");
+        assert_close(children[0].border_box.y, 0.0, "the caption on top");
+        assert_close(children[0].border_box.height, 16.0, "one caption line");
+        assert_close(children[1].border_box.y, 16.0, "the thead row below");
+        assert_close(children[2].border_box.y, 32.0, "the tbody row below");
+        assert_close(table.border_box.height, 48.0, "caption + two rows");
+        // The row groups leave the tree: the rows carry the cells.
+        let cells = row_cells(children[1]);
+        assert_eq!(cells.len(), 2);
+        assert_close(cells[0].border_box.x, 0.0, "column 0");
+        assert_close(cells[1].border_box.x, 320.0, "column 1");
+    }
+
+    #[test]
+    fn should_degrade_when_a_table_has_no_cells() {
+        // Fail closed, never panic: an empty table and a cell-less row
+        // lay out at zero height (the row's strip is empty).
+        let result =
+            layout_html("<body><table></table></body>", 640.0).expect("layout must not fail");
+        let LaidChild::Block(table) = &result.root.children[0] else {
+            panic!("expected the table as the root's block child");
+        };
+        assert!(table.children.is_empty(), "no rows, no strays");
+        assert_close(table.border_box.height, 0.0, "zero height");
+
+        let result = layout_html(
+            "<body><table><tr></tr><tr><td>A</td></tr></table></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(table) = &result.root.children[0] else {
+            panic!("expected the table as the root's block child");
+        };
+        let rows = table_rows(table);
+        assert_eq!(rows.len(), 2);
+        assert_close(rows[0].border_box.height, 0.0, "the empty strip");
+        assert_close(
+            rows[1].border_box.y,
+            0.0,
+            "the cell-less row takes no space",
+        );
+        assert_close(rows[1].border_box.height, 16.0, "one cell, one column");
+        let cells = row_cells(rows[1]);
+        assert_close(cells[0].border_box.width, 640.0, "one column fills");
+    }
+
+    #[test]
+    fn should_lay_out_a_nested_table_inside_a_cell() {
+        let result = layout_html(
+            "<body><table><tr><td>\n\
+             <table><tr><td>A</td><td>B</td></tr></table>\n\
+             </td><td>C</td></tr></table></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(outer) = &result.root.children[0] else {
+            panic!("expected the outer table");
+        };
+        let outer_cells = row_cells(table_rows(outer)[0]);
+        assert_eq!(outer_cells.len(), 2);
+        // The inner table lays out inside cell (0,0)'s content box: its
+        // columns split the cell's 320 px width.
+        let LaidChild::Block(inner) = &outer_cells[0].children[0] else {
+            panic!("expected the inner table inside the cell");
+        };
+        assert_close(inner.border_box.x, 0.0, "the inner table at the cell left");
+        assert_close(inner.border_box.width, 320.0, "the cell's content width");
+        let inner_cells = row_cells(table_rows(inner)[0]);
+        assert_close(inner_cells[0].border_box.width, 160.0, "half the cell");
+        assert_close(inner_cells[1].border_box.x, 160.0, "column 1");
+        assert_close(outer_cells[1].border_box.x, 320.0, "the outer column 1");
+    }
+
+    #[test]
+    fn should_run_the_table_algorithm_for_a_css_display_table() {
+        // The algorithm keys off the display role, not the tag: a div
+        // declared as a table runs the same flow.
+        let result = layout_html(
+            "<body><style>div { display: table }\n\
+             .r { display: table-row }\n\
+             .c { display: table-cell }</style>\n\
+             <div><div class=\"r\"><div class=\"c\">A</div>\n\
+             <div class=\"c\">B</div></div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(table) = &result.root.children[0] else {
+            panic!("expected the display:table div");
+        };
+        let rows = table_rows(table);
+        assert_eq!(rows.len(), 1);
+        let cells = row_cells(rows[0]);
+        assert_eq!(cells.len(), 2);
+        assert_close(cells[0].border_box.width, 320.0, "equal columns");
+        assert_close(cells[1].border_box.x, 320.0, "column 1");
+    }
+
+    #[test]
+    fn should_lay_out_row_stray_content_below_the_cells() {
+        // A row's non-cell children lay out below the cell strip (the
+        // v0 total path for the invalid shape — no content is dropped).
+        let result = layout_html(
+            "<body><table><tr><td>A</td><div>B</div>stray</tr></table></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(table) = &result.root.children[0] else {
+            panic!("expected the table");
+        };
+        let rows = table_rows(table);
+        assert_eq!(rows.len(), 1);
+        // The cell strip, then the stray block, then the stray inline.
+        assert_eq!(rows[0].children.len(), 3);
+        let LaidChild::Block(cell) = &rows[0].children[0] else {
+            panic!("expected the cell first");
+        };
+        assert_close(cell.border_box.height, 16.0, "the cell strip");
+        assert_close(rows[0].border_box.height, 48.0, "strip + block + inline");
+        match &rows[0].children[1] {
+            LaidChild::Block(div) => {
+                assert_close(div.border_box.y, 16.0, "below the strip");
+            }
+            other => panic!("expected the stray block, found {other:?}"),
+        }
+        match &rows[0].children[2] {
+            LaidChild::Inline(inline) => {
+                let baseline = inline.segments[0].lines[0].baseline_y;
+                assert_close(baseline, 32.0 + 12.8, "the stray line's baseline");
+            }
+            other => panic!("expected the stray inline, found {other:?}"),
+        }
     }
 }

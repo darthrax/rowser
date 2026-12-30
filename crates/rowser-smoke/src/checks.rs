@@ -537,6 +537,16 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   tall — em height 1.0 × font-size) each carrying the scaled "ABC"
 ///   ink (24 px core x 2..9 at 12.0 px advance; 20 px core x 1..8;
 ///   16 px core x 1..6) over the unmapped p line's ink below.
+/// - `data-table` (leg 43, D51): the table layout algorithm's first
+///   painted fixture — the 402x96 `#37474f` border ring (1 px strips,
+///   the border-box rule on a table), the th row's uniform dark band
+///   (border color == background color; the unmapped "100" cell stays
+///   clean), the white "ABC" core over the dark header (the batch-9
+///   dark-surface fact on a seventh surface; the AA fringe blends at
+///   95,107,114 / 62,78,85), the td `#90a4ae` rings over white
+///   interiors (the unmapped digits paint nothing), and the caption's
+///   black "ABC" ink over white. All 14 regions probe-verified
+///   pixel-exact before encoding (leg-31 discipline).
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -4967,6 +4977,110 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: [255, 255, 255],
             }, // tail white
         ],
+        "data-table" => &[
+            // The table border ring: 1 px #37474f strips over the
+            // 402x96 border box (margin 20, content width 400 + 2).
+            Check::Rect {
+                x: 20,
+                y: 20,
+                width: 402,
+                height: 1,
+                rgb: [55, 71, 79],
+            }, // top strip
+            Check::Rect {
+                x: 20,
+                y: 115,
+                width: 402,
+                height: 1,
+                rgb: [55, 71, 79],
+            }, // bottom strip
+            Check::Rect {
+                x: 20,
+                y: 21,
+                width: 1,
+                height: 94,
+                rgb: [55, 71, 79],
+            }, // left strip
+            Check::Rect {
+                x: 421,
+                y: 21,
+                width: 1,
+                height: 94,
+                rgb: [55, 71, 79],
+            }, // right strip
+            // th cell 1 (unmapped "100"): the uniform dark band — border
+            // color == background color, so the whole cell is clean.
+            Check::Rect {
+                x: 222,
+                y: 38,
+                width: 198,
+                height: 24,
+                rgb: [55, 71, 79],
+            },
+            // th cell 0: the white "ABC" core over #37474f (the batch-9
+            // dark-surface fact on a seventh surface; the AA fringe
+            // blends at 95,107,114 / 62,78,85 — the band Rects stay
+            // clear of the ink).
+            Check::Pixel {
+                x: 29,
+                y: 48,
+                rgb: [255, 255, 255],
+            }, // A core
+            Check::Pixel {
+                x: 46,
+                y: 48,
+                rgb: [255, 255, 255],
+            }, // C core
+            Check::Rect {
+                x: 60,
+                y: 38,
+                width: 160,
+                height: 24,
+                rgb: [55, 71, 79],
+            }, // the band right of the ink
+            // td row 1: the #90a4ae ring over the white interior (the
+            // unmapped "123" paints nothing).
+            Check::Rect {
+                x: 21,
+                y: 63,
+                width: 200,
+                height: 1,
+                rgb: [144, 164, 174],
+            }, // cell 0 top border
+            Check::Rect {
+                x: 222,
+                y: 64,
+                width: 198,
+                height: 24,
+                rgb: [255, 255, 255],
+            }, // cell 1 white interior
+            // td cell 0: the black "ABC" ink (core over white).
+            Check::Ink {
+                x: 24,
+                y: 66,
+                width: 30,
+                height: 16,
+            },
+            Check::Pixel {
+                x: 28,
+                y: 74,
+                rgb: [0, 0, 0],
+            }, // A core
+            // Row 2 cell 1: the second mapped ink cell.
+            Check::Ink {
+                x: 224,
+                y: 92,
+                width: 30,
+                height: 16,
+            },
+            // The caption's black "ABC" ink over white (above the rows).
+            Check::Ink {
+                x: 21,
+                y: 21,
+                width: 26,
+                height: 12,
+            },
+        ],
         _ => &[],
     }
 }
@@ -5377,6 +5491,7 @@ mod tests {
             "contact-block",
             "cookie-banner",
             "cta-panel",
+            "data-table",
             "details-summary",
             "dialog-box",
             "divider",

@@ -17,9 +17,9 @@ use crate::values::{
     BorderStyle, Length, Sides, parse_border_shorthand, parse_color, parse_length, parse_side_list,
 };
 
-/// The CSS `display` values v0 recognizes (D34). `Flex`/`Grid` are parsed
-/// and stored; their layout algorithms land in later slices (v0 lays them
-/// out as block containers).
+/// The CSS `display` values v0 recognizes (D34; the table roles land at
+/// leg 43, D51). `Flex`/`Grid` are parsed and stored; their layout
+/// algorithms land in later slices (v0 lays them out as block containers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
     /// Block-level box (the v0 default for most HTML tags).
@@ -32,6 +32,19 @@ pub enum Display {
     Flex,
     /// `grid`: grid container (algorithm pending; laid out as block in v0).
     Grid,
+    /// `table`: table container (leg 43, D51: the v0 table algorithm —
+    /// equal columns, no spanning).
+    Table,
+    /// `table-row-group`: a group of rows (`thead`/`tbody`/`tfoot`) —
+    /// transparent to the table flow, which expands it to its rows.
+    TableRowGroup,
+    /// `table-row`: a row of cells, laid out as a horizontal strip.
+    TableRow,
+    /// `table-cell`: a cell, sized to its column's width.
+    TableCell,
+    /// `table-caption`: the table's caption, laid out as a block above
+    /// the rows (v0 keeps it inside the table's content box).
+    TableCaption,
 }
 
 /// The CSS `font-weight` values v0 distinguishes (D34: keywords only).
@@ -115,6 +128,11 @@ impl BoxStyle {
                 "none" => self.display = Display::None,
                 "flex" => self.display = Display::Flex,
                 "grid" => self.display = Display::Grid,
+                "table" => self.display = Display::Table,
+                "table-row-group" => self.display = Display::TableRowGroup,
+                "table-row" => self.display = Display::TableRow,
+                "table-cell" => self.display = Display::TableCell,
+                "table-caption" => self.display = Display::TableCaption,
                 _ => {}
             },
             "width" => apply_length(value, |length| self.width = length),
@@ -191,6 +209,10 @@ fn apply_color(value: &str, set: impl FnOnce(Color)) {
 /// tags, inline for everything else (the CSS initial value; D34).
 #[must_use]
 pub fn default_display(tag: &str) -> Display {
+    /// The table tags and their v0 display roles (leg 43, D51).
+    const TABLE_TAGS: &[&str] = &[
+        "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption",
+    ];
     const BLOCK_TAGS: &[&str] = &[
         "body",
         "div",
@@ -226,21 +248,23 @@ pub fn default_display(tag: &str) -> Display {
         "details",
         "summary",
         "dialog",
-        // Table-ish tags are block containers in v0; the table layout
-        // algorithm lands in a later slice (D34).
-        "table",
-        "thead",
-        "tbody",
-        "tfoot",
-        "tr",
-        "td",
-        "th",
-        "caption",
+        // The table tags carry their display roles as tag defaults
+        // (leg 43, D51); `colgroup`/`col` stay plain blocks (empty boxes
+        // in v0 — the column machinery is a recorded refinement).
         "colgroup",
         "col",
     ];
     if BLOCK_TAGS.contains(&tag) {
         Display::Block
+    } else if TABLE_TAGS.contains(&tag) {
+        match tag {
+            "table" => Display::Table,
+            "thead" | "tbody" | "tfoot" => Display::TableRowGroup,
+            "tr" => Display::TableRow,
+            "td" | "th" => Display::TableCell,
+            "caption" => Display::TableCaption,
+            _ => unreachable!("TABLE_TAGS membership checked"),
+        }
     } else {
         Display::Inline
     }
@@ -327,6 +351,23 @@ mod tests {
     }
 
     #[test]
+    fn should_use_the_table_tag_defaults_for_table_roles() {
+        // Leg 43 (D51): the table tags carry their CSS display roles as
+        // tag defaults (the UA display table's v0 subset); `colgroup`/`col`
+        // stay plain blocks (empty boxes in v0).
+        assert_eq!(default_display("table"), Display::Table);
+        assert_eq!(default_display("thead"), Display::TableRowGroup);
+        assert_eq!(default_display("tbody"), Display::TableRowGroup);
+        assert_eq!(default_display("tfoot"), Display::TableRowGroup);
+        assert_eq!(default_display("tr"), Display::TableRow);
+        assert_eq!(default_display("td"), Display::TableCell);
+        assert_eq!(default_display("th"), Display::TableCell);
+        assert_eq!(default_display("caption"), Display::TableCaption);
+        assert_eq!(default_display("colgroup"), Display::Block);
+        assert_eq!(default_display("col"), Display::Block);
+    }
+
+    #[test]
     fn should_apply_box_model_shorthands() {
         let mut style = BoxStyle::default();
         let parent = BoxStyle::default();
@@ -384,12 +425,21 @@ mod tests {
             ("none", Display::None),
             ("flex", Display::Flex),
             ("grid", Display::Grid),
+            ("table", Display::Table),
+            ("table-row-group", Display::TableRowGroup),
+            ("table-row", Display::TableRow),
+            ("table-cell", Display::TableCell),
+            ("table-caption", Display::TableCaption),
         ] {
             style.apply("display", keyword, &parent);
             assert_eq!(style.display, expected, "display: {keyword}");
         }
-        style.apply("display", "table-row", &parent);
-        assert_eq!(style.display, Display::Grid, "unknown keyword ignored");
+        style.apply("display", "contents", &parent);
+        assert_eq!(
+            style.display,
+            Display::TableCaption,
+            "unknown keyword ignored"
+        );
     }
 
     #[test]

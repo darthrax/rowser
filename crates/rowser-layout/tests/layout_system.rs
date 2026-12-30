@@ -7,9 +7,9 @@
 //!
 //! `layout-flex.html` is pinned for its v0 behavior only: `display: flex`
 //! is recognized, and its items stack as block boxes until the flex
-//! algorithm lands (D34). `form.html`, `links.html`, `lists.html`,
-//! `image.html`, and `table.html` are not pinned yet (recorded in the
-//! baton).
+//! algorithm lands (D34). `form.html`, `links.html`, `lists.html`, and
+//! `image.html` are not pinned yet (recorded in the baton); `table.html`
+//! joined the pinned set at leg 43 (D51: the table layout algorithm).
 
 use rowser_css::stylesheet_from_document;
 use rowser_dom::parse;
@@ -248,4 +248,58 @@ fn text_rtl_fixture_should_layout_ignoring_direction_in_v0() {
         assert!(lines >= 1, "every paragraph carries at least one line");
         assert_eq!(paragraph.border_box.width, VIEWPORT_WIDTH);
     }
+}
+
+#[test]
+fn table_fixture_should_lay_out_rows_and_columns_in_v0() {
+    // Leg 43 (D51): the table layout algorithm — the caption lays out as a
+    // block above the rows, thead/tbody/tfoot expand to their row strips,
+    // and the two columns split the 640 px content width equally.
+    let result = layout_fixture(fixture!("table"));
+    let children = block_children(&result.root);
+    assert_eq!(children.len(), 2, "h1 + table");
+    let h1 = children[0];
+    let table = children[1];
+    assert_eq!(h1.border_box.height, line_height(16.0), "the heading line");
+    assert_eq!(
+        table.border_box,
+        RectF {
+            x: 0.0,
+            y: h1.border_box.height,
+            width: VIEWPORT_WIDTH,
+            height: 80.0,
+        },
+        "the table fills the width below the heading"
+    );
+
+    // Caption first, then the four rows (thead + 2 tbody + tfoot).
+    let parts = block_children(table);
+    assert_eq!(parts.len(), 5, "caption + four row strips");
+    let caption = parts[0];
+    assert_eq!(caption.style.display, Display::TableCaption);
+    assert_eq!(
+        caption.border_box.y, h1.border_box.height,
+        "the caption on top"
+    );
+    assert_eq!(caption.border_box.height, line_height(16.0));
+    for (index, row) in parts[1..].iter().enumerate() {
+        assert_eq!(row.style.display, Display::TableRow);
+        assert_eq!(
+            row.border_box.y,
+            h1.border_box.height + line_height(16.0) * (index as f32 + 1.0),
+            "the row stacks below the caption and its predecessors"
+        );
+        assert_eq!(row.border_box.height, line_height(16.0), "one cell line");
+        let cells = block_children(row);
+        assert_eq!(cells.len(), 2, "two cells per row");
+        assert_eq!(cells[0].border_box.x, 0.0, "column 0");
+        assert_eq!(cells[0].border_box.width, VIEWPORT_WIDTH / 2.0, "column 0");
+        assert_eq!(cells[1].border_box.x, VIEWPORT_WIDTH / 2.0, "column 1");
+        assert_eq!(cells[1].border_box.width, VIEWPORT_WIDTH / 2.0, "column 1");
+    }
+    assert_eq!(
+        result.height_px,
+        h1.border_box.height + 80.0,
+        "the document fits"
+    );
 }

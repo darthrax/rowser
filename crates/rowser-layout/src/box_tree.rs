@@ -268,7 +268,14 @@ fn process_nodes(
                             );
                         }
                     }
-                    Display::Block | Display::Flex | Display::Grid => {
+                    Display::Block
+                    | Display::Flex
+                    | Display::Grid
+                    | Display::Table
+                    | Display::TableRowGroup
+                    | Display::TableRow
+                    | Display::TableCell
+                    | Display::TableCaption => {
                         group.flush_to(out);
                         let child = build_element(element, parent_style, sheet, ancestors);
                         out.push(BoxChild::Block(child));
@@ -852,6 +859,32 @@ mod tests {
         );
         let p = first_block(&root);
         assert!(matches!(p.style.display, crate::style::Display::Block));
+    }
+
+    #[test]
+    fn should_classify_table_roles_as_block_children() {
+        // Leg 43 (D51): the table display roles classify as block children
+        // (the table layout algorithm consumes the structure); they never
+        // join an inline group.
+        let root =
+            build_html("<body><table><caption>c</caption><tr><td>t</td></tr></table></body>");
+        let table = first_block(&root);
+        assert_eq!(table.style.display, crate::style::Display::Table);
+        assert_eq!(table.children.len(), 2, "caption + row, no inline group");
+        let caption = first_block_of(table, 0);
+        assert_eq!(caption.style.display, crate::style::Display::TableCaption);
+        let row = first_block_of(table, 1);
+        assert_eq!(row.style.display, crate::style::Display::TableRow);
+        let cell = first_block_of(row, 0);
+        assert_eq!(cell.style.display, crate::style::Display::TableCell);
+    }
+
+    /// The first block child of `box` at `index` (panicking otherwise).
+    fn first_block_of(box_: &LayoutBox, index: usize) -> &LayoutBox {
+        match &box_.children[index] {
+            BoxChild::Block(child) => child,
+            other => panic!("expected a block child at {index}, found {other:?}"),
+        }
     }
 
     #[test]
