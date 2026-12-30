@@ -1,11 +1,13 @@
 //! HTTP client stack: HTTP/1.1, HTTP/2, TLS, cache, cookies, redirects, compression.
 //!
-//! This crate landed in two slices: the **policy core** (leg 57, D65) — the
-//! pure, hermetic primitives every transport module rides on — and the
+//! This crate landed in three slices: the **policy core** (leg 57, D65) — the
+//! pure, hermetic primitives every transport module rides on — the
 //! **transport v0** (leg 58, D66) — the HTTP/1.1 wire codec, the
-//! connector seam, the redirect policy, and the cookie integration. The
-//! hyper/rustls connector itself (docs/decisions.md D11, Tier A) rides the
-//! seam in a later leg.
+//! connector seam, the redirect policy, and the cookie integration — and
+//! the **socket connector v0** (leg 59, D67) — the real-transport
+//! [`SocketConnector`] over the D66 seam: plain TCP for `http:`, rustls
+//! TLS for `https:` (docs/decisions.md D11, Tier A). The hyper-based
+//! HTTP/2/compression/reuse layer rides the same seam in a later leg.
 //!
 //! # Crate layout
 //!
@@ -21,17 +23,22 @@
 //!   read-until-close).
 //! - [`client`]: the transport client — the [`Connector`] seam, the
 //!   redirect policy, and the cookie-jar integration.
+//! - [`socket`]: the socket connector — [`SocketConnector`], the real
+//!   TCP/TLS transport over the seam (D67).
 //!
 //! The transport landed at leg 58 (D66) as a **pure, offline core**: the
 //! v0 [`Connector`] is synchronous and connector-independent, so the codec,
 //! redirect policy, and cookie integration are fully unit-testable with no
 //! sockets or TLS (plan §2 crate table: "A (hyper/rustls) + our policy").
+//! Leg 59 (D67) added the first real connector over that seam.
 //!
-//! Deliberate v0 limits (refinements, not gaps): no TLS/HTTP2 yet (the
-//! policy core is connector-independent), host-only vs domain cookies ride
-//! the set-time origin host, `SameSite` is stored but not enforced, and the
-//! `Expires` parser covers the RFC 1123 subset. See docs/decisions.md D65
-//! (policy core) and D66 (transport) for the full recorded-refinement lists.
+//! Deliberate v0 limits (refinements, not gaps): no HTTP2/connection
+//! reuse/compression/cache yet (the hyper leg), no TLS session resumption,
+//! no post-quantum key exchange (the ring provider; aws-lc-rs recorded),
+//! host-only vs domain cookies ride the set-time origin host, `SameSite` is
+//! stored but not enforced, and the `Expires` parser covers the RFC 1123
+//! subset. See docs/decisions.md D65 (policy core), D66 (transport), and
+//! D67 (socket connector) for the full recorded-refinement lists.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 3).
 
@@ -39,10 +46,12 @@ mod client;
 mod cookies;
 mod http1;
 mod message;
+mod socket;
 mod url;
 
 pub use client::{Client, Connector};
 pub use cookies::{Cookie, CookieError, CookieJar, SameSite, parse_set_cookie};
 pub use http1::{ResponseHead, decode_chunked, frame_body, parse_response_head, serialize_request};
 pub use message::{Method, NetError, Request, Response};
+pub use socket::SocketConnector;
 pub use url::{Url, UrlError};

@@ -6,3 +6,16 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Test-only TLS certificates for the socket connector's https: tests (D67):
+# rcgen generates a throwaway CA + localhost leaf per test run — no key
+# material is ever committed. MIT OR Apache-2.0; shares the locked ring tree.
+rcgen = "0.14"
+
+[dependencies]
+# Tier-A TLS (docs/decisions.md D2/D11): rustls with the ring crypto provider
+# (the lean tree; the post-quantum aws-lc-rs migration is a recorded D67
+# refinement). Default features off: ring + std + TLS 1.2/1.3 only. Version
+# pinned in Cargo.lock.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
