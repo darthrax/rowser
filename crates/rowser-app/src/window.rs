@@ -14,8 +14,8 @@
 //! cleanly.
 //!
 //! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33; leg 34;
-//! leg 40; leg 52, D60): keyboard (arrow/page/home/end, form editing, Space,
-//! select option navigation), wheel, left-click, and window-resize events drive
+//! leg 40; leg 52, D60; leg 56, D64): keyboard (arrow/page/home/end, form
+//! editing, Space, select option navigation, button activation), wheel, left-click, and window-resize events drive
 //! the pure state machines — [`crate::scroll::ScrollState`] for scrolling,
 //! [`crate::hit`] for hit-testing and focus, and [`crate::form::FormState`]
 //! for form editing, checkbox/radio toggling, and select option
@@ -28,7 +28,9 @@
 //! (leg 33). A left-click on a run with an element identity dispatches
 //! `click` onto the hydrated realm element through the page's script
 //! surface (leg 52, D60 — the windowed click→dispatch wiring; button
-//! activation, D43).
+//! activation, D43). Enter/Space on a focused `<button>` dispatch the same
+//! `click` (leg 56, D64 — keyboard button activation over the same identity
+//! path).
 //!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
@@ -300,12 +302,14 @@ impl WindowApp {
         }
     }
 
-    /// Handles one pressed keyboard event (leg 24, leg 25): a focused
-    /// text-editable control captures the key (form editing); Space
-    /// toggles a focused checkbox/radio; otherwise the navigation keys
-    /// scroll the page (D37). The focused-control checks read the
-    /// laid-out tree through [`hit::run_at`], so the placeholder (no
-    /// page) and plain text never capture.
+    /// Handles one pressed keyboard event (leg 24, leg 25, leg 56):
+    /// a focused text-editable control captures the key (form editing);
+    /// Space toggles a focused checkbox/radio; Enter/Space activate a
+    /// focused `<button>` (leg 56, D64 — the keyboard shape of the D60
+    /// windowed click dispatch); otherwise the navigation keys scroll the
+    /// page (D37). The focused-control checks read the laid-out tree
+    /// through [`hit::run_at`], so the placeholder (no page) and plain
+    /// text never capture.
     fn apply_key(&mut self, key: &Key) {
         if self.focused_is_text_editable() {
             self.apply_form_key(key);
@@ -319,6 +323,10 @@ impl WindowApp {
         } else if Self::is_select_move(key) && self.focused_is_select() {
             // Leg 34: the arrows step a focused select's selection.
             self.apply_select_key(key);
+        } else if Self::is_activation_key(key) && self.focused_is_button() {
+            // Leg 56 (D64): Enter/Space activate a focused `<button>` —
+            // the keyboard shape of the windowed click dispatch (D60).
+            self.dispatch_focused_button();
         } else if let Some(input) = Self::scroll_input(key) {
             self.apply_scroll(input);
         }
@@ -328,6 +336,65 @@ impl WindowApp {
     /// for `" "` — the checkbox/radio activation key.
     fn is_space(key: &Key) -> bool {
         matches!(key, Key::Character(text) if text == " ")
+    }
+
+    /// Whether the pressed key activates the focused control (leg 56,
+    /// D64): Enter and Space — the `<button>` activation keys. Space rides
+    /// the same character form [`Self::is_space`] reads (the D25 shape).
+    fn is_activation_key(key: &Key) -> bool {
+        Self::is_space(key) || matches!(key, Key::Named(NamedKey::Enter))
+    }
+
+    /// Whether the focused run is a `<button>` control (leg 56, D64): the
+    /// keyboard-activation target. The identity tag is the parser's
+    /// ASCII-lowercased name ([`crate::form`] controls' shape).
+    fn focused_is_button(&self) -> bool {
+        let Some(page) = self.page.as_ref() else {
+            return false;
+        };
+        let Some(path) = self.focus.focused() else {
+            return false;
+        };
+        hit::run_at(page.result(), path)
+            .and_then(|run| run.identity.as_ref())
+            .is_some_and(|identity| identity.tag == "button")
+    }
+
+    /// Dispatches the focused button's `click` (leg 56, D64): the event
+    /// loop only calls this while a `<button>` run is focused and the key
+    /// is an activation key. The run's element index is extracted before
+    /// the dispatch (the [`Self::apply_click`] owned-extraction precedent —
+    /// the run's borrow ends here) and the engine resolves it through the
+    /// hydration element map (D60). Failures are reported and the window
+    /// survives (the D26 degrade-style policy — the same reporting shape
+    /// as the click path); no repaint — a v0 listener cannot affect pixels
+    /// (D60: no realm→layout wiring yet).
+    fn dispatch_focused_button(&mut self) {
+        let index = {
+            let Some(page) = self.page.as_ref() else {
+                return;
+            };
+            let Some(path) = self.focus.focused() else {
+                return;
+            };
+            let Some(run) = hit::run_at(page.result(), path) else {
+                return;
+            };
+            run.identity.as_ref().map(|identity| identity.index)
+        };
+        let Some(index) = index else {
+            return;
+        };
+        let Some(script) = self.script.as_mut() else {
+            return;
+        };
+        match script.dispatch_click(index) {
+            Ok(true) => {}
+            Ok(false) => eprintln!(
+                "rowser-app: button activation hit no realm surface at element index {index}"
+            ),
+            Err(err) => eprintln!("rowser-app: button activation dispatch failed ({err})"),
+        }
     }
 
     /// Whether the pressed key steps a select's selection (leg 34): the
@@ -1042,6 +1109,141 @@ mod tests {
         // carry no listeners; the surface just builds).
         let app = app_over(default_page::HTML);
         assert!(app.script.is_some(), "the script surface builds");
+    }
+
+    // --- Keyboard button activation (leg 56, D64) -----------------------------
+    //
+    // Enter/Space on a focused `<button>` dispatch its `click` through the
+    // D60 identity path — the keyboard shape of the windowed click
+    // dispatch (the D60-recorded "mouse-only activation" refinement).
+
+    /// Registers a click listener on the element with `id` that counts
+    /// dispatches into `window.__hits`.
+    fn register_click_counter(app: &mut WindowApp, id: &str) {
+        app.script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate(&format!(
+                "document.getElementById('{id}').addEventListener('click', function () {{ \
+                 window.__hits = (window.__hits || 0) + 1; }});"
+            ))
+            .expect("the registration evaluates");
+    }
+
+    /// Reads the windowed app's script-surface `window.__hits` counter.
+    fn script_hits(app: &mut WindowApp) -> rowser_script::ScriptValue {
+        app.script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("window.__hits")
+            .expect("valid source")
+    }
+
+    #[test]
+    fn should_dispatch_a_button_click_when_enter_is_pressed_while_the_button_is_focused() {
+        // The button's value run ("AB" at the body's pen — the D60 test's
+        // geometry) focuses on a click, which also dispatches its click
+        // (hits 1); Enter on the focused button dispatches a second click.
+        let mut app = app_over("<body><button id=\"b\">AB</button></body>");
+        register_click_counter(&mut app, "b");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "the focusing click dispatched"
+        );
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(2.0),
+            "Enter activated the focused button"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_a_button_click_when_space_is_pressed_while_the_button_is_focused() {
+        // Space is the button's other activation key (the same character
+        // form the checkbox toggle reads — D25).
+        let mut app = app_over("<body><button id=\"b\">AB</button></body>");
+        register_click_counter(&mut app, "b");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Character(" ".into()));
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(2.0),
+            "Space activated the focused button"
+        );
+    }
+
+    #[test]
+    fn should_not_dispatch_other_keys_while_a_button_is_focused() {
+        // Only the activation keys dispatch: a character, Backspace, and
+        // the scroll keys leave the focused button's counter alone (the
+        // scroll keys move the page — D37 — and focus survives scrolling).
+        let mut app = app_over("<body><button id=\"b\">AB</button></body>");
+        register_click_counter(&mut app, "b");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Character("C".into()));
+        app.apply_key(&Key::Named(NamedKey::Backspace));
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        app.apply_key(&Key::Named(NamedKey::Home));
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "non-activation keys dispatch nothing"
+        );
+    }
+
+    #[test]
+    fn should_not_dispatch_a_button_click_when_the_focused_control_is_not_a_button() {
+        // The activation branch is button-only: a focused checkbox toggles
+        // on Space without dispatching (the D25/D43 toggle semantics stay —
+        // the browser's checkbox click-on-Space is a default-action slice),
+        // and Enter dispatches nothing.
+        let mut app = app_over("<body><input type=\"checkbox\" id=\"c\"></body>");
+        register_click_counter(&mut app, "c");
+        // Click focuses the checkbox, toggles it, and dispatches its click
+        // (hits 1 — the focusing click); Space toggles again without
+        // dispatching, and Enter dispatches nothing.
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "the focusing click dispatched"
+        );
+        app.apply_key(&Key::Character(" ".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "checkbox Space/Enter toggle or fall through — they never dispatch"
+        );
+    }
+
+    #[test]
+    fn should_not_dispatch_a_link_click_when_enter_is_pressed_while_the_link_is_focused() {
+        // Link keyboard activation is navigation (the net stack — the
+        // Phase 3 remainder); Enter on a focused link dispatches nothing
+        // in v0 (the recorded refinement).
+        let mut app = app_over("<body><a id=\"l\" href=\"basic.html\">AB</a></body>");
+        register_click_counter(&mut app, "l");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "the focusing click dispatched"
+        );
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "Enter on a link dispatches nothing (navigation waits on the net stack)"
+        );
     }
 
     // --- Form editing (leg 24) ------------------------------------------------
