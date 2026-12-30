@@ -4,8 +4,9 @@
 //! The `document` global (with `body`, `createElement`, `createTextNode`,
 //! `getElementById`, and — since D63 — the `addEventListener`/
 //! `removeEventListener`/`dispatchEvent` trio that makes it a first-class
-//! event target), element and text nodes, and the `window` alias land
-//! atop the D56/D57 binding pattern: safe function-pointer shims (the
+//! event target), element and text nodes, the `window` alias, and — since
+//! D78 — the element `classList` surface (its own module: [`crate::class_list`])
+//! land atop the D56/D57 binding pattern: safe function-pointer shims (the
 //! workspace denies `unsafe_code`), state riding the node object itself (a
 //! hidden `__rowser_script_dom` property per node — the D57 per-target
 //! listener-store design extends to every element, so elements work as
@@ -25,6 +26,7 @@ use boa_engine::{
     property::Attribute,
 };
 
+use crate::class_list::{CLASS_LIST_PROPERTY, build_class_list, class_list_get_shim};
 use crate::engine::ScriptError;
 use crate::events;
 
@@ -79,7 +81,11 @@ pub(crate) fn type_error(message: impl Into<std::borrow::Cow<'static, str>>) -> 
 
 /// Builds one named native function value (the safe
 /// `FunctionObjectBuilder` path — the D56/D57 discipline).
-fn native_function(context: &mut Context, name: &str, shim: NativeFunctionPointer) -> JsFunction {
+pub(crate) fn native_function(
+    context: &mut Context,
+    name: &str,
+    shim: NativeFunctionPointer,
+) -> JsFunction {
     FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(shim))
         .name(name)
         .build()
@@ -202,7 +208,11 @@ fn state_text(state: &JsObject, context: &mut Context) -> JsResult<String> {
 }
 
 /// Resolves `this` as an element node (fail-closed otherwise).
-fn require_element(this: &JsValue, context: &mut Context, who: &str) -> JsResult<JsObject> {
+pub(crate) fn require_element(
+    this: &JsValue,
+    context: &mut Context,
+    who: &str,
+) -> JsResult<JsObject> {
     let object = this
         .as_object()
         .ok_or_else(|| type_error(format!("{who} called without an element")))?;
@@ -292,6 +302,7 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         "querySelectorAll",
         crate::query::query_selector_all_shim,
     );
+    let class_list_get = native_function(context, "classList", class_list_get_shim);
 
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -370,6 +381,12 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
             Attribute::all(),
         )
         .accessor(
+            JsString::from("classList"),
+            Some(class_list_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
             JsString::from("textContent"),
             Some(text_content_get),
             Some(text_content_set),
@@ -383,6 +400,13 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         );
     let element = initializer.build();
     element.set(JsString::from(DOM_STATE_PROPERTY), state, true, context)?;
+    let class_list = build_class_list(context, element.clone())?;
+    element.set(
+        JsString::from(CLASS_LIST_PROPERTY),
+        class_list,
+        true,
+        context,
+    )?;
     Ok(element)
 }
 
@@ -1258,6 +1282,135 @@ mod tests {
                 .expect("valid source evaluates"),
             ScriptValue::String("x,c,x,c".to_owned()),
             "the reflected attributes land under their HTML names"
+        );
+    }
+
+    #[test]
+    fn should_mutate_the_class_attribute_when_class_list_methods_run() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.classList.add('a', 'b'); \
+                     el.classList.add('a'); \
+                     var added = el.className + ',' + el.classList.length + ',' + \
+                         el.classList.contains('b') + ',' + el.classList.item(1) + ',' + \
+                         el.classList.toString(); \
+                     el.classList.remove('a'); \
+                     var removed = el.className + ',' + el.classList.length + ',' + \
+                         el.classList.contains('a'); \
+                     el.classList.toggle('c'); \
+                     var on = el.className + ',' + el.classList.contains('c'); \
+                     el.classList.toggle('c'); \
+                     var off = el.className + ',' + el.classList.contains('c'); \
+                     added + '|' + removed + '|' + on + '|' + off"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("a b,2,true,b,a b|b,1,false|b c,true|b,false".to_owned()),
+            "add/remove/toggle mutate the reflected class attribute in place"
+        );
+    }
+
+    #[test]
+    fn should_keep_class_list_identity_when_the_accessor_runs_repeatedly() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.classList === el.classList"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the classList accessor returns one stable object per element"
+        );
+    }
+
+    #[test]
+    fn should_throw_a_syntax_error_when_a_class_list_token_is_invalid() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for token in ["''", "'a b'", "'\\t'", "'\\n'"] {
+            let error = engine
+                .evaluate(&format!(
+                    "var el = document.createElement('div'); \
+                     try {{ el.classList.add({token}); 'no throw' }} \
+                     catch (error) {{ error.name }}"
+                ))
+                .expect("the probe evaluates");
+            assert_eq!(
+                error,
+                ScriptValue::String("SyntaxError".to_owned()),
+                "token {token:?} must throw the browser's SyntaxError shape"
+            );
+        }
+    }
+
+    #[test]
+    fn should_replace_and_index_tokens_when_replace_and_item_run() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.className = 'a b c'; \
+                     var replaced = el.classList.replace('b', 'x') + ',' + el.className + ',' + \
+                         el.classList.item(0) + ',' + el.classList.item(2) + ',' + \
+                         el.classList.item(3) + ',' + el.classList.replace('z', 'y'); \
+                     el.classList.replace('a', 'c'); \
+                     replaced + '|' + el.className"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,a x c,a,c,null,false|x c".to_owned()),
+            "replace swaps in place (or drops the old token) and item reads by index"
+        );
+    }
+
+    #[test]
+    fn should_honour_the_toggle_force_argument_when_toggle_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.classList.toggle('a', true) + ',' + el.className + ',' + \
+                         el.classList.toggle('a', true) + ',' + \
+                         el.classList.toggle('a', false) + ',' + el.className + ',' + \
+                         el.classList.toggle('b', false) + ',' + el.className"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,a,true,false,,false,".to_owned()),
+            "force pins the outcome instead of flipping it"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_class_list_argument_is_not_a_string() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var el = document.createElement('div'); \
+                 el.classList.add(42)",
+            )
+            .expect_err("a non-string token fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_class_list_method_is_borrowed_off_its_object() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var el = document.createElement('div'); \
+                 el.classList.add.call({}, 'x')",
+            )
+            .expect_err("a borrowed classList method fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
         );
     }
 

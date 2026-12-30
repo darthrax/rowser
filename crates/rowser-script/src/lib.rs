@@ -17,7 +17,9 @@
 //! D61), then selector queries (`querySelector`/`querySelectorAll` over the
 //! realm tree — the `rowser-css` selector subset, D62), then the document
 //! event trio (`document` as a first-class event target — document
-//! delegation over the D61 propagation path, D63), then inline script
+//! delegation over the D61 propagation path, D63), then the element
+//! `classList` surface (the DOMTokenList shape over the reflected `class`
+//! attribute, D78), then inline script
 //! execution (the page-load script pass over the source tree — report-and-
 //! continue, D73), then the event-loop tick (the windowed path drives the
 //! realm's loop — D74), then the fetch glue (the `fetch` global over a
@@ -27,6 +29,7 @@
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
+mod class_list;
 mod dom;
 mod engine;
 mod events;
