@@ -464,6 +464,79 @@ const WHITE: [u8; 3] = [255, 255, 255];
 /// - `zebra-rows`: four 640x28 rows (padding 6 + line + padding 6) —
 ///   the odd #f5f5f5 bands at y 0/56 pinned, the even rows white
 ///   (unmapped text paints nothing), over the white tail.
+///
+/// Batch 11 (leg 39) structural combinations and adjacency — the same
+/// discipline (measure before derive, unmapped text inside painted
+/// regions, every candidate region pre-verified pixel-exact by the
+/// Check-semantics verification script before encoding: 72/72 in one
+/// cycle — the one correction was the probe reader misreading a
+/// collapsed row profile, not a render). New measurement notes join
+/// the record: a nested border ring lands at the border+padding
+/// offset (nested-panel's inner ring at 11 = outer border 1 + padding
+/// 10, its band at 20 = inner border 1 + padding 8 — the batch-9
+/// convention on a double ring); percentages resolve against the
+/// containing block's content width even under a bordered+padded
+/// parent (padded-percent: 50% of 300 = 150 at x 11, 25% = 75 — the
+/// content-box sizing fact, padding not subtracted, now pinned);
+/// whitespace text parts between control runs are kept and advance
+/// the pen (button-pair: the kept 4.8 px space puts button 2's pen at
+/// 22.4 = 17.6 + 4.8, the white x 16..21 gap pins the arithmetic —
+/// unlike D45's normalized-away empty parts); a password's value
+/// blits unmasked like any text value (password-input — D45's
+/// recorded refinement made concrete); the glyph core over a sixth
+/// dark surface stays pinnable (footer #212121 core Pixel black at
+/// (11, 25); the AA fringe blends with the band at 31,31,31 /
+/// 26,26,26); greedy line breaking wraps mapped text at the panel
+/// width (text-wrap-ink: three "ABC" groups lay at 96 px of advance —
+/// 100.8 px with the trailing space — inside 120, a fourth would
+/// need 129.6; both lines' ink at x 0..91, the trailing space never
+/// pulls the next group up); an inline span's background does
+/// not paint (span-highlight: the span region shows the parent #ffe082
+/// band, not the span's #26a69a — D39's recorded refinement made
+/// concrete; the AA fringe over #ffe082 blends at 245,215,124 /
+/// 204,179,104); font-size scales the line band and the glyph
+/// together (heading-scale: 24/20/16 px font-size paints 24/20/16 px
+/// tall bands — em height 1.0 × font-size — and the A core/advance
+/// scale with it: 8.0/12.0 px cores at 16/24 px; the #fff3e0 fringe
+/// 204,194,179 repeats — the batch-8 fact on a heading surface).
+///
+/// - `nested-panel`: the double border ring — outer ring (322x52 at
+///   (0, 0) — 300 px content + 20 px padding + 2 px border) with the
+///   inner ring (218x30 at (11, 11) — 200 + 16 + 2) at the border+
+///   padding offset, the 150x12 #eceff1 band at (20, 20) = inner
+///   border 1 + padding 8, and the white outer-interior gap right of
+///   the band.
+/// - `empty-panel`: the childless bordered panel — the 202x62 ring
+///   (200 + 2, 60 + 2) pinned by four border Pixels over the uniform
+///   white interior (the border-box rule on an empty panel).
+/// - `padded-percent`: the 150x14 #1a73e8 half band at (11, 11) and
+///   the 75x14 #34a853 quarter band at (11, 31) (mt 6 gap) — 50%/25%
+///   of the 300 px content width under a bordered+padded parent
+///   (padding not subtracted), the content right of the half band
+///   white.
+/// - `button-pair`: two control runs on one line — button 1's "AB"
+///   ink at pen 0, the kept space's white gap at x 16..21, button 2's
+///   ink at x 22..37 (pen 22.4); the trailing unmapped p line white.
+/// - `password-input`: the label "ABC" ink at pen 0 (ends 28.8), the
+///   kept space gap (x 25..32), and the password value "AB" ink at
+///   pen 33.6 — the value blits unmasked (D45's refinement, made
+///   concrete).
+/// - `footer-dark-ink`: the full-width #212121 footer band (640x32 at
+///   y 16 — padding 8 + line + padding 8) with the mapped "ABC" core
+///   Pixel black over the dark band at (11, 25) (the sixth
+///   dark-surface fact), the band strips right of the ink uniform,
+///   over the mapped p-line ink above.
+/// - `text-wrap-ink`: the 120 px panel wrapping six "ABC" groups 3+3
+///   — both lines' ink at x 0..91 (line 2's A core at (3, 17)), the
+///   white tails right of each line's ink.
+/// - `span-highlight`: the #ffe082 padded band (640x32) with the
+///   mapped "ABC" ink at content pen 8 (core black over the band) and
+///   the span region (x 37..56) showing the parent band — the inline
+///   background does not paint (D39's refinement, made concrete).
+/// - `heading-scale`: the 24/20/16 px font-size bands (24/20/16 px
+///   tall — em height 1.0 × font-size) each carrying the scaled "ABC"
+///   ink (24 px core x 2..9 at 12.0 px advance; 20 px core x 1..8;
+///   16 px core x 1..6) over the unmapped p line's ink below.
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -4446,6 +4519,454 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: [255, 255, 255],
             }, // tail white
         ],
+        "nested-panel" => &[
+            Check::Pixel {
+                x: 160,
+                y: 0,
+                rgb: [120, 144, 156],
+            }, // outer top border (#78909c)
+            Check::Pixel {
+                x: 160,
+                y: 51,
+                rgb: [120, 144, 156],
+            }, // outer bottom border
+            Check::Pixel {
+                x: 0,
+                y: 25,
+                rgb: [120, 144, 156],
+            }, // outer left border
+            Check::Pixel {
+                x: 321,
+                y: 25,
+                rgb: [120, 144, 156],
+            }, // outer right border
+            Check::Pixel {
+                x: 120,
+                y: 11,
+                rgb: [38, 166, 154],
+            }, // inner top border (#26a69a) at the border+padding offset
+            Check::Pixel {
+                x: 120,
+                y: 40,
+                rgb: [38, 166, 154],
+            }, // inner bottom border
+            Check::Pixel {
+                x: 11,
+                y: 25,
+                rgb: [38, 166, 154],
+            }, // inner left border
+            Check::Pixel {
+                x: 228,
+                y: 25,
+                rgb: [38, 166, 154],
+            }, // inner right border
+            Check::Rect {
+                x: 20,
+                y: 20,
+                width: 150,
+                height: 12,
+                rgb: [236, 239, 241],
+            }, // band at inner border 1 + padding 8
+            Check::Rect {
+                x: 240,
+                y: 20,
+                width: 60,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // outer interior gap right of the band
+            Check::Rect {
+                x: 0,
+                y: 52,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "empty-panel" => &[
+            Check::Pixel {
+                x: 100,
+                y: 0,
+                rgb: [141, 110, 99],
+            }, // top border (#8d6e63)
+            Check::Pixel {
+                x: 100,
+                y: 61,
+                rgb: [141, 110, 99],
+            }, // bottom border
+            Check::Pixel {
+                x: 0,
+                y: 30,
+                rgb: [141, 110, 99],
+            }, // left border
+            Check::Pixel {
+                x: 201,
+                y: 30,
+                rgb: [141, 110, 99],
+            }, // right border
+            Check::Rect {
+                x: 10,
+                y: 10,
+                width: 40,
+                height: 40,
+                rgb: [255, 255, 255],
+            }, // uniform interior (no children)
+            Check::Rect {
+                x: 0,
+                y: 62,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "padded-percent" => &[
+            Check::Pixel {
+                x: 160,
+                y: 0,
+                rgb: [144, 164, 174],
+            }, // ring top (#90a4ae)
+            Check::Pixel {
+                x: 160,
+                y: 55,
+                rgb: [144, 164, 174],
+            }, // ring bottom
+            Check::Pixel {
+                x: 0,
+                y: 25,
+                rgb: [144, 164, 174],
+            }, // ring left
+            Check::Pixel {
+                x: 321,
+                y: 25,
+                rgb: [144, 164, 174],
+            }, // ring right
+            Check::Rect {
+                x: 11,
+                y: 11,
+                width: 150,
+                height: 14,
+                rgb: [26, 115, 232],
+            }, // 50% of the 300 px content width (padding not subtracted)
+            Check::Rect {
+                x: 11,
+                y: 31,
+                width: 75,
+                height: 14,
+                rgb: [52, 168, 83],
+            }, // 25% of the content width
+            Check::Rect {
+                x: 161,
+                y: 11,
+                width: 149,
+                height: 14,
+                rgb: [255, 255, 255],
+            }, // content right of the half band
+            Check::Rect {
+                x: 11,
+                y: 25,
+                width: 150,
+                height: 6,
+                rgb: [255, 255, 255],
+            }, // 6 px gap (mt 6)
+            Check::Rect {
+                x: 0,
+                y: 56,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "button-pair" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            }, // button 1 "AB" ink at pen 0
+            Check::Pixel {
+                x: 3,
+                y: 1,
+                rgb: [0, 0, 0],
+            }, // button 1 A core
+            Check::Ink {
+                x: 22,
+                y: 0,
+                width: 16,
+                height: 12,
+            }, // button 2 ink at pen 22.4
+            Check::Pixel {
+                x: 25,
+                y: 1,
+                rgb: [0, 0, 0],
+            }, // button 2 A core
+            Check::Rect {
+                x: 16,
+                y: 0,
+                width: 6,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // the kept 4.8 px space gap (17.6 + 4.8 = 22.4)
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 16,
+                rgb: [255, 255, 255],
+            }, // trailing p line (unmapped text)
+            Check::Rect {
+                x: 0,
+                y: 32,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "password-input" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // label "ABC" ink at pen 0
+            Check::Pixel {
+                x: 3,
+                y: 1,
+                rgb: [0, 0, 0],
+            }, // label A core
+            Check::Ink {
+                x: 33,
+                y: 0,
+                width: 16,
+                height: 12,
+            }, // password value ink at pen 33.6 (no masking)
+            Check::Pixel {
+                x: 36,
+                y: 1,
+                rgb: [0, 0, 0],
+            }, // value A core
+            Check::Rect {
+                x: 25,
+                y: 0,
+                width: 8,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // kept space gap (28.8 + 4.8 = 33.6)
+            Check::Rect {
+                x: 0,
+                y: 16,
+                width: 640,
+                height: 16,
+                rgb: [255, 255, 255],
+            }, // trailing p line (unmapped text)
+            Check::Rect {
+                x: 0,
+                y: 32,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "footer-dark-ink" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // p line "ABC" ink
+            Check::Pixel {
+                x: 3,
+                y: 1,
+                rgb: [0, 0, 0],
+            }, // p A core
+            Check::Pixel {
+                x: 11,
+                y: 25,
+                rgb: [0, 0, 0],
+            }, // footer A core over #212121 (sixth dark surface)
+            Check::Rect {
+                x: 34,
+                y: 24,
+                width: 66,
+                height: 12,
+                rgb: [33, 33, 33],
+            }, // band strip right of the cores
+            Check::Rect {
+                x: 100,
+                y: 16,
+                width: 540,
+                height: 32,
+                rgb: [33, 33, 33],
+            }, // band right of the ink (AA fringe blends with it)
+            Check::Pixel {
+                x: 2,
+                y: 40,
+                rgb: [33, 33, 33],
+            }, // band bottom padding row
+            Check::Rect {
+                x: 0,
+                y: 48,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // trailing p (unmapped text)
+        ],
+        "text-wrap-ink" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 92,
+                height: 12,
+            }, // line 1 ink (three "ABC" groups)
+            Check::Pixel {
+                x: 3,
+                y: 1,
+                rgb: [0, 0, 0],
+            }, // line 1 A core
+            Check::Ink {
+                x: 0,
+                y: 16,
+                width: 92,
+                height: 12,
+            }, // line 2 ink (three groups — 96 px of advance fits 120)
+            Check::Pixel {
+                x: 3,
+                y: 17,
+                rgb: [0, 0, 0],
+            }, // line 2 A core
+            Check::Rect {
+                x: 92,
+                y: 0,
+                width: 60,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // right of line 1 ink
+            Check::Rect {
+                x: 92,
+                y: 16,
+                width: 60,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // right of line 2 ink
+            Check::Rect {
+                x: 0,
+                y: 32,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "span-highlight" => &[
+            Check::Ink {
+                x: 8,
+                y: 8,
+                width: 25,
+                height: 12,
+            }, // "ABC" ink at content pen 8
+            Check::Pixel {
+                x: 11,
+                y: 9,
+                rgb: [0, 0, 0],
+            }, // A core over #ffe082
+            Check::Rect {
+                x: 37,
+                y: 8,
+                width: 20,
+                height: 12,
+                rgb: [255, 224, 130],
+            }, // span region: the inline background does not paint (D39)
+            Check::Rect {
+                x: 100,
+                y: 0,
+                width: 540,
+                height: 32,
+                rgb: [255, 224, 130],
+            }, // band right of the ink
+            Check::Pixel {
+                x: 2,
+                y: 2,
+                rgb: [255, 224, 130],
+            }, // band top padding row
+            Check::Rect {
+                x: 0,
+                y: 32,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
+        "heading-scale" => &[
+            Check::Rect {
+                x: 100,
+                y: 0,
+                width: 540,
+                height: 24,
+                rgb: [227, 242, 253],
+            }, // 24 px font-size band (em height 1.0 x font-size)
+            Check::Ink {
+                x: 0,
+                y: 2,
+                width: 37,
+                height: 17,
+            }, // 24 px ink rows
+            Check::Pixel {
+                x: 5,
+                y: 10,
+                rgb: [0, 0, 0],
+            }, // 24 px A core (12.0 px advance)
+            Check::Rect {
+                x: 100,
+                y: 24,
+                width: 540,
+                height: 20,
+                rgb: [232, 245, 233],
+            }, // 20 px font-size band
+            Check::Ink {
+                x: 0,
+                y: 26,
+                width: 32,
+                height: 14,
+            }, // 20 px ink rows
+            Check::Pixel {
+                x: 4,
+                y: 32,
+                rgb: [0, 0, 0],
+            }, // 20 px A core (10.0 px advance)
+            Check::Rect {
+                x: 100,
+                y: 44,
+                width: 540,
+                height: 16,
+                rgb: [255, 243, 224],
+            }, // 16 px font-size band (#fff3e0)
+            Check::Ink {
+                x: 0,
+                y: 44,
+                width: 25,
+                height: 12,
+            }, // 16 px ink rows (fringe 204,194,179 — batch-8 repeat)
+            Check::Pixel {
+                x: 3,
+                y: 45,
+                rgb: [0, 0, 0],
+            }, // 16 px A core (8.0 px advance)
+            Check::Ink {
+                x: 0,
+                y: 60,
+                width: 25,
+                height: 12,
+            }, // p line ink
+            Check::Pixel {
+                x: 3,
+                y: 61,
+                rgb: [0, 0, 0],
+            }, // p A core
+            Check::Rect {
+                x: 0,
+                y: 76,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // tail white
+        ],
         _ => &[],
     }
 }
@@ -4842,6 +5363,7 @@ mod tests {
             "blog-index",
             "blockquote",
             "breadcrumbs",
+            "button-pair",
             "calendar-week",
             "cards",
             "cart-line",
@@ -4860,6 +5382,7 @@ mod tests {
             "divider",
             "empty",
             "empty-controls",
+            "empty-panel",
             "empty-state",
             "error-404",
             "faq",
@@ -4868,11 +5391,13 @@ mod tests {
             "file-list",
             "filter-form",
             "footer",
+            "footer-dark-ink",
             "footer-nav",
             "form",
             "glossary",
             "hero",
             "hero-badge",
+            "heading-scale",
             "hgroup-header",
             "image",
             "image-gallery",
@@ -4888,12 +5413,15 @@ mod tests {
             "media-object",
             "nav-menu",
             "nested",
+            "nested-panel",
             "newsletter-form",
             "notice",
             "notification-stack",
             "order-confirmed",
             "ordered-steps",
+            "padded-percent",
             "pagination",
+            "password-input",
             "pricing-tiers",
             "product-card",
             "product-row",
@@ -4909,6 +5437,7 @@ mod tests {
             "sidebar",
             "signup-form",
             "sitemap",
+            "span-highlight",
             "stats-row",
             "status-board",
             "styles",
@@ -4917,6 +5446,7 @@ mod tests {
             "table",
             "tabs",
             "text-rtl",
+            "text-wrap-ink",
             "timeline",
             "toc",
             "toolbar",
