@@ -3,13 +3,15 @@
 //!
 //! The seam's first host bindings live here: `setTimeout`/`clearTimeout` as
 //! non-constructible globals, backed by a hidden timer store in the realm
-//! (nextId/clock/entries), and the host-driven virtual clock the shell's
-//! event loop will drive. Firing is deadline-ordered (ties in registration
-//! order, the HTML timer-task order), the due set is snapshotted before
-//! firing, and promise jobs drain between callbacks (the event-loop order).
-//! Every failure stays fail-closed on the [`ScriptError`](crate::ScriptError)
-//! taxonomy — nothing panics, and no vendored-engine type crosses this
-//! crate's API.
+//! (nextId/clock/entries), and the host-driven virtual clock the windowed
+//! shell's event loop drives (leg 66, D74 — the tick advances it against
+//! wall time, fires the due timers, and arms its next wake from
+//! [`JsEngine::next_timer_deadline`]). Firing is deadline-ordered (ties in
+//! registration order, the HTML timer-task order), the due set is
+//! snapshotted before firing, and promise jobs drain between callbacks
+//! (the event-loop order). Every failure stays fail-closed on the
+//! [`ScriptError`](crate::ScriptError) taxonomy — nothing panics, and no
+//! vendored-engine type crosses this crate's API.
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -126,8 +128,7 @@ impl JsEngine {
         let clock = read_clock(&store, context).map_err(seam_error)?;
         let entries = entries_object(&store, context).map_err(seam_error)?;
 
-        let mut due = collect_due_entries(&entries, clock, context).map_err(seam_error)?;
-        due.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        let due = collect_due_entries(&entries, clock, context).map_err(seam_error)?;
 
         let this = JsValue::from(context.global_object());
         let mut fired = 0u32;
@@ -153,18 +154,70 @@ impl JsEngine {
         }
         Ok(fired)
     }
+
+    /// The earliest pending timer deadline in realm milliseconds, or `None`
+    /// when no timer is pending (leg 66, D74): the shell's event loop arms
+    /// its next wake from it instead of blocking on events alone.
+    ///
+    /// Deadlines at or below the current clock report as-is — a due-but-
+    /// unfired timer (the clock passed its deadline between passes, or a
+    /// pass that stopped at a throwing callback) maps to an immediate wake,
+    /// so the loop self-corrects. Malformed entries are skipped rather than
+    /// reported (the D56 scan posture — the store is host-written and
+    /// page-tampering is a recorded refinement); a malformed store fails
+    /// closed (the D56 class).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::JsEngine;
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// assert_eq!(engine.next_timer_deadline().expect("the scan resolves"), None);
+    /// engine
+    ///     .evaluate("setTimeout(function () {}, 25); setTimeout(function () {}, 10);")
+    ///     .expect("valid source");
+    /// assert_eq!(engine.next_timer_deadline().expect("the scan resolves"), Some(10));
+    /// ```
+    pub fn next_timer_deadline(&mut self) -> Result<Option<u64>, ScriptError> {
+        let context = &mut self.context;
+        let store = timer_store(context).map_err(seam_error)?;
+        let entries = entries_object(&store, context).map_err(seam_error)?;
+        // No clock filter: a past deadline is exactly what the loop must
+        // wake for (see the method docs).
+        Ok(read_entries(&entries, context)
+            .map_err(seam_error)?
+            .into_iter()
+            .map(|(deadline, _, _)| deadline)
+            .min())
+    }
 }
 
 /// Collects the entries whose deadline has arrived at `clock`, as
-/// `(deadline, id, callback)` triples. Malformed entries (a non-object value,
-/// an unreadable deadline, a non-numeric key) are skipped rather than due —
-/// the store is host-written and page-tampering is a recorded refinement.
+/// `(deadline, id, callback)` triples in deadline order (ties in
+/// registration order — the HTML timer-task order).
 fn collect_due_entries(
     entries: &JsObject,
     clock: u64,
     context: &mut Context,
 ) -> Result<Vec<(u64, u32, JsValue)>, JsError> {
-    let mut due = Vec::new();
+    let mut due: Vec<(u64, u32, JsValue)> = read_entries(entries, context)?
+        .into_iter()
+        .filter(|(deadline, _, _)| *deadline <= clock)
+        .collect();
+    due.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    Ok(due)
+}
+
+/// Reads the store's entries as `(deadline, id, callback)` triples. Malformed
+/// entries (a non-object value, an unreadable deadline, a non-numeric key)
+/// are skipped rather than reported — the store is host-written and
+/// page-tampering is a recorded refinement. Callers filter by deadline.
+fn read_entries(
+    entries: &JsObject,
+    context: &mut Context,
+) -> Result<Vec<(u64, u32, JsValue)>, JsError> {
+    let mut read = Vec::new();
     for key in entries.own_property_keys(context)? {
         let id = match &key {
             PropertyKey::Index(index) => index.get(),
@@ -187,14 +240,10 @@ fn collect_due_entries(
         if !deadline.is_finite() || deadline < 0.0 {
             continue;
         }
-        let deadline = deadline as u64;
-        if deadline > clock {
-            continue;
-        }
         let callback = entry.get(JsString::from("callback"), context)?;
-        due.push((deadline, id, callback));
+        read.push((deadline as u64, id, callback));
     }
-    Ok(due)
+    Ok(read)
 }
 
 /// The `setTimeout(callback, delay)` global (D56): schedules `callback` to
@@ -570,6 +619,95 @@ mod tests {
             engine.run_due_timers().expect("the clamped timer is due"),
             1,
             "a negative delay clamps to zero and fires immediately"
+        );
+    }
+
+    // --- The next-deadline scan (leg 66, D74) ----------------------------------
+    //
+    // The windowed event loop arms its next wake from the earliest
+    // pending deadline: the scan reports it (past deadlines included —
+    // a due-but-unfired timer must wake the loop immediately), and the
+    // malformed-entry skip posture matches the firing scan.
+
+    #[test]
+    fn should_report_no_deadline_when_no_timer_is_pending() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            None,
+            "a fresh realm has no pending timer"
+        );
+        engine
+            .evaluate("setTimeout(function () {}, 10);")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            Some(10),
+            "the scheduled deadline reports"
+        );
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer fires"),
+            1,
+            "the due timer fires"
+        );
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            None,
+            "the fired timer no longer reports"
+        );
+    }
+
+    #[test]
+    fn should_report_the_earliest_deadline_when_several_timers_are_pending() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "setTimeout(function () {}, 100); \
+                 setTimeout(function () {}, 50); \
+                 setTimeout(function () {}, 200);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            Some(50),
+            "the earliest pending deadline reports"
+        );
+    }
+
+    #[test]
+    fn should_report_a_past_deadline_when_a_timer_is_due_but_not_yet_fired() {
+        // The wake self-correction: a due-but-unfired timer (the clock
+        // passed its deadline between passes) reports a past deadline —
+        // the loop's wake maps to an immediate iteration.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("setTimeout(function () {}, 50);")
+            .expect("valid source evaluates");
+        engine.set_clock(100).expect("the clock advances");
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            Some(50),
+            "the past deadline still reports (the loop wakes immediately)"
+        );
+    }
+
+    #[test]
+    fn should_skip_a_malformed_entry_when_reading_the_next_deadline() {
+        // The D56 skip posture: a tampered entry (a non-object value)
+        // is skipped rather than reported — the valid entry still
+        // carries the scan.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "setTimeout(function () {}, 50); \
+                 __rowser_script_timer_store.entries[7] = 42;",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            Some(50),
+            "the malformed entry is skipped; the valid deadline reports"
         );
     }
 }

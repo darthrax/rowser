@@ -249,7 +249,9 @@ impl JsEngine {
     /// hydrates first, so a script sees every element regardless of its
     /// own position (the parse-time-execution refinement stays recorded).
     /// Promise jobs and timers a script schedules do not run here — they
-    /// ride the event-loop tick (the recorded next slice).
+    /// ride the event-loop tick (leg 66, D74 — the windowed path drives
+    /// it: the page-load pass ends with a microtask checkpoint, and the
+    /// loop's tick fires the timers against the wall-clock virtual clock).
     ///
     /// # Examples
     ///

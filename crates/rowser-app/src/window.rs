@@ -40,6 +40,17 @@
 //! hrefs fail closed until the page loads from a URL; the `--url` entry
 //! loads pages from a URL, leg 61/D69).
 //!
+//! Event loop (leg 66, D74): the windowed app drives the realm's event
+//! loop. Each pass through [`ApplicationHandler::about_to_wait`] runs a
+//! tick — advance the realm's virtual clock (D56, host-driven) to the wall
+//! time since the script surface was built ([`WindowApp::script_epoch`]),
+//! fire the due timers, and drain microtasks — report-and-continue (the
+//! window survives a failing tick). The loop arms its next wake at the
+//! earliest of the run's exit deadline and the next pending timer deadline
+//! (`JsEngine::next_timer_deadline`), so a page's timers fire on time even
+//! while idle; with neither pending it blocks on events. The page-load
+//! script pass (D73) ends with its own microtask checkpoint.
+//!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
 //! new width (viewport-width-dependent geometry follows the window) and
@@ -161,6 +172,13 @@ struct WindowApp {
     /// `None` mirrors the placeholder's page-less state — the windowed
     /// entry always builds one (D50).
     script: Option<JsEngine>,
+    /// The realm's wall-clock origin (leg 66, D74): the instant the
+    /// presented page's script surface was built — the realm's virtual
+    /// clock (D56, host-driven) counts milliseconds from here, and the
+    /// windowed tick advances it against this origin. Reset whenever a
+    /// fresh surface replaces the current one (the realm restarts —
+    /// the D59 page-load semantics).
+    script_epoch: Instant,
     /// The navigation surface (leg 60, D68): the shell's navigation core
     /// over the net stack — clicked links navigate through it. `None`
     /// mirrors the recorded v0 state: the windowed entry presents
@@ -223,6 +241,71 @@ impl WindowApp {
     fn apply_scroll(&mut self, input: ScrollInput) {
         if self.scroll.apply(input) {
             self.present();
+        }
+    }
+
+    /// One windowed event-loop tick (leg 66, D74): advance the realm's
+    /// virtual clock to the wall time since the surface was built, fire
+    /// the due timers, and drain microtasks. Report-and-continue (the
+    /// D26/D73 posture): each failing step reports and the window
+    /// survives — a throwing timer's pass ends at the D56 semantics (its
+    /// entry is consumed; the remaining due timers stay queued for the
+    /// next tick).
+    fn tick_scripts(&mut self) {
+        let elapsed_ms = u64::try_from(self.script_epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.tick_scripts_at(elapsed_ms);
+    }
+
+    /// The tick core over an explicit realm-clock value — the test seam
+    /// (the production path derives it from [`Self::script_epoch`]'s wall
+    /// time). No-op without a script surface (the recorded placeholder
+    /// state, D24).
+    fn tick_scripts_at(&mut self, elapsed_ms: u64) {
+        let Some(script) = self.script.as_mut() else {
+            return;
+        };
+        if let Err(err) = script.set_clock(elapsed_ms) {
+            eprintln!("rowser-app: the script tick could not advance the clock ({err})");
+            return;
+        }
+        if let Err(err) = script.run_due_timers() {
+            eprintln!("rowser-app: a script timer failed during the tick ({err})");
+        }
+        if let Err(err) = script.run_jobs() {
+            eprintln!("rowser-app: the script tick's job checkpoint failed ({err})");
+        }
+    }
+
+    /// The earliest pending timer deadline in realm milliseconds, for
+    /// arming the loop's next wake (D74). A seam failure reports and
+    /// arms nothing — the tick's own pass reports the underlying store
+    /// failure.
+    fn next_timer_deadline_ms(&mut self) -> Option<u64> {
+        let script = self.script.as_mut()?;
+        match script.next_timer_deadline() {
+            Ok(deadline) => deadline,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the script tick could not read the next timer deadline ({err})"
+                );
+                None
+            }
+        }
+    }
+
+    /// The loop's next wake (D74): the earliest of the run's exit
+    /// deadline and the next pending timer deadline (mapped through the
+    /// realm epoch); `None` when neither exists — the loop blocks on
+    /// events (the recorded idle posture). A deadline past the epoch's
+    /// reachable range (an absurd timer delay) simply does not arm.
+    fn next_wake(&mut self) -> Option<Instant> {
+        let timer_wake = self.next_timer_deadline_ms().and_then(|deadline_ms| {
+            self.script_epoch
+                .checked_add(Duration::from_millis(deadline_ms))
+        });
+        match self.deadline {
+            Some(exit) => Some(timer_wake.map_or(exit, |timer| exit.min(timer))),
+            None => timer_wake,
         }
     }
 
@@ -1047,6 +1130,9 @@ impl WindowApp {
                 return;
             }
         };
+        // D74: the fresh realm's wall-clock origin — its virtual clock
+        // restarts with the surface (the D59 page-load semantics).
+        let script_epoch = Instant::now();
         if let Err(err) = script.hydrate(page.document()) {
             eprintln!(
                 "rowser-app: navigation to {} fetched, but the page failed to hydrate ({err})",
@@ -1062,6 +1148,7 @@ impl WindowApp {
         self.base_url = Some(result.final_url);
         self.page = Some(page);
         self.script = Some(script);
+        self.script_epoch = script_epoch;
         self.scroll = ScrollState::new(content_height, height as f32);
         self.focus = FocusState::new();
         self.form = FormState::new();
@@ -1197,14 +1284,25 @@ impl ApplicationHandler for WindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(deadline) = self.deadline else {
-            return;
-        };
-        if Instant::now() >= deadline {
+        // D74: the windowed event-loop tick — advance the realm's virtual
+        // clock to wall time, fire due timers, and drain microtasks
+        // (report-and-continue: the window survives a failing tick).
+        self.tick_scripts();
+        // The run's exit deadline bounds the lifecycle (bounded runs):
+        // past it, the loop exits.
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             event_loop.exit();
-        } else {
-            // Re-arm: a consumed `WaitUntil` wakes only once.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            return;
+        }
+        // D74: the next wake — the earliest of the exit deadline and the
+        // next pending timer deadline; neither → block on events. A
+        // consumed `WaitUntil` wakes only once, so re-arm every pass.
+        match self.next_wake() {
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -1273,6 +1371,9 @@ fn resolve_url_page(
 /// RAWTEXT bodies are now run. Report-and-continue (the browser posture):
 /// each failure reports with its 1-based position and the page survives;
 /// the realm-level failures stay fail-closed at the hydrate step (D36).
+/// The pass ends with its microtask checkpoint (leg 66, D74 — the
+/// D73-recorded drain policy, decided here): promise jobs the scripts
+/// scheduled run before the loop's first tick.
 fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, origin: &str) {
     let report = script.execute_inline_scripts(document);
     for (position, error) in report.errors.iter().enumerate() {
@@ -1280,6 +1381,9 @@ fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, 
             "rowser-app: inline script {} failed at {origin} ({error})",
             position + 1
         );
+    }
+    if let Err(err) = script.run_jobs() {
+        eprintln!("rowser-app: the page-load job checkpoint failed at {origin} ({err})");
     }
 }
 
@@ -1333,6 +1437,9 @@ pub(crate) fn run(
     // Fail-fast (the D36 discipline): a page whose script surface cannot be
     // built never consumes a window.
     let mut script = JsEngine::new().map_err(WindowError::Script)?;
+    // D74: the realm's wall-clock origin — the realm's virtual clock
+    // (D56) counts milliseconds from the surface's build.
+    let script_epoch = Instant::now();
     script
         .hydrate(page.document())
         .map_err(WindowError::Script)?;
@@ -1355,6 +1462,7 @@ pub(crate) fn run(
         degraded: false,
         page: Some(page),
         script: Some(script),
+        script_epoch,
         navigation,
         base_url,
         scroll,
@@ -1450,6 +1558,7 @@ mod tests {
         let scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
         let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
         let mut script = JsEngine::new().expect("the script surface builds");
+        let script_epoch = Instant::now();
         script
             .hydrate(page.document())
             .expect("the presented page hydrates");
@@ -1463,6 +1572,7 @@ mod tests {
             degraded: false,
             page: Some(page),
             script: Some(script),
+            script_epoch,
             navigation: None,
             base_url: None,
             scroll,
@@ -1634,6 +1744,210 @@ mod tests {
             typeof_no,
             rowser_script::ScriptValue::String("undefined".to_owned()),
             "the src script's body never evaluated"
+        );
+    }
+
+    // --- The windowed event-loop tick (leg 66, D74) --------------------------
+    //
+    // The windowed app drives the realm's event loop: the tick advances
+    // the virtual clock to wall time, fires due timers, and drains
+    // microtasks — report-and-continue (the window survives a failing
+    // tick). The page-load pass ends with its own microtask checkpoint.
+
+    #[test]
+    fn should_fire_a_timer_scheduled_by_an_inline_script_when_the_tick_reaches_its_delay() {
+        // The chain closes end-to-end: the inline script executes at page
+        // load (D73) and schedules a timer; the tick's clock advance fires
+        // it when the delay elapses (D56's pass).
+        let mut app = app_over(
+            "<body><script>setTimeout(function () { window.__fired = 1; }, 50);</script></body>",
+        );
+        app.tick_scripts_at(49);
+        let typeof_fired = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("typeof window.__fired")
+            .expect("valid source");
+        assert_eq!(
+            typeof_fired,
+            rowser_script::ScriptValue::String("undefined".to_owned()),
+            "the timer has not reached its delay yet"
+        );
+        app.tick_scripts_at(50);
+        let fired = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("window.__fired")
+            .expect("valid source");
+        assert_eq!(
+            fired,
+            rowser_script::ScriptValue::Number(1.0),
+            "the due timer fired through the windowed tick"
+        );
+    }
+
+    #[test]
+    fn should_drain_promise_jobs_at_the_page_load_checkpoint() {
+        // The page-load pass ends with the microtask checkpoint (the
+        // D73-recorded drain policy, decided here): a promise job the
+        // script scheduled runs at page load, before any tick.
+        let mut app = app_over(
+            "<body><script>Promise.resolve().then(function () { window.__job = 1; });</script></body>",
+        );
+        let job = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("window.__job")
+            .expect("valid source");
+        assert_eq!(
+            job,
+            rowser_script::ScriptValue::Number(1.0),
+            "the page-load checkpoint drained the job"
+        );
+    }
+
+    #[test]
+    fn should_report_a_failing_timer_and_keep_the_window() {
+        // Report-and-continue (the D26 posture — the window survives):
+        // the throwing timer's pass ends (D56 — its entry is consumed),
+        // the surviving timer stays queued, and the next tick fires it.
+        let mut app = app_over(
+            "<body><script>setTimeout(function () { throw new Error('boom'); }, 1); \
+             setTimeout(function () { window.__after = 1; }, 1);</script></body>",
+        );
+        app.tick_scripts_at(1);
+        let typeof_after = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("typeof window.__after")
+            .expect("valid source");
+        assert_eq!(
+            typeof_after,
+            rowser_script::ScriptValue::String("undefined".to_owned()),
+            "the pass stopped at the throwing timer; the survivor stays queued"
+        );
+        app.tick_scripts_at(1);
+        let after = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("window.__after")
+            .expect("valid source");
+        assert_eq!(
+            after,
+            rowser_script::ScriptValue::Number(1.0),
+            "the next tick fired the survivor — the window survived the failure"
+        );
+    }
+
+    #[test]
+    fn should_arm_the_earliest_of_the_exit_deadline_and_the_next_timer() {
+        // The wake computation (pure — realm deadline + epoch): the
+        // earliest of the two wakes the loop arms; neither → block on
+        // events (the recorded idle posture).
+        let mut app = app_over("<body><script>setTimeout(function () {}, 100);</script></body>");
+        let epoch = app.script_epoch;
+        assert_eq!(
+            app.next_wake(),
+            Some(epoch + Duration::from_millis(100)),
+            "the pending timer's deadline maps through the realm epoch"
+        );
+        app.deadline = Some(epoch + Duration::from_millis(50));
+        assert_eq!(
+            app.next_wake(),
+            Some(epoch + Duration::from_millis(50)),
+            "the earlier exit deadline wins"
+        );
+        app.deadline = None;
+        assert_eq!(
+            app.next_wake(),
+            Some(epoch + Duration::from_millis(100)),
+            "without an exit deadline the timer wake remains"
+        );
+        let mut idle = app_over("<body><p>AB</p></body>");
+        assert_eq!(
+            idle.next_wake(),
+            None,
+            "no timer and no deadline: the loop blocks on events"
+        );
+        idle.deadline = Some(epoch + Duration::from_millis(30));
+        assert_eq!(
+            idle.next_wake(),
+            Some(epoch + Duration::from_millis(30)),
+            "the exit deadline alone arms the wake"
+        );
+    }
+
+    #[test]
+    fn should_reset_the_realm_epoch_when_a_navigation_replaces_the_surface() {
+        // A navigation builds a fresh realm (the D59 page-load
+        // semantics) — its virtual clock restarts, so the wall-clock
+        // origin resets with it (a stale epoch would fire the new page's
+        // small-delay timers immediately).
+        let (mock, _captured) =
+            NavMock::new(&[("http://nav.test/b.html", "<body><p>BC</p></body>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"b.html\">AB</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").unwrap()),
+        );
+        let at_construction = app.script_epoch;
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            document_text(app.page.expect("the presented page must exist").document()),
+            "BC",
+            "the click navigated to page B"
+        );
+        assert!(
+            app.script_epoch > at_construction,
+            "the realm epoch reset on re-hydration (the navigation's work sits between the two instants)"
+        );
+    }
+
+    #[test]
+    fn should_not_fire_the_previous_realm_s_timer_after_a_navigation() {
+        // The tick drives the current engine only: the old realm died
+        // with its surface (the D59 replacement), and the new page's
+        // timer fires at its own delay in the fresh realm.
+        let (mock, _captured) = NavMock::new(&[(
+            "http://nav.test/b.html",
+            "<body><script>setTimeout(function () { window.__new = 1; }, 50);</script></body>",
+        )]);
+        let mut app = app_navigating(
+            "<body><script>setTimeout(function () { window.__old = 1; }, 50);</script>\
+             <a href=\"b.html\">AB</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").unwrap()),
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.tick_scripts_at(100);
+        let typeof_old = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("typeof window.__old")
+            .expect("valid source");
+        assert_eq!(
+            typeof_old,
+            rowser_script::ScriptValue::String("undefined".to_owned()),
+            "the old realm's timer never fired — its engine is gone"
+        );
+        let new_fired = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("window.__new")
+            .expect("valid source");
+        assert_eq!(
+            new_fired,
+            rowser_script::ScriptValue::Number(1.0),
+            "the new page's timer fired at its delay in the fresh realm"
         );
     }
 
