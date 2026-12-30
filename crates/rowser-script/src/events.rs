@@ -1,15 +1,14 @@
-//! Event model v0: the DOM-free event surface over the JS seam
-//! (docs/decisions.md D57, leg 49).
+//! Event model v0: the event surface over the JS seam
+//! (docs/decisions.md D57, leg 49; propagation D61, leg 53).
 //!
 //! The `Event`/`CustomEvent` constructors and the
 //! `addEventListener`/`removeEventListener`/`dispatchEvent` methods land atop
 //! the D56 binding pattern: safe function-pointer shims (the workspace denies
 //! `unsafe_code`; the constructors ride Boa's safe `FunctionObjectBuilder`
 //! constructor path), and the listener state rides the target object itself —
-//! a hidden `__rowser_script_event_listeners` property per target. In v0 the
-//! only targets are objects page script already has (the global object, or
-//! any object the methods are borrowed onto); per-element targets arrive with
-//! the DOM bridge.
+//! a hidden `__rowser_script_event_listeners` property per target. Targets
+//! include the realm's global object, the DOM bridge's per-element nodes
+//! (D58), and any object the methods are borrowed onto.
 //!
 //! Dispatch walks the realm tree (D61): the target's `parent` chain builds
 //! the propagation path — the window (the realm's global object) joins it
@@ -903,7 +902,7 @@ mod tests {
         assert_eq!(
             engine.evaluate("order.join(',')").expect("valid source"),
             ScriptValue::String("a,b".to_owned()),
-            "stopPropagation affects other nodes only — same-target listeners still run (v0 is single-target)"
+            "stopPropagation affects other nodes only — same-target listeners still run (D61)"
         );
     }
 

@@ -119,7 +119,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > document-order element ids, the run identity carries them, hydration
 > records a source-id → realm-element map, and a window click on an
 > identified run dispatches `click` onto the hydrated element (button
-> activation, D43); fetch rides a later Phase 3 slice. This repository holds
+> activation, D43). **Event propagation v0 landed at leg 53 (D61):**
+> dispatch walks the realm tree — a capture phase (outermost inward),
+> at-target (registration order), and a bubble phase (innermost outward,
+> gated on `bubbles`) — with the window joining the path via the document
+> root, so window/body delegation listeners fire for bubbled events and
+> windowed clicks; fetch rides a later Phase 3 slice. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).

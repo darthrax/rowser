@@ -12,8 +12,10 @@
 //! targets, D58), then hydration (a parsed `rowser-dom` document mirrored
 //! into the realm body under the DOM bridge, D59), then the windowed
 //! click→dispatch wiring (the hydration element map + `dispatch_click` —
-//! the app-side hit resolution, D60). `fetch`/XHR ride later
-//! slices; the engine type never leaks past this crate's public API.
+//! the app-side hit resolution, D60), then event propagation (the
+//! capture/bubble phases over the realm tree — node-scoped stop semantics,
+//! D61). `fetch`/XHR ride later slices; the engine type never leaks past
+//! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
