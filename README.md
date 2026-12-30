@@ -213,6 +213,13 @@ cargo run -p rowser-smoke -- --list # list the site-smoke fixture suite
 cargo run -p rowser-smoke -- --exit-after 300 # run the site-smoke suite (needs a display)
 ```
 
+Web storage (D79): pages loaded through `--url` expose `localStorage`/`sessionStorage`.
+`localStorage` entries persist in the profile store — `$ROUSER_PROFILE_DIR/storage.sqlite3`,
+or `$HOME/.local/share/rowser/storage.sqlite3` by default (the directory is created on
+first use; a run without a resolvable profile dir proceeds without storage). `sessionStorage`
+is per-run: same-tab navigations keep the entries, and they never ride the disk. File and
+default pages carry no storage globals (`typeof localStorage === 'undefined'`).
+
 ## Read next
 
 | Document | What it answers |
