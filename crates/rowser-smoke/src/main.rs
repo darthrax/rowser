@@ -4,9 +4,9 @@
 //! 1. **Lifecycle** (D22): the app's bounded windowed run with the fixture
 //!    as the page to present (leg 17/D36) — spawn, clean exit.
 //! 2. **Content** (D38): a headless `--render` of the fixture to the D24
-//!    gate canvas, decoded with the [`rowse_image`] stack and evaluated
+//!    gate canvas, decoded with the [`rowser_image`] stack and evaluated
 //!    against the fixture's committed pixel expectations
-//!    ([`rowse_smoke::checks`]) plus the baseline canvas-size check.
+//!    ([`rowser_smoke::checks`]) plus the baseline canvas-size check.
 //!
 //! A fixture passes only when both dimensions pass. Pure logic
 //! (enumeration, checks, aggregation, reporting, argument parsing) lives

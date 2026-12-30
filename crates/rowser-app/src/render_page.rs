@@ -1,6 +1,6 @@
 //! Headless real-content render: an HTML file becomes pixels through the
-//! full engine pipeline — parse ([rowse_dom]) -> stylesheet
-//! ([rowse_css]) -> layout ([rowse_layout]) -> display-list glue
+//! full engine pipeline — parse ([rowser_dom]) -> stylesheet
+//! ([rowser_css]) -> layout ([rowser_layout]) -> display-list glue
 //! ([crate::page]) -> CPU rasterizer -> PNG (leg 16, docs/decisions.md
 //! D35; the pipeline itself is shared with the windowed mode via
 //! [crate::content], leg 17/D36). No window, event loop, or display is
@@ -11,7 +11,7 @@
 //! deterministic, so the rendered PNG is machine-independent and can be
 //! byte-compared against a committed reference — the same policy as the
 //! placeholder screenshot gate (D24/D30). Real-face matching through
-//! [`rowse_text::FontSystem`] is a recorded refinement; the viewport is the
+//! [`rowser_text::FontSystem`] is a recorded refinement; the viewport is the
 //! D24 gate canvas (640x360).
 
 use std::fmt;

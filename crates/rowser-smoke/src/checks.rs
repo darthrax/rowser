@@ -15,7 +15,7 @@
 //! paint — wider glyph coverage is a recorded refinement.
 //!
 //! All evaluation is pure: [`evaluate`] reads an already-decoded
-//! [`rowse_image::Image`] and returns human-readable failure messages
+//! [`rowser_image::Image`] and returns human-readable failure messages
 //! (empty = pass); IO and process spawning stay in the binary.
 
 use rowser_image::Image;

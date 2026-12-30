@@ -473,7 +473,7 @@ impl WindowApp {
     /// the event loop only calls this while an editable control is
     /// focused. The edit feeds [`FormState`]; on a **value** change the
     /// page re-layouts with the edited values (box-tree text override +
-    /// [`rowse_layout::layout_tree`]) and re-presents. A caret-only move
+    /// [`rowser_layout::layout_tree`]) and re-presents. A caret-only move
     /// changes no geometry but does change pixels (the caret glyph paints,
     /// leg 33): it re-presents without re-layout. A no-op (nothing moved)
     /// changes nothing (the D42 contract stands for the value). A
