@@ -10,7 +10,9 @@
 //! `removeEventListener`/`dispatchEvent` over per-target listener stores, D57),
 //! then the DOM bridge (`document`/`window` + element/text nodes as event
 //! targets, D58), then hydration (a parsed `rowser-dom` document mirrored
-//! into the realm body under the DOM bridge, D59). `fetch`/XHR ride later
+//! into the realm body under the DOM bridge, D59), then the windowed
+//! click→dispatch wiring (the hydration element map + `dispatch_click` —
+//! the app-side hit resolution, D60). `fetch`/XHR ride later
 //! slices; the engine type never leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
