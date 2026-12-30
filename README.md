@@ -220,6 +220,12 @@ first use; a run without a resolvable profile dir proceeds without storage). `se
 is per-run: same-tab navigations keep the entries, and they never ride the disk. File and
 default pages carry no storage globals (`typeof localStorage === 'undefined'`).
 
+Cookie persistence (D80): pages loaded through `--url` keep persistent cookies (those
+carrying an expiry) across restarts — `$ROUSER_PROFILE_DIR/cookies.txt`, or
+`$HOME/.local/share/rowser/cookies.txt` by default (saved at navigation, form submission,
+and fetch time, and flushed at exit; a run without a resolvable profile dir proceeds
+without persistence). Session cookies (no expiry) are memory-only — the browser shape.
+
 ## Read next
 
 | Document | What it answers |
