@@ -15,7 +15,9 @@
 //! the app-side hit resolution, D60), then event propagation (the
 //! capture/bubble phases over the realm tree — node-scoped stop semantics,
 //! D61), then selector queries (`querySelector`/`querySelectorAll` over the
-//! realm tree — the `rowser-css` selector subset, D62). `fetch`/XHR ride
+//! realm tree — the `rowser-css` selector subset, D62), then the document
+//! event trio (`document` as a first-class event target — document
+//! delegation over the D61 propagation path, D63). `fetch`/XHR ride
 //! later slices; the engine type never leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).

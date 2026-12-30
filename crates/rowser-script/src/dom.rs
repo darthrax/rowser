@@ -2,8 +2,10 @@
 //! (docs/decisions.md D58, leg 50).
 //!
 //! The `document` global (with `body`, `createElement`, `createTextNode`,
-//! and `getElementById`), element and text nodes, and the `window` alias
-//! land atop the D56/D57 binding pattern: safe function-pointer shims (the
+//! `getElementById`, and — since D63 — the `addEventListener`/
+//! `removeEventListener`/`dispatchEvent` trio that makes it a first-class
+//! event target), element and text nodes, and the `window` alias land
+//! atop the D56/D57 binding pattern: safe function-pointer shims (the
 //! workspace denies `unsafe_code`), state riding the node object itself (a
 //! hidden `__rowser_script_dom` property per node — the D57 per-target
 //! listener-store design extends to every element, so elements work as
@@ -446,6 +448,14 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         "querySelectorAll",
         crate::query::query_selector_all_shim,
     );
+    let add_event_listener =
+        native_function(context, "addEventListener", events::add_event_listener_shim);
+    let remove_event_listener = native_function(
+        context,
+        "removeEventListener",
+        events::remove_event_listener_shim,
+    );
+    let dispatch_event = native_function(context, "dispatchEvent", events::dispatch_event_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 9u32, Attribute::all())
@@ -473,6 +483,21 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from("querySelectorAll"),
             query_selector_all,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("addEventListener"),
+            add_event_listener,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("removeEventListener"),
+            remove_event_listener,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("dispatchEvent"),
+            dispatch_event,
             Attribute::all(),
         );
     let document = initializer.build();
@@ -1397,6 +1422,118 @@ mod tests {
                 .expect("valid source evaluates"),
             ScriptValue::String("1,0".to_owned()),
             "the per-target listener store keeps the two elements independent"
+        );
+    }
+
+    #[test]
+    fn should_expose_the_event_trio_on_document_when_installed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "typeof document.addEventListener + ',' + \
+                     typeof document.removeEventListener + ',' + \
+                     typeof document.dispatchEvent"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("function,function,function".to_owned()),
+            "the document carries the same event trio as every element"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_events_when_document_is_the_target() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var got = ''; \
+                     document.addEventListener('x', function (e) { \
+                         got = e.type + ',' + (this === document) + ',' + \
+                             (e.target === document) + ',' + (e.currentTarget === document); \
+                     }); \
+                     document.dispatchEvent(new Event('x')); \
+                     got"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("x,true,true,true".to_owned()),
+            "the document is a full event target — this/target/currentTarget all name it"
+        );
+    }
+
+    #[test]
+    fn should_run_document_delegation_listeners_in_phase_order() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     document.body.appendChild(el); \
+                     var order = ''; \
+                     document.addEventListener('x', function () { order += 'capture,'; }, true); \
+                     document.addEventListener('x', function () { order += 'bubble'; }); \
+                     el.addEventListener('x', function () { order += 'target,'; }); \
+                     el.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("capture,target,bubble".to_owned()),
+            "the document's capture listener runs before the target and its bubble listener after"
+        );
+    }
+
+    #[test]
+    fn should_remove_a_document_listener_when_remove_event_listener_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var n = 0; \
+                     var f = function () { n += 1; }; \
+                     document.addEventListener('x', f); \
+                     document.removeEventListener('x', f); \
+                     document.dispatchEvent(new Event('x')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0".to_owned()),
+            "removeEventListener removes the document registration"
+        );
+    }
+
+    #[test]
+    fn should_keep_document_and_window_listener_stores_separate() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var dn = 0; var wn = 0; \
+                     document.addEventListener('x', function () { dn += 1; }); \
+                     window.addEventListener('x', function () { wn += 1; }); \
+                     var el = document.createElement('div'); \
+                     document.body.appendChild(el); \
+                     el.dispatchEvent(new Event('x', { bubbles: true })); \
+                     dn + ',' + wn"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,1".to_owned()),
+            "the document and the window are separate targets on one propagation path"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_document_listener_callback_is_not_callable() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.addEventListener('x', 42);")
+            .expect_err("a non-callable callback fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("addEventListener"),
+            "the failure names the binding, got {error:?}"
         );
     }
 }
