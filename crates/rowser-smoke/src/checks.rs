@@ -301,6 +301,54 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   322, 76)) with the mapped-glyph name ink at y 23, an 80x8
 ///   #ffc107 stars band at (23, 47), and a white unmapped body line
 ///   at y 61.
+///
+/// Batch 8 (leg 36) media and utility shapes — the same discipline
+/// (measure before derive, unmapped text inside painted regions, every
+/// candidate region pre-verified pixel-exact by the Check-semantics
+/// verification script before encoding: 53/53 in one cycle). New
+/// measurement notes join the record: the empty fixed-size band
+/// convention generalizes to %-width skeleton bands (60/40/80% of 640 =
+/// 384/256/512 — loading-skeleton); the border-box rule repeats on two
+/// new rings (keycap 32+8+2 = 42 wide, toast 280+16+2 = 298 wide);
+/// the AA-fringe lesson repeats on three new band colors (avatar's
+/// #7986cb, badge's #607d8b, toast's #eceff1 — the fringe shares the
+/// band color, so pinned Rects stay clear of ink lines); a nested
+/// fixed band paints at the parent margin offset (video-player's play
+/// band at (86, 86) = player (12, 12) + 74 margin); an auto-width
+/// padded block fills the full canvas width (code-diff's 640-wide
+/// bands); the stacked-block gap rule repeats (badge gaps 8 = mb 4 +
+/// mt 4; skeleton and toast gaps 12 = mb 6 + mt 6).
+///
+/// - `video-player`: the #212121 player band (320x180 at (12, 12))
+///   split by the 32x32 #fafafa play band at (86, 86) into two Rects,
+///   then the mapped-glyph title ink at y 212 (gap = player mb 12 +
+///   title mt 8).
+/// - `image-gallery`: the mapped-glyph h1 ink over two 120x80 #90a4ae
+///   photo bands at (8, 24/148), bracketed by white caption gaps (the
+///   unmapped caption text paints nothing).
+/// - `avatar-list`: two 24x24 #7986cb avatar bands at (4, 20/76)
+///   carrying mapped-glyph ink over the band (core Pixel at (7, 21);
+///   the Ink region x 4-11; the band Rect right of the ink at x 12-27),
+///   separated by the white name gap.
+/// - `kbd-shortcuts`: two keycap border boxes (42x26 at (4, 20/78) —
+///   32 px content + 8 px padding + 2 px border) with the #9e9e9e ring
+///   pinned by side Pixels and the uniform #fafafa interior (the
+///   unmapped key text keeps it clean), over the white desc gap.
+/// - `badge-row`: badge 1 #607d8b (72x20 at (4, 20)) with the mapped
+///   "ABC" ink (Rect right of the ink at x 29-75; core Pixel at
+///   (7, 21)), then the .hot/.new source-order overrides as uniform
+///   bands (#e53935 at y 48, #43a047 at y 76 — unmapped text).
+/// - `loading-skeleton`: three #eeeeee bands at 60/40/80% of 640 =
+///   384/256/512 px at x 6, y 22/50/78, height 16, over the mapped
+///   h1 ink and white gaps.
+/// - `code-diff`: full-width (640) 24 px rows — add #e8f5e9 at y 40/88,
+///   del #ffebee at y 64 — over the white ctx-line gap (unmapped code,
+///   no background) and the mapped h1 ink.
+/// - `notification-stack`: two toast border boxes (298x54 at (6,
+///   22/88) — 280 px content + 16 px padding + 2 px border) with the
+///   #b0bec5 ring pinned by side Pixels; toast 1's #eceff1 interior
+///   split around the title ink (Ink at (15, 31); core Pixel at
+///   (18, 32)); toast 2's interior fully uniform (unmapped).
 #[must_use]
 pub fn checks_for(id: &str) -> &'static [Check] {
     match id {
@@ -3176,6 +3224,358 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 rgb: WHITE,
             }, // body line: unmapped text paints nothing
         ],
+        "video-player" => &[
+            Check::Rect {
+                x: 12,
+                y: 12,
+                width: 320,
+                height: 74,
+                rgb: [33, 33, 33],
+            }, // player band above the play button
+            Check::Rect {
+                x: 86,
+                y: 86,
+                width: 32,
+                height: 32,
+                rgb: [250, 250, 250],
+            }, // play band: nested fixed band at the parent margin offset
+            Check::Rect {
+                x: 12,
+                y: 118,
+                width: 320,
+                height: 74,
+                rgb: [33, 33, 33],
+            }, // player band below the play button
+            Check::Ink {
+                x: 0,
+                y: 212,
+                width: 25,
+                height: 12,
+            }, // title ABC ink (gap = player mb 12 + title mt 8)
+            Check::Rect {
+                x: 0,
+                y: 192,
+                width: 640,
+                height: 20,
+                rgb: [255, 255, 255],
+            }, // white gap between player and title
+        ],
+        "image-gallery" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 8,
+                y: 24,
+                width: 120,
+                height: 80,
+                rgb: [144, 164, 174],
+            }, // photo 1 band
+            Check::Rect {
+                x: 0,
+                y: 104,
+                width: 640,
+                height: 44,
+                rgb: [255, 255, 255],
+            }, // caption 1 gap: unmapped text paints nothing
+            Check::Rect {
+                x: 8,
+                y: 148,
+                width: 120,
+                height: 80,
+                rgb: [144, 164, 174],
+            }, // photo 2 band
+            Check::Rect {
+                x: 0,
+                y: 228,
+                width: 640,
+                height: 40,
+                rgb: [255, 255, 255],
+            }, // caption 2 gap
+        ],
+        "avatar-list" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Ink {
+                x: 4,
+                y: 20,
+                width: 8,
+                height: 12,
+            }, // glyph 1 ink over the band
+            Check::Rect {
+                x: 12,
+                y: 20,
+                width: 16,
+                height: 24,
+                rgb: [121, 134, 203],
+            }, // band 1 right of the glyph ink
+            Check::Pixel {
+                x: 7,
+                y: 21,
+                rgb: [0, 0, 0],
+            }, // glyph core over the band
+            Check::Rect {
+                x: 0,
+                y: 44,
+                width: 640,
+                height: 32,
+                rgb: [255, 255, 255],
+            }, // name gap: unmapped text
+            Check::Ink {
+                x: 4,
+                y: 76,
+                width: 8,
+                height: 12,
+            }, // glyph 2 ink over the band
+            Check::Rect {
+                x: 12,
+                y: 76,
+                width: 16,
+                height: 24,
+                rgb: [121, 134, 203],
+            }, // band 2 right of the glyph ink
+        ],
+        "kbd-shortcuts" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Pixel {
+                x: 4,
+                y: 20,
+                rgb: [158, 158, 158],
+            }, // keycap 1 top border
+            Check::Pixel {
+                x: 4,
+                y: 30,
+                rgb: [158, 158, 158],
+            }, // keycap 1 left border
+            Check::Pixel {
+                x: 45,
+                y: 30,
+                rgb: [158, 158, 158],
+            }, // keycap 1 right border
+            Check::Rect {
+                x: 5,
+                y: 21,
+                width: 40,
+                height: 24,
+                rgb: [250, 250, 250],
+            }, // keycap 1 interior: unmapped key text keeps it uniform
+            Check::Pixel {
+                x: 20,
+                y: 45,
+                rgb: [158, 158, 158],
+            }, // keycap 1 bottom border
+            Check::Rect {
+                x: 0,
+                y: 46,
+                width: 640,
+                height: 32,
+                rgb: [255, 255, 255],
+            }, // desc gap: unmapped text
+            Check::Rect {
+                x: 5,
+                y: 79,
+                width: 40,
+                height: 24,
+                rgb: [250, 250, 250],
+            }, // keycap 2 interior
+        ],
+        "badge-row" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 29,
+                y: 20,
+                width: 47,
+                height: 20,
+                rgb: [96, 125, 139],
+            }, // badge 1 right of the mapped ink
+            Check::Pixel {
+                x: 7,
+                y: 21,
+                rgb: [0, 0, 0],
+            }, // badge 1 glyph core over the band
+            Check::Rect {
+                x: 4,
+                y: 48,
+                width: 72,
+                height: 20,
+                rgb: [229, 57, 53],
+            }, // badge 2 (.hot override, source order)
+            Check::Rect {
+                x: 4,
+                y: 76,
+                width: 72,
+                height: 20,
+                rgb: [67, 160, 71],
+            }, // badge 3 (.new override)
+        ],
+        "loading-skeleton" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 6,
+                y: 22,
+                width: 384,
+                height: 16,
+                rgb: [238, 238, 238],
+            }, // 60% band: 384 of 640
+            Check::Rect {
+                x: 6,
+                y: 50,
+                width: 256,
+                height: 16,
+                rgb: [238, 238, 238],
+            }, // 40% band: 256 of 640
+            Check::Rect {
+                x: 6,
+                y: 78,
+                width: 512,
+                height: 16,
+                rgb: [238, 238, 238],
+            }, // 80% band: 512 of 640
+            Check::Rect {
+                x: 0,
+                y: 38,
+                width: 640,
+                height: 12,
+                rgb: [255, 255, 255],
+            }, // gap 1-2: mb 6 + mt 6
+            Check::Rect {
+                x: 0,
+                y: 94,
+                width: 640,
+                height: 20,
+                rgb: [255, 255, 255],
+            }, // below band 3
+        ],
+        "code-diff" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Rect {
+                x: 0,
+                y: 12,
+                width: 640,
+                height: 28,
+                rgb: [255, 255, 255],
+            }, // ctx line gap: unmapped code, no background
+            Check::Rect {
+                x: 0,
+                y: 40,
+                width: 640,
+                height: 24,
+                rgb: [232, 245, 233],
+            }, // add band 1: auto width fills the canvas
+            Check::Rect {
+                x: 0,
+                y: 64,
+                width: 640,
+                height: 24,
+                rgb: [255, 235, 238],
+            }, // del band
+            Check::Rect {
+                x: 0,
+                y: 88,
+                width: 640,
+                height: 24,
+                rgb: [232, 245, 233],
+            }, // add band 2
+            Check::Rect {
+                x: 0,
+                y: 112,
+                width: 640,
+                height: 20,
+                rgb: [255, 255, 255],
+            }, // below the diff
+        ],
+        "notification-stack" => &[
+            Check::Ink {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 12,
+            }, // h1 ABC ink
+            Check::Pixel {
+                x: 6,
+                y: 22,
+                rgb: [176, 190, 197],
+            }, // toast 1 top border
+            Check::Ink {
+                x: 15,
+                y: 31,
+                width: 25,
+                height: 12,
+            }, // title ABC ink over the interior
+            Check::Rect {
+                x: 7,
+                y: 23,
+                width: 296,
+                height: 8,
+                rgb: [236, 239, 241],
+            }, // interior above the title ink
+            Check::Rect {
+                x: 7,
+                y: 43,
+                width: 296,
+                height: 32,
+                rgb: [236, 239, 241],
+            }, // interior below the title ink
+            Check::Pixel {
+                x: 18,
+                y: 32,
+                rgb: [0, 0, 0],
+            }, // title glyph core over the interior
+            Check::Pixel {
+                x: 6,
+                y: 50,
+                rgb: [176, 190, 197],
+            }, // toast 1 left border
+            Check::Pixel {
+                x: 303,
+                y: 50,
+                rgb: [176, 190, 197],
+            }, // toast 1 right border
+            Check::Pixel {
+                x: 100,
+                y: 75,
+                rgb: [176, 190, 197],
+            }, // toast 1 bottom border
+            Check::Rect {
+                x: 7,
+                y: 89,
+                width: 296,
+                height: 52,
+                rgb: [236, 239, 241],
+            }, // toast 2 interior: fully unmapped, uniform
+            Check::Pixel {
+                x: 100,
+                y: 141,
+                rgb: [176, 190, 197],
+            }, // toast 2 bottom border
+        ],
         _ => &[],
     }
 }
@@ -3564,6 +3964,8 @@ mod tests {
         for id in [
             "address-block",
             "article",
+            "avatar-list",
+            "badge-row",
             "banner",
             "basic",
             "blog-index",
@@ -3574,6 +3976,7 @@ mod tests {
             "cart-summary",
             "chat-thread",
             "code-block",
+            "code-diff",
             "comment-form",
             "contact-block",
             "cookie-banner",
@@ -3593,15 +3996,19 @@ mod tests {
             "hero-badge",
             "hgroup-header",
             "image",
+            "image-gallery",
+            "kbd-shortcuts",
             "layout-flex",
             "links",
             "list-group",
             "lists",
+            "loading-skeleton",
             "login-form",
             "nav-menu",
             "nested",
             "newsletter-form",
             "notice",
+            "notification-stack",
             "order-confirmed",
             "ordered-steps",
             "pagination",
@@ -3628,6 +4035,7 @@ mod tests {
             "text-rtl",
             "timeline",
             "typography",
+            "video-player",
         ] {
             assert!(
                 !checks_for(id).is_empty(),
