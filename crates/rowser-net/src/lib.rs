@@ -25,6 +25,10 @@
 //!   read-until-close).
 //! - [`client`]: the transport client — the [`Connector`] seam, the
 //!   redirect policy, and the cookie-jar integration.
+//! - [`policy`]: the cross-origin policy primitives (leg 73, D81) — the
+//!   origin tuple comparison, the mixed-content gate, the simple-request
+//!   classification, and the CORS response gate the fetch/XHR drain
+//!   rides before and after the wire.
 //! - [`socket`]: the socket connector — [`SocketConnector`], the real
 //!   TCP/TLS transport over the seam (D67), plus [`bundled_roots`], the
 //!   production trust-anchor set (the roots-source decision, D69).
@@ -40,8 +44,9 @@
 //! no post-quantum key exchange (the ring provider; aws-lc-rs recorded),
 //! host-only vs domain cookies ride the set-time origin host, `SameSite` is
 //! stored but not enforced, and the `Expires` parser covers the RFC 1123
-//! subset. See docs/decisions.md D65 (policy core), D66 (transport), and
-//! D67 (socket connector) for the full recorded-refinement lists.
+//! subset. See docs/decisions.md D65 (policy core), D66 (transport),
+//! D67 (socket connector), and D81 (cross-origin policy) for the full
+//! recorded-refinement lists.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 3).
 
@@ -49,6 +54,7 @@ mod client;
 mod cookies;
 mod http1;
 mod message;
+mod policy;
 mod socket;
 mod url;
 
@@ -56,5 +62,8 @@ pub use client::{Client, Connector};
 pub use cookies::{Cookie, CookieError, CookieFileError, CookieJar, SameSite, parse_set_cookie};
 pub use http1::{ResponseHead, decode_chunked, frame_body, parse_response_head, serialize_request};
 pub use message::{Method, NetError, Request, Response};
+pub use policy::{
+    CorsBlock, cors_response_check, is_mixed_content, is_simple_request, same_origin,
+};
 pub use socket::{SocketConnector, bundled_roots};
 pub use url::{Url, UrlError};

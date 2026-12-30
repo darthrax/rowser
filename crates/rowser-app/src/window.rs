@@ -91,7 +91,10 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
-use rowser_net::{CookieJar, Method, Request, SocketConnector, Url, bundled_roots};
+use rowser_net::{
+    CookieJar, Method, Request, SocketConnector, Url, bundled_roots, cors_response_check,
+    is_mixed_content, is_simple_request,
+};
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
     FetchOutcome, JsEngine, PendingFetch, ScriptError, StorageWriteKind, StorageWriteOp,
@@ -334,7 +337,8 @@ impl WindowApp {
     /// One windowed fetch-drain pass (leg 67, D75; the D76 XHR entries
     /// ride the same queue — one snapshot drains both shapes): ride each
     /// queued request through the navigation surface's client (the cookie
-    /// jar and redirect policy ride unchanged — D65/D66), and settle every
+    /// jar and redirect policy ride unchanged — D65/D66), under the D81
+    /// cross-origin policy ([`Self::ride_pending_fetch`]), and settle every
     /// request — fetch promises resolve/reject (D75), XHR instances settle
     /// over the realm-side handlers (D76).
     ///
@@ -366,24 +370,7 @@ impl WindowApp {
         // same clock for navigations).
         let now_ms = wall_now_ms();
         for fetch in pending {
-            let outcome = match build_fetch_request(&fetch) {
-                Ok(request) => match self.navigation.as_mut() {
-                    None => FetchOutcome::NetworkError {
-                        message: "the window has no fetch client for this page".to_owned(),
-                    },
-                    Some(navigation) => match navigation.client_mut().fetch(&request, now_ms) {
-                        Ok(response) => FetchOutcome::Response {
-                            status: response.status,
-                            url: response.url.to_string(),
-                            body: response.body,
-                        },
-                        Err(err) => FetchOutcome::NetworkError {
-                            message: err.to_string(),
-                        },
-                    },
-                },
-                Err(message) => FetchOutcome::NetworkError { message },
-            };
+            let outcome = self.ride_pending_fetch(&fetch, now_ms);
             let Some(script) = self.script.as_mut() else {
                 return;
             };
@@ -398,6 +385,96 @@ impl WindowApp {
         // stores them per hop); the revision gate keeps an unchanged jar
         // off the file — the tick must not rewrite it per pass.
         self.persist_cookies();
+    }
+
+    /// Rides one queued fetch through the net stack under the D81
+    /// cross-origin policy (leg 73): the URL parses (a parse failure
+    /// settles the fetch as a network error — the D75 posture), the page
+    /// policy gates it before the wire (the mixed-content block; the
+    /// non-simple cross-origin fail-closed — the preflight class has no
+    /// v0 implementation), the Origin header rides the cross-origin
+    /// request, and the CORS response gate decides visibility after it.
+    ///
+    /// The page policy keys off [`WindowApp::base_url`]: a page without a
+    /// base URL (or an opaque-scheme one) carries no comparable origin —
+    /// the request rides ungated (the D68 recorded shape; the production
+    /// URL entry always tracks a base URL). The credentialed shape keys
+    /// off the cookie jar — a request the jar would attach cookies to is
+    /// credentialed (the v0 posture; the fetch-init `credentials` mode is
+    /// a recorded refinement).
+    fn ride_pending_fetch(&mut self, fetch: &PendingFetch, now_ms: u64) -> FetchOutcome {
+        let url = match Url::parse(&fetch.url) {
+            Ok(url) => url,
+            Err(err) => {
+                return FetchOutcome::NetworkError {
+                    message: err.to_string(),
+                };
+            }
+        };
+        let Some(navigation) = self.navigation.as_mut() else {
+            return FetchOutcome::NetworkError {
+                message: "the window has no fetch client for this page".to_owned(),
+            };
+        };
+        // D81: the mixed-content gate (the N3 shape) — an https page
+        // loading an http resource fails closed before the wire.
+        if let Some(page) = self.base_url.as_ref()
+            && is_mixed_content(page, &url)
+        {
+            return FetchOutcome::NetworkError {
+                message: format!(
+                    "mixed content blocked: the page at {page} cannot load the http resource {url}"
+                ),
+            };
+        }
+        // D81: the origin comparison — same-origin rides ungated; a
+        // cross-origin simple request rides with the Origin header and the
+        // response gate; a non-simple cross-origin request fail-closes
+        // (the preflight class is recorded, not implemented).
+        let page_origin = self.base_url.as_ref().and_then(Url::origin);
+        let cross_origin = page_origin
+            .as_deref()
+            .zip(url.origin().as_deref())
+            .is_some_and(|(page_origin, request_origin)| page_origin != request_origin);
+        let mut request = build_fetch_request(fetch, &url);
+        let mut gate_origin: Option<String> = None;
+        let mut credentialed = false;
+        if cross_origin {
+            if !is_simple_request(&request.method, &request.headers) {
+                return FetchOutcome::NetworkError {
+                    message: format!(
+                        "cross-origin {} requires a CORS preflight, which v0 does not implement",
+                        request.method
+                    ),
+                };
+            }
+            gate_origin = page_origin;
+            credentialed = navigation.jar().header(&url, now_ms).is_some();
+            if let Some(origin) = gate_origin.as_deref() {
+                request.set_header("Origin", origin.to_owned());
+            }
+        }
+        match navigation.client_mut().fetch(&request, now_ms) {
+            Ok(response) => {
+                // D81: the CORS response gate — a cross-origin response is
+                // visible to script only when the headers admit the page.
+                if let Some(page_origin) = gate_origin.as_deref()
+                    && let Err(block) = cors_response_check(page_origin, &response, credentialed)
+                {
+                    return FetchOutcome::NetworkError {
+                        message: block.to_string(),
+                    };
+                }
+                FetchOutcome::Response {
+                    status: response.status,
+                    url: response.url.to_string(),
+                    body: response.body,
+                }
+            }
+            Err(err) => FetchOutcome::NetworkError {
+                message: err.to_string(),
+            },
+        }
     }
 
     /// One windowed storage drain pass (leg 71, D79): the tick takes the
@@ -1880,19 +1957,19 @@ fn build_script_surface(
     Ok((script, bound_origin))
 }
 
-/// Builds the net request for one queued fetch (leg 67, D75): the URL
-/// parses (a parse failure settles the fetch as a network error — the
-/// realm's gate admits the `http(s)` prefix shape; the net stack owns the
-/// full parse), the method token maps onto the net stack's method model,
-/// and the string body rides the request.
-fn build_fetch_request(fetch: &PendingFetch) -> Result<Request, String> {
-    let url = Url::parse(&fetch.url).map_err(|err| err.to_string())?;
-    Ok(Request {
+/// Builds the net request for one queued fetch (leg 67, D75; leg 73, D81
+/// moved the URL parse to the policy pass — the caller hands the parsed
+/// URL in): the method token maps onto the net stack's method model, and
+/// the string body rides the request. The realm-side request carries no
+/// headers (the init dict admits method + body only — D75); the drain
+/// adds the `Origin` header for the cross-origin shape.
+fn build_fetch_request(fetch: &PendingFetch, url: &Url) -> Request {
+    Request {
         method: fetch_method(&fetch.method),
-        url,
+        url: url.clone(),
         headers: Vec::new(),
         body: fetch.body.clone(),
-    })
+    }
 }
 
 /// Maps the fetch method token onto the net stack's method model (leg 67,
@@ -2910,6 +2987,328 @@ mod tests {
         assert!(app.script.is_some(), "the window survived the error");
     }
 
+    // --- The cross-origin policy over the same drain (leg 73, D81) ------------
+    //
+    // The D75/D76 drain gates every queued request through the D81 policy
+    // primitives before the wire (the mixed-content block, the
+    // non-simple fail-closed) and the CORS response gate after it; the
+    // fetch promise and the XHR handlers settle over the same outcomes —
+    // the queue and drain machinery stay generic, the policy is the new
+    // work.
+
+    #[test]
+    fn should_ride_a_same_origin_fetch_ungated() {
+        // The page origin and the request origin match: no Origin header,
+        // no response gate — the D75 shape rides unchanged (the v0
+        // same-origin posture; the Origin header on same-origin requests
+        // is a recorded refinement).
+        let (mock, captured) = NavMock::new(&[("http://nav.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/page.html").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].5, None,
+            "a same-origin request carries no Origin header"
+        );
+    }
+
+    #[test]
+    fn should_admit_a_cross_origin_fetch_with_a_matching_allow_origin() {
+        // The cross-origin simple GET rides with the Origin header, and
+        // the response's Access-Control-Allow-Origin matches the page
+        // origin: the promise resolves.
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/api",
+            headered_response(
+                "API-OK",
+                &[("Access-Control-Allow-Origin", "http://nav.test")],
+            ),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].5.as_deref(),
+            Some("http://nav.test"),
+            "the page origin rides the Origin header"
+        );
+    }
+
+    #[test]
+    fn should_gate_a_cross_origin_fetch_without_allow_origin() {
+        // The simple cross-origin GET rides the wire, but the response
+        // lacks Access-Control-Allow-Origin: the promise rejects with the
+        // rendered gate reason (the D75 network-error shape) and the
+        // window survives.
+        let (mock, captured) = NavMock::new(&[("http://api.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function () { \
+             window.__resolved = 1; }, function (error) { \
+             window.__rejected = error.message; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        let message = match realm_flag(&mut app, "__rejected") {
+            rowser_script::ScriptValue::String(message) => message,
+            other => panic!("the fetch must reject, got {other:?}"),
+        };
+        assert!(
+            message.contains("Access-Control-Allow-Origin"),
+            "the rejection names the missing header: {message}"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the simple GET rode the wire");
+        assert!(app.script.is_some(), "the window survived the gate");
+    }
+
+    #[test]
+    fn should_admit_a_wildcard_allow_origin_without_credentials() {
+        // `*` admits a non-credentialed cross-origin response (the jar
+        // carries no cookie for the target host).
+        let (mock, _captured) = NavMock::new_raw(&[(
+            "http://api.test/api",
+            headered_response("API-OK", &[("Access-Control-Allow-Origin", "*")]),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+    }
+
+    #[test]
+    fn should_block_a_wildcard_allow_origin_once_cookies_ride() {
+        // The credentialed shape (the v0 drain keys it off the jar — a
+        // request the jar would attach cookies to): the first pass's
+        // Set-Cookie lands for the target host, and the second pass's
+        // `*` response is now blocked (an explicit origin would be
+        // required).
+        let (mock, captured) = NavMock::new_raw(&[
+            (
+                "http://api.test/seed",
+                headered_response(
+                    "SEED",
+                    &[
+                        ("Access-Control-Allow-Origin", "*"),
+                        ("Set-Cookie", "sess=1"),
+                    ],
+                ),
+            ),
+            (
+                "http://api.test/data",
+                headered_response("DATA", &[("Access-Control-Allow-Origin", "*")]),
+            ),
+        ]);
+        let mut app = app_navigating(
+            "<body><script> \
+             fetch('http://api.test/seed').then(function (r) { window.__seed = r.status; }); \
+             fetch('http://api.test/data').then(function () { \
+                 window.__data_resolved = 1; }, function (error) { \
+                 window.__data_err = error.message; }); \
+             </script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__seed"),
+            rowser_script::ScriptValue::Number(200.0),
+            "the non-credentialed first pass rode"
+        );
+        let message = match realm_flag(&mut app, "__data_err") {
+            rowser_script::ScriptValue::String(message) => message,
+            other => panic!("the credentialed second pass must block, got {other:?}"),
+        };
+        assert!(
+            message.contains("credentials"),
+            "the rejection names the credential shape: {message}"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 2, "both passes rode the wire");
+    }
+
+    #[test]
+    fn should_admit_a_credentialed_cross_origin_fetch_with_permissions() {
+        // The credentialed shape with an explicit origin + the
+        // Access-Control-Allow-Credentials permission: the response is
+        // visible (the seed pass puts the cookie in the jar first).
+        let (mock, _captured) = NavMock::new_raw(&[
+            (
+                "http://api.test/seed",
+                headered_response(
+                    "SEED",
+                    &[
+                        ("Access-Control-Allow-Origin", "*"),
+                        ("Set-Cookie", "sess=1"),
+                    ],
+                ),
+            ),
+            (
+                "http://api.test/data",
+                headered_response(
+                    "DATA",
+                    &[
+                        ("Access-Control-Allow-Origin", "http://nav.test"),
+                        ("Access-Control-Allow-Credentials", "true"),
+                    ],
+                ),
+            ),
+        ]);
+        let mut app = app_navigating(
+            "<body><script> \
+             fetch('http://api.test/seed'); \
+             fetch('http://api.test/data').then(function (r) { \
+                 window.__status = r.status; }); \
+             </script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+    }
+
+    #[test]
+    fn should_block_mixed_content_before_the_wire() {
+        // The N3 shape: an https page loading an http resource is blocked
+        // before the wire — the mock records no request (the D26
+        // fail-closed posture; the rejection message names the class).
+        let (mock, captured) = NavMock::new(&[("http://api.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function () { \
+             window.__resolved = 1; }, function (error) { \
+             window.__rejected = error.message; });</script></body>",
+            mock,
+            Some(Url::parse("https://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        let message = match realm_flag(&mut app, "__rejected") {
+            rowser_script::ScriptValue::String(message) => message,
+            other => panic!("the mixed-content fetch must reject, got {other:?}"),
+        };
+        assert!(
+            message.contains("mixed content"),
+            "the rejection names the mixed-content class: {message}"
+        );
+        let requests = recorded(&captured);
+        assert!(requests.is_empty(), "the mixed-content request never rode");
+        assert!(app.script.is_some(), "the window survived the block");
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_non_simple_cross_origin_request() {
+        // The preflight class: a cross-origin PUT is non-simple — v0 has
+        // no preflight, so the request fail-closes before the wire (the
+        // recorded refinement; sending it without the preflight would be
+        // the side-effect shape the preflight exists to gate).
+        let (mock, captured) = NavMock::new(&[("http://api.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api', { method: 'PUT' \
+             }).then(function () { \
+                 window.__resolved = 1; }, function (error) { \
+                 window.__rejected = error.message; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        let message = match realm_flag(&mut app, "__rejected") {
+            rowser_script::ScriptValue::String(message) => message,
+            other => panic!("the non-simple fetch must reject, got {other:?}"),
+        };
+        assert!(
+            message.contains("preflight"),
+            "the rejection names the preflight class: {message}"
+        );
+        let requests = recorded(&captured);
+        assert!(requests.is_empty(), "the non-simple request never rode");
+    }
+
+    #[test]
+    fn should_ride_a_cross_origin_post_as_a_simple_request() {
+        // POST is in the simple set: the cross-origin POST rides with the
+        // Origin header and the matching ACAO admits the response.
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/search",
+            headered_response("R", &[("Access-Control-Allow-Origin", "http://nav.test")]),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/search', { method: 'POST', \
+             body: 'q=1' }).then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].2, "POST", "the method rides");
+        assert_eq!(requests[0].3, b"q=1".to_vec(), "the body rides");
+        assert_eq!(requests[0].5.as_deref(), Some("http://nav.test"));
+    }
+
+    #[test]
+    fn should_fire_onerror_for_a_gated_cross_origin_xhr() {
+        // The XHR shape of the same gate: the blocked response settles as
+        // a network error — DONE with the status at 0 and `onerror` fired
+        // (the D76 settle shape; the window survives).
+        let (mock, _captured) = NavMock::new(&[("http://api.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>var x = new XMLHttpRequest(); \
+             x.open('GET', 'http://api.test/api'); \
+             x.onerror = function () { \
+                 window.__rs = x.readyState; \
+                 window.__status = x.status; \
+             }; \
+             x.send();</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__rs"),
+            rowser_script::ScriptValue::Number(4.0)
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(0.0),
+            "the gated response leaves the status at 0"
+        );
+        assert!(app.script.is_some(), "the window survived the gate");
+    }
+
     // --- Keyboard button activation (leg 56, D64) -----------------------------
     //
     // Enter/Space on a focused `<button>` dispatch its `click` through the
@@ -3710,9 +4109,17 @@ mod tests {
     // --- Link navigation (leg 60, D68) ---------------------------------------
 
     /// One recorded request's facts: `(url, Cookie header, method, body,
-    /// Content-Type header)` — leg 63 (D71) extended the D68 pair with
-    /// the request shape the form-submission tests read.
-    type NavRequestFacts = (String, Option<String>, String, Vec<u8>, Option<String>);
+    /// Content-Type header, Origin header)` — leg 63 (D71) extended the
+    /// D68 pair with the request shape the form-submission tests read;
+    /// leg 73 (D81) added the Origin header the cross-origin policy rides.
+    type NavRequestFacts = (
+        String,
+        Option<String>,
+        String,
+        Vec<u8>,
+        Option<String>,
+        Option<String>,
+    );
 
     /// The navigation mock's shared request recorder: request facts in
     /// request order. The handle lives outside the mock so a test reads
@@ -3770,10 +4177,11 @@ mod tests {
             let method = request.method.to_string();
             let body = request.body.clone();
             let content_type = request.header("content-type").map(str::to_string);
+            let origin = request.header("origin").map(str::to_string);
             self.captured
                 .lock()
                 .expect("the recorder mutex is not poisoned")
-                .push((url.clone(), cookie, method, body, content_type));
+                .push((url.clone(), cookie, method, body, content_type, origin));
             self.responses.get(&url).cloned().ok_or_else(|| {
                 rowser_net::NetError::Connector(format!("no canned response for {url}"))
             })
@@ -3787,6 +4195,19 @@ mod tests {
             body.len()
         )
         .into_bytes()
+    }
+
+    /// Builds a 200 response carrying the given header pairs (the
+    /// cross-origin policy test shape — D81: the ACAO/ACAC/Set-Cookie
+    /// headers ride the raw bytes; the `cookie_response` sibling carries
+    /// Set-Cookie only).
+    fn headered_response(body: &str, headers: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for (name, value) in headers {
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        out
     }
 
     /// Builds a windowed app over `html` with a navigation surface injected
