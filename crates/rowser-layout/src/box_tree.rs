@@ -105,6 +105,11 @@ pub struct InlineRun {
 pub struct RunIdentity {
     /// The element's tag name (ASCII-lowercased by the parser).
     pub tag: String,
+    /// The source element's stable document-order id (D60): the identity
+    /// token the app maps a window hit onto the hydrated realm element
+    /// through — the id the parser assigned at start-tag time and the
+    /// hydration element map recorded.
+    pub index: usize,
     /// The link target of an `<a href>` run (None for other tags, and for
     /// an anchor without `href`).
     pub href: Option<String>,
@@ -307,6 +312,7 @@ fn identity_for(element: &Element) -> RunIdentity {
     };
     RunIdentity {
         tag: element.name.clone(),
+        index: element.id,
         href: if element.name == "a" {
             element.attribute("href").map(str::to_owned)
         } else {
@@ -691,6 +697,7 @@ mod tests {
             segments[0].runs[1].identity,
             Some(RunIdentity {
                 tag: "span".to_owned(),
+                index: 2,
                 href: None,
                 input_type: None,
                 name: None,
@@ -736,6 +743,7 @@ mod tests {
             identities[0],
             Some(&RunIdentity {
                 tag: "a".to_owned(),
+                index: 1,
                 href: Some("basic.html".to_owned()),
                 input_type: None,
                 name: None,
@@ -748,6 +756,7 @@ mod tests {
             identities[1],
             Some(&RunIdentity {
                 tag: "a".to_owned(),
+                index: 2,
                 href: None,
                 input_type: None,
                 name: None,
@@ -761,6 +770,7 @@ mod tests {
             identities[2],
             Some(&RunIdentity {
                 tag: "a".to_owned(),
+                index: 3,
                 href: Some("#top".to_owned()),
                 input_type: None,
                 name: None,
@@ -799,6 +809,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "span".to_owned(),
+                index: 3,
                 href: None,
                 input_type: None,
                 name: None,
@@ -806,6 +817,46 @@ mod tests {
                 options: Vec::new(),
                 selected: None,
             })
+        );
+    }
+
+    #[test]
+    fn should_carry_the_source_element_index_in_the_identity() {
+        // D60 seam: the run identity carries the source element's stable
+        // id — the app maps a window hit onto the hydrated realm element
+        // through it. Ids are start-tag order (D60): body 0, div 1,
+        // span 2, button 3.
+        let document = parse("<body><div><span>s</span></div><button id=\"b\">B</button></body>");
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        // The source elements, located structurally in the parsed tree.
+        let body = document.children[0].as_element().expect("body");
+        let div_el = body.children[0].as_element().expect("div");
+        let span_el = div_el.children[0].as_element().expect("span");
+        let button_el = body.children[1].as_element().expect("button");
+        assert_eq!(
+            (body.id, div_el.id, span_el.id, button_el.id),
+            (0, 1, 2, 3),
+            "the fixture's ids follow start-tag order"
+        );
+        // The inline run carries its source element's id.
+        let div = first_block(&root);
+        let span_run = &block_inline(div)[0].runs[0];
+        assert_eq!(
+            span_run.identity.as_ref().map(|identity| identity.index),
+            Some(span_el.id),
+            "the inline run carries its source element's id"
+        );
+        // The control's run rides the body's inline group (D41) — the
+        // second child after the div block — and carries the control's id.
+        let BoxChild::Inline(button_segments) = &root.children[1] else {
+            panic!("expected the button's inline group after the div block");
+        };
+        let button_run = &button_segments[0].runs[0];
+        assert_eq!(
+            button_run.identity.as_ref().map(|identity| identity.index),
+            Some(button_el.id),
+            "the control run carries its source element's id"
         );
     }
 
@@ -983,6 +1034,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "foo".to_owned(),
+                index: 2,
                 href: None,
                 input_type: None,
                 name: None,
@@ -1016,6 +1068,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
+                index: 1,
                 href: None,
                 input_type: Some("text".to_owned()),
                 name: None,
@@ -1037,6 +1090,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
+                index: 1,
                 href: None,
                 input_type: Some("checkbox".to_owned()),
                 name: None,
@@ -1062,6 +1116,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
+                index: 1,
                 href: None,
                 input_type: Some("checkbox".to_owned()),
                 name: Some("notify".to_owned()),
@@ -1078,6 +1133,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
+                index: 1,
                 href: None,
                 input_type: Some("radio".to_owned()),
                 name: Some("plan".to_owned()),
@@ -1095,6 +1151,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
+                index: 1,
                 href: None,
                 input_type: Some("text".to_owned()),
                 name: Some("q".to_owned()),
@@ -1111,6 +1168,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "span".to_owned(),
+                index: 1,
                 href: None,
                 input_type: None,
                 name: None,
@@ -1148,6 +1206,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "select".to_owned(),
+                index: 1,
                 href: None,
                 input_type: None,
                 name: None,
@@ -1259,6 +1318,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "textarea".to_owned(),
+                index: 1,
                 href: None,
                 input_type: None,
                 name: None,
@@ -1278,6 +1338,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "button".to_owned(),
+                index: 1,
                 href: None,
                 input_type: None,
                 name: None,
@@ -1308,6 +1369,7 @@ mod tests {
             runs[0].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
+                index: 2,
                 href: None,
                 input_type: Some("checkbox".to_owned()),
                 name: None,
@@ -1321,6 +1383,7 @@ mod tests {
             runs[1].identity,
             Some(RunIdentity {
                 tag: "label".to_owned(),
+                index: 1,
                 href: None,
                 input_type: None,
                 name: None,
@@ -1354,6 +1417,7 @@ mod tests {
             runs[1].identity,
             Some(RunIdentity {
                 tag: "input".to_owned(),
+                index: 2,
                 href: None,
                 input_type: Some("text".to_owned()),
                 name: None,

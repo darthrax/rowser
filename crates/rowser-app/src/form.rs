@@ -344,6 +344,9 @@ mod tests {
             style: Default::default(),
             identity: Some(RunIdentity {
                 tag: tag.to_owned(),
+                // Hand-built fixture: ids only matter for parsed trees
+                // (D60 convention).
+                index: 0,
                 href: None,
                 input_type: input_type.map(str::to_owned),
                 name: None,

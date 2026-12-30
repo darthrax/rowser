@@ -293,6 +293,7 @@ mod tests {
             hit.run.identity,
             Some(RunIdentity {
                 tag: "a".to_owned(),
+                index: 1,
                 href: Some("basic.html".to_owned()),
                 input_type: None,
                 name: None,
