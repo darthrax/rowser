@@ -107,8 +107,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > (`set_clock`/`run_due_timers`). **Event model v0 landed at leg 49
 > (D57):** `Event`/`CustomEvent` + `addEventListener`/
 > `removeEventListener`/`dispatchEvent` over per-target listener stores —
-> registration-order dispatch with a microtask checkpoint; the DOM
-> bridge and fetch ride later Phase 3 slices. This repository holds
+> registration-order dispatch with a microtask checkpoint. **DOM bridge v0
+> landed at leg 50 (D58):** `document`/`window` + element/text nodes as
+> per-element event targets — `createElement`/`appendChild`/`textContent`/
+> `getElementById`/`click()` over hidden per-node state; fetch and
+> parsed-document hydration ride later Phase 3 slices. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
