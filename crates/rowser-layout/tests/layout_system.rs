@@ -182,31 +182,25 @@ fn basic_fixture_should_stack_heading_and_paragraph_at_full_width() {
 }
 
 #[test]
-fn flex_fixture_should_recognize_flex_and_stack_items_as_blocks_in_v0() {
+fn flex_fixture_should_lay_out_its_items_as_a_grown_row() {
     let result = layout_fixture(fixture!("layout-flex"));
     let children = block_children(&result.root);
     assert_eq!(children.len(), 2, "h1 and .row");
     let row = &children[1];
-    // v0 recognizes `display: flex` but lays it out as a block container;
-    // the flex algorithm (grow/gap) lands in a later slice (D34).
     assert_eq!(row.style.display, Display::Flex);
     let items = block_children(row);
     assert_eq!(items.len(), 3, "the three .row > div items");
-    let mut previous_bottom = row.border_box.y;
-    for item in items {
-        // `.row > div { flex: 1; padding: 12px; background: #ddf }` —
-        // padding/background apply; `flex: 1` is an unknown property in v0
-        // and the item fills the row like a block (auto width).
+    // `.row { display: flex; gap: 8px }` + `.row > div { flex: 1 }`:
+    // the three items share the content width equally after the two 8 px
+    // gaps — 208 px border boxes each (flex: 1's zero basis plus the
+    // 24 px padding), stacked in one horizontal row.
+    assert_eq!(row.border_box.width, VIEWPORT_WIDTH);
+    assert_eq!(row.border_box.height, 24.0 + line_height(16.0));
+    for (index, item) in items.iter().enumerate() {
         assert_eq!(item.style.background, Color::new(0xdd, 0xdd, 0xff, 255));
-        assert_eq!(item.border_box.x, 0.0);
-        assert_eq!(
-            item.border_box.width, VIEWPORT_WIDTH,
-            "auto width fills (v0)"
-        );
-        assert_eq!(
-            item.border_box.y, previous_bottom,
-            "blocks stack, no flex row yet"
-        );
+        assert_eq!(item.border_box.x, index as f32 * 216.0);
+        assert_eq!(item.border_box.width, 208.0);
+        assert_eq!(item.border_box.y, row.border_box.y);
         let lines = inline_lines(item).len();
         assert_eq!(lines, 1, "short item text stays on one line");
         assert_eq!(
@@ -214,9 +208,7 @@ fn flex_fixture_should_recognize_flex_and_stack_items_as_blocks_in_v0() {
             24.0 + line_height(16.0),
             "padding 12×2 + one line"
         );
-        previous_bottom = item.border_box.y + item.border_box.height;
     }
-    assert_eq!(row.border_box.height, previous_bottom - row.border_box.y);
 }
 
 #[test]

@@ -27,6 +27,21 @@ pub enum Length {
     Percent(f32),
 }
 
+impl Length {
+    /// Resolves the length against a containing-block width in px: `Px` is
+    /// the value, `Percent` is `percent / 100 × containing_width`, and
+    /// `Auto` resolves to 0 (v0: no auto sizing here; the flex algorithm
+    /// measures auto bases separately, leg 44).
+    #[must_use]
+    pub fn resolve(self, containing_width: f32) -> f32 {
+        match self {
+            Self::Px(value) => value,
+            Self::Percent(percent) => percent / 100.0 * containing_width,
+            Self::Auto => 0.0,
+        }
+    }
+}
+
 /// One of the four sides of a box (margin/padding/border shorthand order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -82,11 +97,7 @@ impl Sides {
     /// `Auto` resolves to 0 (v0: no auto-centering of block margins, D34).
     #[must_use]
     pub fn resolve(&self, side: Side, containing_width: f32) -> f32 {
-        match self.get(side) {
-            Length::Px(value) => value,
-            Length::Percent(percent) => percent / 100.0 * containing_width,
-            Length::Auto => 0.0,
-        }
+        self.get(side).resolve(containing_width)
     }
 
     /// Expands a 1–4-value CSS shorthand (`margin`/`padding` semantics) into
@@ -190,6 +201,82 @@ pub fn parse_color(text: &str) -> Option<Color> {
 pub fn parse_side_list(text: &str) -> Option<Sides> {
     let values: Option<Vec<Length>> = text.split_ascii_whitespace().map(parse_length).collect();
     Sides::from_shorthand(&values?)
+}
+
+/// The `flex` shorthand's v0 subset: the item's grow factor and its
+/// flex-basis (leg 44). `flex-shrink` is not stored in v0 — the algorithm
+/// grows free space but never shrinks overflowing items (recorded).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlexShorthand {
+    /// The `flex-grow` factor (0 = no share of free space).
+    pub grow: f32,
+    /// The `flex-basis` (the item's starting main size).
+    pub basis: Length,
+}
+
+/// Parses the `flex` shorthand's v0 subset: one token (`<number>`, `auto`,
+/// `none`, or a length), two tokens (`<number> <length|auto>`), or three
+/// tokens (`<number> <number> <length|auto>` — the middle shrink factor is
+/// accepted and ignored). A bare number means `flex-grow: <number>` with a
+/// zero basis; `auto` means grow 1 with an auto basis; `none` means grow 0
+/// with an auto basis; a length means grow 1 with that basis. Returns
+/// `None` for negative grow factors, malformed token counts, or unknown
+/// tokens — the declaration then drops (the engine's recovery posture).
+#[must_use]
+pub fn parse_flex_shorthand(text: &str) -> Option<FlexShorthand> {
+    let tokens: Vec<&str> = text.split_ascii_whitespace().collect();
+    match tokens.len() {
+        0 => None,
+        1 => {
+            let token = tokens[0];
+            if token.eq_ignore_ascii_case("auto") {
+                Some(FlexShorthand {
+                    grow: 1.0,
+                    basis: Length::Auto,
+                })
+            } else if token.eq_ignore_ascii_case("none") {
+                Some(FlexShorthand {
+                    grow: 0.0,
+                    basis: Length::Auto,
+                })
+            } else if let Ok(grow) = token.parse::<f32>() {
+                // A bare number is flex-grow (CSS's unitless zero is also
+                // a length, but `flex: 0` means grow 0, not a 0px basis).
+                non_negative_grow(grow).map(|grow| FlexShorthand {
+                    grow,
+                    basis: Length::Px(0.0),
+                })
+            } else {
+                parse_length(token).map(|length| FlexShorthand {
+                    grow: 1.0,
+                    basis: length,
+                })
+            }
+        }
+        2 | 3 => {
+            // The first token is the grow factor; the last is the basis.
+            // A two-token form omits the (ignored) shrink factor.
+            let grow = tokens[0].parse().ok()?;
+            let grow = non_negative_grow(grow)?;
+            let basis = parse_flex_basis(tokens[tokens.len() - 1])?;
+            Some(FlexShorthand { grow, basis })
+        }
+        _ => None,
+    }
+}
+
+/// Parses one `flex-basis` token: `auto` or a length.
+fn parse_flex_basis(text: &str) -> Option<Length> {
+    if text.eq_ignore_ascii_case("auto") {
+        Some(Length::Auto)
+    } else {
+        parse_length(text)
+    }
+}
+
+/// Keeps only finite, non-negative grow factors.
+fn non_negative_grow(value: f32) -> Option<f32> {
+    finite(Some(value)).filter(|value| *value >= 0.0)
 }
 
 /// Parses the `border` shorthand: any order of one `<line-width>`, one
@@ -403,6 +490,64 @@ mod tests {
         );
         assert_eq!(parse_side_list("nope"), None);
         assert_eq!(parse_side_list(""), None);
+    }
+
+    #[test]
+    fn should_parse_flex_shorthand_forms() {
+        assert_eq!(
+            parse_flex_shorthand("1"),
+            Some(FlexShorthand {
+                grow: 1.0,
+                basis: Length::Px(0.0)
+            })
+        );
+        assert_eq!(
+            parse_flex_shorthand("0"),
+            Some(FlexShorthand {
+                grow: 0.0,
+                basis: Length::Px(0.0)
+            })
+        );
+        assert_eq!(
+            parse_flex_shorthand("auto"),
+            Some(FlexShorthand {
+                grow: 1.0,
+                basis: Length::Auto
+            })
+        );
+        assert_eq!(
+            parse_flex_shorthand("none"),
+            Some(FlexShorthand {
+                grow: 0.0,
+                basis: Length::Auto
+            })
+        );
+        assert_eq!(
+            parse_flex_shorthand("120px"),
+            Some(FlexShorthand {
+                grow: 1.0,
+                basis: Length::Px(120.0)
+            })
+        );
+        assert_eq!(
+            parse_flex_shorthand("2 2 25%"),
+            Some(FlexShorthand {
+                grow: 2.0,
+                basis: Length::Percent(25.0)
+            }),
+            "the middle shrink factor is accepted and ignored"
+        );
+        assert_eq!(parse_flex_shorthand("-1"), None, "negative grow");
+        assert_eq!(parse_flex_shorthand("1 nope"), None, "an unknown basis");
+        assert_eq!(parse_flex_shorthand("1 2 3 4"), None, "too many tokens");
+        assert_eq!(parse_flex_shorthand(""), None, "no tokens");
+    }
+
+    #[test]
+    fn should_resolve_lengths_against_a_containing_width() {
+        assert_eq!(Length::Px(12.0).resolve(640.0), 12.0);
+        assert_eq!(Length::Percent(50.0).resolve(640.0), 320.0);
+        assert_eq!(Length::Auto.resolve(640.0), 0.0);
     }
 
     #[test]

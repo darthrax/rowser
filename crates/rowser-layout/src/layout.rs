@@ -209,31 +209,31 @@ pub fn layout_tree(
 /// The containing block a box lays out against: its content-box width and
 /// content-box left edge (px, screen y-down; y is supplied per call).
 #[derive(Clone, Copy, Debug)]
-struct Containing {
-    width: f32,
-    x: f32,
+pub(crate) struct Containing {
+    pub(crate) width: f32,
+    pub(crate) x: f32,
 }
 
 impl Containing {
-    const fn new(width: f32, x: f32) -> Self {
+    pub(crate) const fn new(width: f32, x: f32) -> Self {
         Self { width, x }
     }
 }
 
 /// Precomputed font-seam constants: the ascent and line-height factors per
 /// em (px = factor × font-size, D30/D31 conversions).
-struct TextLayout<'a> {
-    font_data: &'a [u8],
-    face_index: u32,
+pub(crate) struct TextLayout<'a> {
+    pub(crate) font_data: &'a [u8],
+    pub(crate) face_index: u32,
     /// Font units per em (the advance-conversion denominator, D30).
-    units_per_em: f32,
+    pub(crate) units_per_em: f32,
     /// Ascent above the baseline per em.
-    ascent_per_em: f32,
+    pub(crate) ascent_per_em: f32,
     /// Em height (`ascent - descent`) per em: the font's content area
     /// (D39's hit fragments use it).
-    em_height_per_em: f32,
+    pub(crate) em_height_per_em: f32,
     /// Line height (`ascent - descent + line_gap`) per em.
-    line_height_per_em: f32,
+    pub(crate) line_height_per_em: f32,
 }
 
 impl<'a> TextLayout<'a> {
@@ -254,20 +254,20 @@ impl<'a> TextLayout<'a> {
 /// One box's resolved chrome per side: padding + border (the border
 /// occupies nothing unless the style is solid — D34). Percentages resolve
 /// against `containing_width` (the v0 percentage basis).
-struct Chrome {
+pub(crate) struct Chrome {
     /// The left chrome (border + padding) in px.
-    left: f32,
+    pub(crate) left: f32,
     /// The right chrome in px.
-    right: f32,
+    pub(crate) right: f32,
     /// The top chrome in px.
-    top: f32,
+    pub(crate) top: f32,
     /// The bottom chrome in px.
-    bottom: f32,
+    pub(crate) bottom: f32,
 }
 
 /// Resolves one box's padding + border per side (leg 43: the shared seam
 /// the block path and the table-cell path both size against).
-fn resolve_chrome(style: &BoxStyle, containing_width: f32) -> Chrome {
+pub(crate) fn resolve_chrome(style: &BoxStyle, containing_width: f32) -> Chrome {
     let pad = |side| style.padding.resolve(side, containing_width).max(0.0);
     // Borders paint only when the style is solid; otherwise they occupy
     // nothing (D34).
@@ -350,7 +350,7 @@ fn layout_box(
 /// the containing block) and the table-cell path (sized to its column)
 /// share. Returns the laid box plus its resolved margin-box height (the
 /// cursor advance for the parent, D34: no margin collapsing).
-fn layout_box_at(
+pub(crate) fn layout_box_at(
     b: &LayoutBox,
     containing: Containing,
     border_box_x: f32,
@@ -370,6 +370,9 @@ fn layout_box_at(
     let (children, next_cursor) = if style.display == Display::Table {
         // Leg 43 (D51): the table flow — captions, row strips, strays.
         layout_table_flow(b, &child_containing, content_x, cursor, text)?
+    } else if style.display == Display::Flex {
+        // Leg 44 (D52): the flex row — grown items separated by gaps.
+        crate::flex::layout_flex_flow(b, &child_containing, content_x, cursor, text)?
     } else {
         layout_child_list(
             b.children.iter(),
@@ -410,7 +413,7 @@ fn layout_box_at(
 /// `font_size_px`) at `cursor`, returning the laid children and the
 /// advanced cursor. The generic block loop and the table flow's
 /// caption/stray paths share it (leg 43).
-fn layout_child_list<'a>(
+pub(crate) fn layout_child_list<'a>(
     children: impl Iterator<Item = &'a BoxChild>,
     containing: &Containing,
     font_size_px: f32,
@@ -1411,6 +1414,94 @@ mod tests {
         let fragment = segment.runs[0].fragments[0];
         assert_close(fragment.x, 0.0, "the A ink at the origin");
         assert_close(fragment.width, 8.0, "A's advance, not the box width");
+    }
+
+    // ---- Flex layout v0 (leg 44) ----
+
+    /// The flex container's item boxes (panicking otherwise).
+    fn flex_items(container: &LaidBox) -> Vec<&LaidBox> {
+        container
+            .children
+            .iter()
+            .map(|child| match child {
+                LaidChild::Block(item) => item,
+                other => panic!("expected flex items, found {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_lay_out_flex_items_in_a_row_and_share_grown_space() {
+        // `.row { display: flex; gap: 8px }` + `.row > div { flex: 1;
+        // padding: 12px }`: three zero-basis items share 640 - 2×8 = 624
+        // px of outer space — 208 px border boxes each.
+        let result = layout_html(
+            "<body><style>.row { display: flex; gap: 8px }\n\
+             .row > div { flex: 1; padding: 12px }\n\
+             </style><div class=\"row\"><div>A</div><div>B</div><div>C</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(row) = &result.root.children[0] else {
+            panic!("expected the flex row");
+        };
+        let items = flex_items(row);
+        assert_eq!(items.len(), 3);
+        assert_close(row.border_box.width, 640.0, "the row fills the viewport");
+        assert_close(
+            row.border_box.height,
+            24.0 + line_height(16.0),
+            "padding + one line",
+        );
+        for (index, item) in items.iter().enumerate() {
+            assert_close(item.border_box.x, index as f32 * 216.0, "item x");
+            assert_close(item.border_box.width, 208.0, "grown border box");
+            assert_close(item.border_box.y, 0.0, "one horizontal row");
+        }
+        let LaidChild::Inline(inline) = &items[1].children[0] else {
+            panic!("expected the middle item's inline content");
+        };
+        assert_close(inline.left, 228.0, "content starts inside the padding");
+    }
+
+    #[test]
+    fn should_size_a_non_growing_flex_item_to_its_content() {
+        // No `flex` declaration: flex-basis is auto, so the first item
+        // measures its content ("AB" = 17.6 px) and the fixed-width item
+        // keeps its 100 px content width.
+        let result = layout_html(
+            "<body><style>.row { display: flex } .b { width: 100px }</style>\n\
+             <div class=\"row\"><div>AB</div><div class=\"b\">C</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(row) = &result.root.children[0] else {
+            panic!("expected the flex row");
+        };
+        let items = flex_items(row);
+        assert_close(items[0].border_box.width, 17.6, "the content width");
+        assert_close(items[1].border_box.x, 17.6, "the second item follows");
+        assert_close(items[1].border_box.width, 100.0, "the fixed width");
+    }
+
+    #[test]
+    fn should_keep_anonymous_inline_content_as_a_flex_item() {
+        // Inline children become anonymous flex items (the CSS anonymous
+        // flex-item rule) instead of disappearing or breaking the row.
+        let result = layout_html(
+            "<body><style>.row { display: flex; gap: 4px } .b { width: 40px }</style>\n\
+             <div class=\"row\"><span>AB</span><div class=\"b\">C</div></div></body>",
+            640.0,
+        )
+        .expect("layout must not fail");
+        let LaidChild::Block(row) = &result.root.children[0] else {
+            panic!("expected the flex row");
+        };
+        let items = flex_items(row);
+        assert_eq!(items.len(), 2);
+        assert_close(items[0].border_box.width, 17.6, "the span's content");
+        assert_close(items[1].border_box.x, 21.6, "the gap separates them");
+        assert_close(items[1].border_box.width, 40.0, "the fixed width");
     }
 
     // ---- Table layout v0 (leg 43, D51) ----

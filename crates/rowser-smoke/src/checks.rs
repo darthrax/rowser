@@ -96,8 +96,8 @@ const WHITE: [u8; 3] = [255, 255, 255];
 ///   — "Basic page" ('B') and "Back to top" ('B') carry ink, "Form"
 ///   does not; the trailing paragraph starts with 'A' (y 64..80).
 /// - `layout-flex`: three #ddf divs (padding 12 + one 16 px text line =
-///   40 px tall, full 640 width, stacked as blocks — flex lays out as
-///   block in v0, D34) at y 16/56/96; h1 "Flex layout" has no ink.
+///   40 px tall) as one flex row (leg 44, D52): 208 px items at
+///   x 0/216/432 with 8 px white gaps; h1 "Flex layout" has no ink.
 /// - `image`: the first paragraph starts with mapped 'A' (y 16..32);
 ///   h1 "Image" has none. `<img>`/`<svg>` paint nothing in v0.
 /// - `text-rtl`: the Arabic paragraph carries no ink (unmapped);
@@ -651,10 +651,40 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 height: 16,
                 rgb: WHITE,
             },
+            // Leg 44 (D52): the flex row — three 208 px #ddf items with
+            // 8 px white gaps between them, all 40 px tall.
             Check::Rect {
                 x: 0,
                 y: 16,
-                width: 640,
+                width: 208,
+                height: 40,
+                rgb: [221, 221, 255],
+            },
+            Check::Rect {
+                x: 208,
+                y: 16,
+                width: 8,
+                height: 40,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 216,
+                y: 16,
+                width: 208,
+                height: 40,
+                rgb: [221, 221, 255],
+            },
+            Check::Rect {
+                x: 424,
+                y: 16,
+                width: 8,
+                height: 40,
+                rgb: WHITE,
+            },
+            Check::Rect {
+                x: 432,
+                y: 16,
+                width: 208,
                 height: 40,
                 rgb: [221, 221, 255],
             },
@@ -662,21 +692,7 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 x: 0,
                 y: 56,
                 width: 640,
-                height: 40,
-                rgb: [221, 221, 255],
-            },
-            Check::Rect {
-                x: 0,
-                y: 96,
-                width: 640,
-                height: 40,
-                rgb: [221, 221, 255],
-            },
-            Check::Rect {
-                x: 0,
-                y: 136,
-                width: 640,
-                height: CANVAS_HEIGHT - 136,
+                height: CANVAS_HEIGHT - 56,
                 rgb: WHITE,
             },
         ],

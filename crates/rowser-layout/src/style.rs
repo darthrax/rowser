@@ -14,12 +14,14 @@ use rowser_dom::Element;
 use rowser_render::Color;
 
 use crate::values::{
-    BorderStyle, Length, Sides, parse_border_shorthand, parse_color, parse_length, parse_side_list,
+    BorderStyle, Length, Sides, parse_border_shorthand, parse_color, parse_flex_shorthand,
+    parse_length, parse_side_list,
 };
 
 /// The CSS `display` values v0 recognizes (D34; the table roles land at
-/// leg 43, D51). `Flex`/`Grid` are parsed and stored; their layout
-/// algorithms land in later slices (v0 lays them out as block containers).
+/// leg 43, D51; flex at leg 44, D52). `Grid` is parsed and stored; its
+/// layout algorithm lands in a later slice (v0 lays it out as a block
+/// container).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
     /// Block-level box (the v0 default for most HTML tags).
@@ -28,7 +30,8 @@ pub enum Display {
     Inline,
     /// `none`: the element and its subtree leave the box tree.
     None,
-    /// `flex`: flex container (algorithm pending; laid out as block in v0).
+    /// `flex`: flex container (leg 44, D52: one horizontal row with
+    /// grown items and gaps).
     Flex,
     /// `grid`: grid container (algorithm pending; laid out as block in v0).
     Grid,
@@ -89,6 +92,18 @@ pub struct BoxStyle {
     /// The raw `font-family` value, if declared (inherited in v0; family
     /// matching against real faces happens at display-list glue time).
     pub font_family: Option<String>,
+    /// The `flex-grow` factor of a flex item (leg 44, D52): its share of
+    /// the container's free main space. 0 = no share; a flex container's
+    /// own value is ignored.
+    pub flex_grow: f32,
+    /// The `flex-basis` of a flex item (leg 44, D52): its starting main
+    /// size before free space is distributed. `Auto` falls back to the
+    /// item's `width`, then its measured content width.
+    pub flex_basis: Length,
+    /// The container's `gap` (leg 44, D52): the space between flex items.
+    /// v0 parses one length (or `normal` = 0); row/column gaps and the
+    /// `gap` shorthand's two-value form are recorded refinements.
+    pub gap: Length,
 }
 
 impl Default for BoxStyle {
@@ -111,6 +126,9 @@ impl Default for BoxStyle {
             font_size_px: 16.0,
             font_weight: FontWeight::Normal,
             font_family: None,
+            flex_grow: 0.0,
+            flex_basis: Length::Auto,
+            gap: Length::Px(0.0),
         }
     }
 }
@@ -177,6 +195,19 @@ impl BoxStyle {
                 let family = value.trim();
                 if !family.is_empty() {
                     self.font_family = Some(family.to_owned());
+                }
+            }
+            "flex" => {
+                if let Some(flex) = parse_flex_shorthand(value) {
+                    self.flex_grow = flex.grow;
+                    self.flex_basis = flex.basis;
+                }
+            }
+            "gap" => {
+                if value.trim().eq_ignore_ascii_case("normal") {
+                    self.gap = Length::Px(0.0);
+                } else if let Some(length) = parse_length(value) {
+                    self.gap = length;
                 }
             }
             _ => {} // Unknown property: v0 applies nothing (D34).
@@ -515,6 +546,39 @@ mod tests {
             Some("sans-serif"),
             "empty family is an invalid declaration: it drops, keeping the previous value"
         );
+    }
+
+    #[test]
+    fn should_apply_the_flex_shorthand_v0_subset() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("flex", "1", &parent);
+        assert_eq!(style.flex_grow, 1.0);
+        assert_eq!(style.flex_basis, Length::Px(0.0));
+        style.apply("flex", "auto", &parent);
+        assert_eq!(style.flex_grow, 1.0);
+        assert_eq!(style.flex_basis, Length::Auto);
+        style.apply("flex", "none", &parent);
+        assert_eq!(style.flex_grow, 0.0);
+        assert_eq!(style.flex_basis, Length::Auto);
+        style.apply("flex", "120px", &parent);
+        assert_eq!(style.flex_grow, 1.0);
+        assert_eq!(style.flex_basis, Length::Px(120.0));
+        style.apply("flex", "25%", &parent);
+        assert_eq!(style.flex_grow, 1.0);
+        assert_eq!(style.flex_basis, Length::Percent(25.0));
+    }
+
+    #[test]
+    fn should_apply_gap_lengths() {
+        let mut style = BoxStyle::default();
+        let parent = BoxStyle::default();
+        style.apply("gap", "8px", &parent);
+        assert_eq!(style.gap, Length::Px(8.0));
+        style.apply("gap", "normal", &parent);
+        assert_eq!(style.gap, Length::Px(0.0));
+        style.apply("gap", "garbage", &parent);
+        assert_eq!(style.gap, Length::Px(0.0), "an invalid gap drops");
     }
 
     #[test]
