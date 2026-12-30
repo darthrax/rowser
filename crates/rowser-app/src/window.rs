@@ -12,27 +12,33 @@
 //! degrades once: the window stays, rendering stops, the run still exits
 //! cleanly.
 //!
-//! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33; leg 34):
-//! keyboard (arrow/page/home/end, form editing, Space, select option
-//! navigation), wheel, and left-click events drive the pure state
-//! machines — [`crate::scroll::ScrollState`] for scrolling, [`crate::hit`]
-//! for hit-testing and focus, and [`crate::form::FormState`] for form
-//! editing, checkbox/radio toggling, and select option navigation. A real
-//! content page re-rasterizes its built display list on scroll
-//! (translate + raster, no re-layout), rebuilds it on a focus, caret, or
-//! toggle change (the ring, the caret glyph, and the control boxes paint
-//! in document coordinates and translate with the list), and re-layouts
-//! it on a form edit or a select navigation — a caret-only move
-//! re-presents without re-layout (leg 33). The placeholder page fits the
-//! canvas, so input is a no-op on it.
+//! Interaction (leg 18, D37; leg 21; leg 24; leg 25; leg 33; leg 34;
+//! leg 40): keyboard (arrow/page/home/end, form editing, Space, select
+//! option navigation), wheel, left-click, and window-resize events drive
+//! the pure state machines — [`crate::scroll::ScrollState`] for scrolling,
+//! [`crate::hit`] for hit-testing and focus, and [`crate::form::FormState`]
+//! for form editing, checkbox/radio toggling, and select option
+//! navigation. A real content page re-rasterizes its built display list on
+//! scroll (translate + raster, no re-layout), rebuilds it on a focus,
+//! caret, or toggle change (the ring, the caret glyph, and the control
+//! boxes paint in document coordinates and translate with the list),
+//! re-layouts it on a form edit, a select navigation, or a window resize
+//! (leg 40, D48) — a caret-only move re-presents without re-layout
+//! (leg 33). The placeholder page fits the canvas, so input is a no-op on
+//! it.
 //!
-//! v0 semantics: the page is rasterized once at
-//! [`SAMPLE_WIDTH`] x [`SAMPLE_HEIGHT`] and stretched (nearest-neighbor) to
-//! the surface; the scale factor is ignored (the surface is sized in
-//! physical pixels). Relayout on resize is a later slice. Clicks map the
-//! last [`WindowEvent::CursorMoved`] position through the same stretch
-//! and scroll offset onto document coordinates before hit-testing
-//! ([`crate::hit::window_to_document`]).
+//! v0 semantics (leg 40, D48): a real content page is laid out and
+//! rasterized at the surface size — a window resize re-lays it out at the
+//! new width (viewport-width-dependent geometry follows the window) and
+//! re-rasterizes at the new canvas, and the scroll offset re-clamps to
+//! the re-laid-out content and the new viewport. A degenerate size (e.g.
+//! minimized) keeps the last frame. The placeholder keeps its fixed
+//! [`SAMPLE_WIDTH`] x [`SAMPLE_HEIGHT`] sample raster stretched to the
+//! surface (v0 — it remains the D24 reference until consciously replaced).
+//! Clicks map the last [`WindowEvent::CursorMoved`] position through the
+//! surface-to-canvas stretch and the scroll offset onto document
+//! coordinates before hit-testing ([`crate::hit::window_to_document`]);
+//! the scale factor is ignored (the surface is sized in physical pixels).
 
 use std::fmt;
 use std::fs;
@@ -128,9 +134,14 @@ struct WindowApp {
     /// window top-left — winit's [`WindowEvent::CursorMoved`] space);
     /// `MouseInput` carries no position, so a press consumes the last one.
     cursor: Option<PhysicalPosition<f64>>,
-    /// The surface size in physical px (the stretch denominator for click
-    /// mapping, D26 v0); `(0, 0)` until the window reports a size.
+    /// The window surface size in physical px; `(0, 0)` until the window
+    /// reports a size. The click mapping stretches the surface onto the
+    /// raster canvas ([`hit::window_to_document`], D48).
     surface: (u32, u32),
+    /// The raster canvas size in physical px: the size a real content page
+    /// is laid out and rasterized at — the surface size (leg 40, D48), or
+    /// the fixed sample size for the placeholder and a degenerate resize.
+    canvas: (u32, u32),
     /// The page to present: the placeholder raster (no `html` argument) or
     /// the real content raster at the current scroll offset (leg 17, D36;
     /// leg 18, D37), stretched to the surface (D26 v0 semantics).
@@ -164,13 +175,73 @@ impl WindowApp {
 
     /// Rasterizes the built page at the current scroll offset and
     /// re-presents it (upload + frame): the shared presentation tail of the
-    /// scroll (D37), focus (D40), and form-edit (leg 24) seams. No-op
-    /// without a built page, in fallback mode, or after degrading.
+    /// scroll (D37), focus (D40), form-edit (leg 24), and resize (leg 40)
+    /// seams. No-op without a built page, in fallback mode, or after
+    /// degrading.
     fn present(&mut self) {
         let Some(page) = self.page.as_ref() else {
             return;
         };
-        self.framebuffer = content::raster(page, self.scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        self.framebuffer =
+            content::raster(page, self.scroll.offset(), self.canvas.0, self.canvas.1);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.upload(&self.framebuffer);
+        }
+        self.render_frame();
+    }
+
+    /// Applies one window resize (leg 40, D48): the single resize seam,
+    /// called from [`Self::resumed`] (the first frame matches the window's
+    /// actual size) and [`WindowEvent::Resized`]. Updates the surface and
+    /// the renderer's swapchain, then — for a real content page at a
+    /// non-degenerate size — re-layouts at the new width through the edit
+    /// seam ([`crate::content::Page::relayout`], carrying the form
+    /// values/checked/caret/focus overrides so the live state survives),
+    /// re-clamps the scroll to the re-laid-out content and the new
+    /// viewport, and re-rasterizes at the new canvas. A degenerate size
+    /// (e.g. minimized) keeps the last frame and canvas — clicks map onto
+    /// nothing (the [`hit::window_to_document`] degenerate-surface guard).
+    /// The placeholder keeps its fixed sample raster (v0 stretch — it
+    /// remains the D24 reference until consciously replaced). A relayout
+    /// failure degrades once (D26 policy — the same content already
+    /// rasterized, so a failure signals an internal inconsistency, D35):
+    /// keep the last frame.
+    fn apply_resize(&mut self, width: u32, height: u32) {
+        self.surface = (width, height);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.resize_surface(width, height);
+        }
+        if width == 0 || height == 0 {
+            // Degenerate: present the last frame stretched as before.
+            self.render_frame();
+            return;
+        }
+        if let Some(page) = self.page.as_mut() {
+            if width != self.canvas.0 {
+                let text = TextContext {
+                    font_data: SAMPLE_FONT,
+                    face_index: 0,
+                };
+                let overrides = self.form.values();
+                let caret = self
+                    .focus
+                    .focused()
+                    .and_then(|path| self.form.caret_at(path));
+                let focus = self.focus.focused().map(Vec::as_slice);
+                if let Err(err) =
+                    page.relayout(&overrides, self.form.checked(), caret, width, focus, &text)
+                {
+                    eprintln!("rowser-app: resize relayout failed ({err}); keeping the last frame");
+                }
+            }
+            // The scroll seam follows the re-laid-out content and the new
+            // viewport height (the D37 clamp re-applies).
+            self.scroll.resize(page.content_height(), height as f32);
+            if (width, height) != self.canvas {
+                self.canvas = (width, height);
+                self.framebuffer = content::raster(page, self.scroll.offset(), width, height);
+            }
+        }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.upload(&self.framebuffer);
         }
@@ -341,7 +412,7 @@ impl WindowApp {
             &overrides,
             self.form.checked(),
             None,
-            SAMPLE_WIDTH,
+            self.canvas.0,
             self.focus.focused().map(Vec::as_slice),
             &text,
         ) {
@@ -436,7 +507,7 @@ impl WindowApp {
             &overrides,
             self.form.checked(),
             caret,
-            SAMPLE_WIDTH,
+            self.canvas.0,
             self.focus.focused().map(Vec::as_slice),
             &text,
         ) {
@@ -463,8 +534,9 @@ impl WindowApp {
     }
 
     /// Applies one left-click (leg 21, leg 25): maps the last cursor
-    /// position onto document coordinates (the D26 v0 stretch plus the D37
-    /// scroll offset), hit-tests the laid-out tree over the D39 fragments,
+    /// position onto document coordinates (the surface-to-canvas stretch
+    /// plus the D37 scroll offset), hit-tests the laid-out tree over the
+    /// D39 fragments,
     /// focuses the hit run, and — when the hit is a checkbox/radio —
     /// toggles it. Re-presents on a focus change or a checked-state
     /// change. A no-op without a built page, a known cursor position, or
@@ -478,7 +550,7 @@ impl WindowApp {
             cursor.y,
             self.surface,
             self.scroll.offset(),
-            (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            self.canvas,
         ) else {
             return;
         };
@@ -534,7 +606,8 @@ impl WindowApp {
             eprintln!("rowser-app: repaint failed ({err}); keeping the last frame");
             return;
         }
-        self.framebuffer = content::raster(page, self.scroll.offset(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        self.framebuffer =
+            content::raster(page, self.scroll.offset(), self.canvas.0, self.canvas.1);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.upload(&self.framebuffer);
         }
@@ -571,15 +644,17 @@ impl ApplicationHandler for WindowApp {
                 // The renderer takes ownership of the window (surface handle
                 // target); a failure here consumes it and is fatal.
                 match backend.attach(window) {
-                    Ok(mut renderer) => {
+                    Ok(renderer) => {
                         println!(
                             "rowser-app: wgpu rendering active (adapter: {})",
                             renderer.adapter_name()
                         );
-                        renderer.resize_surface(size.width, size.height);
-                        renderer.upload(&self.framebuffer);
                         self.renderer = Some(renderer);
-                        self.render_frame();
+                        // The first frame matches the window's actual size
+                        // (leg 40, D48): a real content page re-lays out at
+                        // the surface width; the placeholder keeps its fixed
+                        // sample raster (v0 stretch).
+                        self.apply_resize(size.width, size.height);
                     }
                     Err(err) => {
                         self.failure = Some(WindowError::Gpu(err));
@@ -602,11 +677,7 @@ impl ApplicationHandler for WindowApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                self.surface = (size.width, size.height);
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.resize_surface(size.width, size.height);
-                }
-                self.render_frame();
+                self.apply_resize(size.width, size.height);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
@@ -712,6 +783,7 @@ pub(crate) fn run(
         form: FormState::new(),
         cursor: None,
         surface: (0, 0),
+        canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         framebuffer,
     };
     if let Some(deadline) = app.deadline {
@@ -767,6 +839,7 @@ mod tests {
             form: FormState::new(),
             cursor: None,
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             framebuffer,
         }
     }
@@ -1256,6 +1329,122 @@ mod tests {
             app.framebuffer.pixel(32, 30),
             Some(CARET_COLOR),
             "the caret at the B pen"
+        );
+    }
+
+    // --- Resize relayout (leg 40, D48) -----------------------------------------
+
+    /// The percent-band fixture: a 50%-width band whose fill spans half the
+    /// viewport width — the geometry a window resize must follow.
+    const PERCENT_HTML: &str = "<style>body { margin: 0 } \
+        div { width: 50%; height: 40px; background: #f00 }</style><div></div>";
+
+    #[test]
+    fn should_relayout_the_page_at_the_resized_width() {
+        let mut app = app_over(PERCENT_HTML);
+        // At the built 640 px width: the band spans x 0..319 (320 px).
+        assert_eq!(
+            app.framebuffer.pixel(300, 10),
+            Some(Color::new(255, 0, 0, 255))
+        );
+        assert_eq!(app.framebuffer.pixel(340, 10), Some(Color::WHITE));
+        // Resize to 320 px: 50% = 160 px — the band stops at 159.
+        app.apply_resize(320, 360);
+        assert_eq!(
+            app.framebuffer.pixel(150, 10),
+            Some(Color::new(255, 0, 0, 255))
+        );
+        assert_eq!(app.framebuffer.pixel(170, 10), Some(Color::WHITE));
+        // The canvas followed the surface: a pixel beyond the new 320-wide
+        // raster no longer exists.
+        assert_eq!(app.framebuffer.pixel(340, 10), None);
+        // Grow past the built width: 50% of 1280 = 640 px.
+        app.apply_resize(1280, 360);
+        assert_eq!(
+            app.framebuffer.pixel(600, 10),
+            Some(Color::new(255, 0, 0, 255))
+        );
+        assert_eq!(app.framebuffer.pixel(660, 10), Some(Color::WHITE));
+        // The canvas grew with the surface (a pixel outside the old 640-wide
+        // raster's extent now exists).
+        assert_eq!(app.framebuffer.pixel(1000, 10), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn should_reclamp_the_scroll_offset_when_the_viewport_grows_past_the_content() {
+        // Five 100 px bands (500 px of content) in a 360 px viewport: End
+        // scrolls to the 140 px maximum; growing the viewport past the
+        // content re-clamps the offset to 0 (the D37 clamp follows D48).
+        let html = "<style>body { margin: 0 } div { width: 640px; height: 100px }</style>\
+                    <div></div><div></div><div></div><div></div><div></div>";
+        let mut app = app_over(html);
+        app.apply_key(&Key::Named(NamedKey::End));
+        assert_eq!(app.scroll.offset(), 140.0, "End jumps to the bottom");
+        app.apply_resize(640, 600);
+        assert_eq!(app.scroll.offset(), 0.0, "the taller viewport re-clamps");
+        // The raster followed the new canvas height (the canvas clear shows
+        // below the content).
+        assert_eq!(app.framebuffer.pixel(10, 500), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn should_map_clicks_one_to_one_after_a_resize() {
+        // After resizing to 1280x720 the canvas matches the surface: window
+        // px map onto document px directly (no stretch). The margin-100
+        // link's fragment sits at (100, 100).
+        let html = "<style>div { margin: 100px }</style><div><a href=\"basic.html\">AB</a></div>";
+        let mut app = app_over(html);
+        app.apply_resize(1280, 720);
+        app.cursor = Some(PhysicalPosition::new(105.0, 108.0));
+        app.apply_click();
+        assert!(
+            app.focus.focused().is_some(),
+            "the click hits the link's fragment 1:1 (path {:?})",
+            app.focus.focused()
+        );
+    }
+
+    #[test]
+    fn should_keep_the_focus_across_a_resize() {
+        // The ring fixture: the margin-20 link's fragment stays at (20, 20)
+        // at any width — focus and ring survive the resize re-layout.
+        let html = "<style>div { margin: 20px }</style><div><a href=\"basic.html\">AB</a></div>";
+        let mut app = app_over(html);
+        app.cursor = Some(PhysicalPosition::new(25.0, 28.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the link focuses");
+        app.apply_resize(800, 360);
+        assert!(app.focus.focused().is_some(), "focus survives the resize");
+        let ring = Color::new(0, 95, 204, 255);
+        assert_eq!(
+            app.framebuffer.pixel(19, 19),
+            Some(ring),
+            "the ring still paints at the fragment (the layout did not move)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_last_frame_on_a_degenerate_resize() {
+        // A 0x0 size (e.g. minimized): the surface updates, but the page,
+        // canvas, and framebuffer stay; clicks map onto nothing.
+        let mut app = app_over(PERCENT_HTML);
+        assert_eq!(
+            app.framebuffer.pixel(10, 10),
+            Some(Color::new(255, 0, 0, 255))
+        );
+        app.apply_resize(0, 0);
+        assert_eq!(app.surface, (0, 0));
+        assert_eq!(
+            app.framebuffer.pixel(10, 10),
+            Some(Color::new(255, 0, 0, 255)),
+            "the last frame stays"
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 5.0));
+        app.apply_click();
+        assert_eq!(
+            app.focus.focused(),
+            None,
+            "a degenerate surface maps to no hit"
         );
     }
 }

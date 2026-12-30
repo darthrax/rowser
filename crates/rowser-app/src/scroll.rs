@@ -95,6 +95,17 @@ impl ScrollState {
         self.scroll_to(self.offset_y + delta)
     }
 
+    /// Updates the content and viewport dimensions after a re-layout or a
+    /// viewport resize (leg 40, D48): re-clamps the offset to the new
+    /// scrollable range. Returns whether the offset changed (the resize
+    /// seam re-presents regardless — the report follows the other mutators'
+    /// contract).
+    pub(crate) fn resize(&mut self, content_height: f32, viewport_height: f32) -> bool {
+        self.content_height = content_height;
+        self.viewport_height = viewport_height;
+        self.scroll_to(self.offset_y)
+    }
+
     /// Applies one input, returning whether the offset changed (the window
     /// layer re-rasterizes only on a change).
     pub(crate) fn apply(&mut self, input: ScrollInput) -> bool {
@@ -194,5 +205,33 @@ mod tests {
         assert_eq!(state.offset(), 80.0, "positive px = viewport up");
         assert!(state.apply(ScrollInput::WheelPixels(-120.0)));
         assert_eq!(state.offset(), 200.0);
+    }
+
+    // --- The resize seam (leg 40, D48) ----------------------------------------
+
+    #[test]
+    fn should_reclamp_the_offset_when_the_viewport_grows_past_the_content() {
+        let mut state = ScrollState::new(500.0, 360.0); // max offset 140
+        assert!(state.scroll_to(140.0));
+        // A taller viewport than the content: no range, the offset
+        // re-clamps to 0.
+        assert!(state.resize(500.0, 600.0));
+        assert_eq!(state.offset(), 0.0);
+        // The range stays clamped while it fits (no change, no re-present).
+        assert!(!state.resize(500.0, 600.0));
+    }
+
+    #[test]
+    fn should_track_the_resized_dimensions_in_the_scrollable_range() {
+        let mut state = ScrollState::new(200.0, 360.0); // fits: no range
+        assert_eq!(state.max_offset(), 0.0);
+        // Taller content opens a range; the clamp follows it.
+        state.resize(1000.0, 360.0);
+        assert_eq!(state.max_offset(), 640.0);
+        assert!(state.scroll_by(700.0));
+        assert_eq!(state.offset(), 640.0);
+        // Shorter content re-clamps the offset back into the new range.
+        assert!(state.resize(400.0, 360.0));
+        assert_eq!(state.offset(), 40.0);
     }
 }
