@@ -12,7 +12,9 @@
 //! v0 limits (recorded refinements): no synthesized `html`/`head`/`body`
 //! (the fixture suite is well-formed; synthesis lands with the full
 //! tree-construction pass), no `<li>`/`<dt>`/`<dd>` auto-closing, no foreign
-//! content, and no RAWTEXT handling for `<script>`/`<style>` (their bodies
+//! content, and raw-text bodies beyond the tokenizer's v0 subset
+//! (`<script>`/`<style>` RAWTEXT + `<textarea>`/`<title>` RCDATA — leg 64,
+//! D72; `noscript`/`iframe`/`xmp`/`noembed`/`plaintext` bodies still
 //! tokenize as markup).
 
 use crate::tokenizer::{Token, tokenize};
@@ -540,5 +542,53 @@ mod tests {
         assert_eq!((h1.name.as_str(), para.name.as_str()), ("h1", "p"));
         assert_eq!(h1.text_content(), "H");
         assert_eq!(para.text_content(), "P");
+    }
+
+    // --- Raw text / RCDATA through the tree builder (leg 64, D72) ---------------
+    //
+    // The tokenizer's raw-text bodies land as the element's text content —
+    // the shape the consumers read: layout's textarea value (D43), the D33
+    // stylesheet glue (style text_content), and (later) inline script
+    // execution.
+
+    #[test]
+    fn should_keep_script_content_as_a_single_verbatim_text_child_when_parsed() {
+        let doc = parse("<body><script>var a = \"<div>\" && b;</script></body>");
+        let body = doc.children[0].as_element().expect("body");
+        let script = body.children[0].as_element().expect("script element");
+        assert_eq!(script.name, "script");
+        assert_eq!(
+            script.text_content(),
+            "var a = \"<div>\" && b;",
+            "the body is verbatim text — no markup, no decoded references"
+        );
+    }
+
+    #[test]
+    fn should_decode_textarea_content_as_rcdata_when_parsed() {
+        let doc = parse("<body><textarea>a &amp; b <c</textarea></body>");
+        let body = doc.children[0].as_element().expect("body");
+        let textarea = body.children[0].as_element().expect("textarea element");
+        assert_eq!(
+            textarea.text_content(),
+            "a & b <c",
+            "references decode; the tag-looking run stays literal text"
+        );
+    }
+
+    #[test]
+    fn should_keep_style_content_verbatim_when_parsed() {
+        let doc = parse(
+            "<html><head><style>.a > .b { content: \"&lt;\" }</style></head>\
+             <body><p>P</p></body></html>",
+        );
+        let html_el = doc.children[0].as_element().expect("html element");
+        let head = html_el.children[0].as_element().expect("head");
+        let style = head.children[0].as_element().expect("style element");
+        assert_eq!(
+            style.text_content(),
+            ".a > .b { content: \"&lt;\" }",
+            "the stylesheet text rides verbatim (the D33 glue consumes it as-is)"
+        );
     }
 }

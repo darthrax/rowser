@@ -11,12 +11,20 @@
 //! unterminated comments run to EOF. A `<` not followed by a letter, `!`, or
 //! `/` is literal text.
 //!
+//! Raw text (leg 64, D72): `<script>`/`<style>` bodies are RAWTEXT — one
+//! verbatim text run up to the matching end-tag-open (no character
+//! references, no markup); `<textarea>`/`<title>` bodies are RCDATA — the
+//! scan is the same, but character references decode in the body. The
+//! end-tag-open condition is the spec's: `</` + the case-insensitive name +
+//! an ASCII whitespace/solidus/'>' byte or EOF; an unterminated body runs
+//! to EOF (the recovery posture above).
+//!
 //! v0 limits (recorded refinements): no legacy named references without a
-//! semicolon, no RCDATA/RAWTEXT special-casing for `<script>`/`<style>`/
-//! `<textarea>`/`<title>` (their content tokenizes as markup — fine for the
-//! fixture suite's plain-text bodies; script/style handling lands with the
-//! full tokenizer pass), and a `>` inside an unquoted attribute value
-//! terminates the value (character references are decoded after the scan).
+//! semicolon, raw-text special-casing covers only the four tags above
+//! (`noscript`/`iframe`/`xmp`/`noembed`/`plaintext` bodies and foreign
+//! content still tokenize as markup), and a `>` inside an unquoted
+//! attribute value terminates the value (character references are decoded
+//! after the scan).
 
 use crate::tree::Attribute;
 
@@ -49,7 +57,9 @@ pub enum Token {
         /// The tag name, ASCII-lowercased.
         name: String,
     },
-    /// A run of character data with character references decoded.
+    /// A run of character data. Character references decode in ordinary
+    /// text and in RCDATA bodies (`<textarea>`/`<title>`); RAWTEXT bodies
+    /// (`<script>`/`<style>`) ride verbatim (leg 64, D72).
     Text {
         /// The decoded text, source whitespace kept verbatim.
         text: String,
@@ -140,8 +150,30 @@ pub fn tokenize(input: &str) -> Vec<Token> {
             flush_text!();
             i = match scan_start_tag(input, i) {
                 Some((token, next)) => {
+                    // Raw-text special-casing (leg 64, D72): a start tag
+                    // for a raw-text tag is followed by one verbatim (or
+                    // RCDATA-decoded) text run up to the matching
+                    // end-tag-open, before the main scan resumes.
+                    let raw_kind = match &token {
+                        Token::StartTag { name, .. } => raw_text_kind(name),
+                        _ => None,
+                    };
                     tokens.push(token);
-                    next
+                    match raw_kind {
+                        Some((tag_name, decode_refs)) => {
+                            let (raw, end) = scan_raw_text(input, next, tag_name);
+                            let text = if decode_refs {
+                                decode_char_refs(&raw)
+                            } else {
+                                raw
+                            };
+                            if !text.is_empty() {
+                                tokens.push(Token::Text { text });
+                            }
+                            end
+                        }
+                        None => next,
+                    }
                 }
                 None => len, // unterminated tag: dropped
             };
@@ -160,6 +192,57 @@ pub fn tokenize(input: &str) -> Vec<Token> {
 /// Bytes that terminate a tag name (HTML: whitespace, solidus, greater-than).
 const fn is_tag_name_end(byte: u8) -> bool {
     byte == b'/' || byte == b'>' || byte.is_ascii_whitespace()
+}
+
+/// The raw-text tags the v0 tokenizer special-cases, as
+/// `(tag name, whether character references decode)`. `script`/`style` are
+/// RAWTEXT (verbatim); `textarea`/`title` are RCDATA (references decode,
+/// markup stays literal). The v0 subset is the four tags the D32/D33
+/// refinement lists name; `noscript`/`iframe`/`xmp`/`noembed`/`plaintext`
+/// bodies and foreign content stay recorded refinements. The name is
+/// returned as `&'static str` so the caller can push the token before the
+/// scan (no borrow of the token survives).
+fn raw_text_kind(name: &str) -> Option<(&'static str, bool)> {
+    match name {
+        "script" => Some(("script", false)),
+        "style" => Some(("style", false)),
+        "textarea" => Some(("textarea", true)),
+        "title" => Some(("title", true)),
+        _ => None,
+    }
+}
+
+/// Scans a raw-text body from `from` up to the appropriate end-tag-open for
+/// `name` (the spec condition: `</` + the case-insensitive name + an ASCII
+/// whitespace/solidus/'>' byte or EOF). Returns the verbatim body slice and
+/// the index of the end tag's opening `<` — or `len` at EOF (an
+/// unterminated body runs to EOF, the module docs' deterministic recovery).
+/// The body never tokenizes: a non-matching `</...>` stays content, and
+/// character references are the caller's step (the RCDATA decode).
+///
+/// Byte-level slicing is boundary-safe: `<`, `/`, and the name terminators
+/// are ASCII (never UTF-8 continuation bytes), and the loop only exits at a
+/// `<` boundary or the string end.
+fn scan_raw_text(input: &str, from: usize, name: &str) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = from;
+    while i + 1 < len {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let mut k = i + 2;
+            while k < len && !is_tag_name_end(bytes[k]) {
+                k += 1;
+            }
+            if k > i + 2
+                && input[i + 2..k].eq_ignore_ascii_case(name)
+                && (k >= len || is_tag_name_end(bytes[k]))
+            {
+                return (input[from..i].to_owned(), i);
+            }
+        }
+        i += 1;
+    }
+    (input[from..].to_owned(), len)
 }
 
 /// Scans a `<!...>` construct at `at`: a doctype (keyword + first identifier)
@@ -721,5 +804,236 @@ mod tests {
         );
         assert!(matches!(tokens[3], Token::StartTag { ref name, .. } if name == "p"));
         assert!(matches!(tokens[5], Token::StartTag { ref name, .. } if name == "em"));
+    }
+
+    // --- Raw text / RCDATA special-casing (leg 64, D72) -------------------------
+    //
+    // `<script>`/`<style>` bodies are RAWTEXT (verbatim, no character
+    // references, no markup); `<textarea>`/`<title>` bodies are RCDATA
+    // (character references decode, markup stays literal). The v0 subset is
+    // the four tags the D32/D33 refinement lists name.
+
+    #[test]
+    fn should_keep_a_script_body_verbatim_when_the_body_carries_markup_and_references() {
+        // The body is one verbatim text run: `<div>` stays text, `a<b` stays
+        // text, and `&amp;` does NOT decode (RAWTEXT — no references).
+        let body = "var a = \"<div>\"; if (a<b && c>d) {} var s = \"&amp;\";";
+        assert_eq!(
+            tokenize(&format!("<script>{body}</script>")),
+            vec![
+                start("script", Vec::new(), false),
+                Token::Text {
+                    text: body.to_owned()
+                },
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_terminate_raw_text_on_a_case_insensitive_end_tag() {
+        assert_eq!(
+            tokenize("<script>a</SCRIPT>"),
+            vec![
+                start("script", Vec::new(), false),
+                Token::Text {
+                    text: "a".to_owned()
+                },
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_terminate_raw_text_on_an_end_tag_with_trailing_whitespace_or_solidus() {
+        // The spec's end-tag-open condition: the name followed by ASCII
+        // whitespace, a solidus, or '>' (or EOF) ends the raw text.
+        assert_eq!(
+            tokenize("<script>a</script >b</script/>c"),
+            vec![
+                start("script", Vec::new(), false),
+                Token::Text {
+                    text: "a".to_owned()
+                },
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+                Token::Text {
+                    text: "b".to_owned()
+                },
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+                Token::Text {
+                    text: "c".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_a_nonmatching_end_tag_inside_raw_text_as_content() {
+        // Only the matching name terminates the raw text; `</div>` is
+        // content (the scanner keeps looking for `</script`).
+        assert_eq!(
+            tokenize("<script>a</div>b</script>"),
+            vec![
+                start("script", Vec::new(), false),
+                Token::Text {
+                    text: "a</div>b".to_owned()
+                },
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_run_raw_text_to_eof_when_the_end_tag_is_missing() {
+        // Deterministic recovery (the module docs): an unterminated raw text
+        // runs to EOF.
+        assert_eq!(
+            tokenize("<script>var x = 1;"),
+            vec![
+                start("script", Vec::new(), false),
+                Token::Text {
+                    text: "var x = 1;".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_enter_raw_text_for_a_self_closing_script_tag() {
+        // The self-closing flag is ignored for HTML elements (D32): the
+        // element opens and the body is script data regardless of `/>`.
+        assert_eq!(
+            tokenize("<script/>var x = 1;</script>"),
+            vec![
+                start("script", Vec::new(), true),
+                Token::Text {
+                    text: "var x = 1;".to_owned()
+                },
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_emit_no_text_token_for_an_empty_raw_text_body() {
+        // An empty body yields no text token (the pending-run discipline:
+        // empty runs never become tokens).
+        assert_eq!(
+            tokenize("<script></script>"),
+            vec![
+                start("script", Vec::new(), false),
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_style_body_verbatim_including_combinators_and_references() {
+        // RAWTEXT: the child combinator and the `&lt;` stay verbatim — CSS
+        // has no HTML character references (the D33 stylesheet glue consumes
+        // the text as-is).
+        let css = ".a > .b { content: \"&lt;\" }";
+        assert_eq!(
+            tokenize(&format!("<style>{css}</style>")),
+            vec![
+                start("style", Vec::new(), false),
+                Token::Text {
+                    text: css.to_owned()
+                },
+                Token::EndTag {
+                    name: "style".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_decode_character_references_in_textarea_and_keep_markup_literal() {
+        // RCDATA: references decode, but `<b>` stays literal text — no tag
+        // tokens inside the body (the D32 textarea fidelity the form layer
+        // rides: layout reads the textarea's text_content as its value).
+        assert_eq!(
+            tokenize("<textarea>a &amp; b <b>c</b></textarea>"),
+            vec![
+                start("textarea", Vec::new(), false),
+                Token::Text {
+                    text: "a & b <b>c</b>".to_owned()
+                },
+                Token::EndTag {
+                    name: "textarea".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_decode_character_references_in_title_text() {
+        // RCDATA pin: the title body decodes like any RCDATA text.
+        assert_eq!(
+            tokenize("<title>A &amp; B</title>"),
+            vec![
+                start("title", Vec::new(), false),
+                Token::Text {
+                    text: "A & B".to_owned()
+                },
+                Token::EndTag {
+                    name: "title".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_adjacent_raw_text_elements_separate() {
+        // Each raw-text body is its own token — adjacent elements never
+        // merge into one run.
+        assert_eq!(
+            tokenize("<style>a{}</style><script>b()</script>"),
+            vec![
+                start("style", Vec::new(), false),
+                Token::Text {
+                    text: "a{}".to_owned()
+                },
+                Token::EndTag {
+                    name: "style".to_owned()
+                },
+                start("script", Vec::new(), false),
+                Token::Text {
+                    text: "b()".to_owned()
+                },
+                Token::EndTag {
+                    name: "script".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_terminate_raw_text_at_an_end_tag_open_without_a_closing_gt() {
+        // `</script` at EOF still ends the raw text (the EOF lookahead);
+        // the unterminated end tag itself is dropped (the module docs).
+        assert_eq!(
+            tokenize("<script>a</script"),
+            vec![
+                start("script", Vec::new(), false),
+                Token::Text {
+                    text: "a".to_owned()
+                },
+            ]
+        );
     }
 }
