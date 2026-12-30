@@ -104,8 +104,11 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > types never cross the crate API. **Event-loop v0 landed at leg 48
 > (D56):** `JsEngine` flushes promise jobs (`run_jobs`) and fires
 > `setTimeout`/`clearTimeout` timers over a host-driven virtual clock
-> (`set_clock`/`run_due_timers`); DOM bridging and fetch ride later
-> Phase 3 slices. This repository holds
+> (`set_clock`/`run_due_timers`). **Event model v0 landed at leg 49
+> (D57):** `Event`/`CustomEvent` + `addEventListener`/
+> `removeEventListener`/`dispatchEvent` over per-target listener stores —
+> registration-order dispatch with a microtask checkpoint; the DOM
+> bridge and fetch ride later Phase 3 slices. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
