@@ -27,9 +27,10 @@ use crate::engine::ScriptError;
 use crate::events;
 
 /// The per-node hidden property carrying the DOM state
-/// (`kind`/`attrs`/`kids`/`parent`/`text`). Page script could inspect or
-/// tamper with it — the v0 realm has no isolation beyond the seam (the
-/// recorded D56 refinement class); a malformed state fails closed.
+/// (`kind`/`tag`/`attrs`/`kids`/`parent`/`text` — `tag` is element-only,
+/// `text` text-only). Page script could inspect or tamper with it — the
+/// v0 realm has no isolation beyond the seam (the recorded D56 refinement
+/// class); a malformed state fails closed.
 const DOM_STATE_PROPERTY: &str = "__rowser_script_dom";
 
 /// The state `kind` values (the discriminator every reader checks).
@@ -38,9 +39,10 @@ const KIND_TEXT: &str = "text";
 pub(crate) const KIND_DOCUMENT: &str = "document";
 
 /// The step cap for every tree walk (the text-content collector, the
-/// `getElementById` search, and the ancestor guard): a tampered or cyclic
-/// tree fails closed instead of hanging (recorded refinement).
-const MAX_WALK_STEPS: u64 = 1_000_000;
+/// `getElementById` search, the selector query walks, and the ancestor
+/// guard): a tampered or cyclic tree fails closed instead of hanging
+/// (recorded refinement).
+pub(crate) const MAX_WALK_STEPS: u64 = 1_000_000;
 
 /// Installs the DOM-bridge globals into a fresh realm. Called from
 /// [`JsEngine::new`](crate::JsEngine::new); fail-closed — a construction
@@ -170,6 +172,20 @@ pub(crate) fn ancestor_chain(node: &JsObject, context: &mut Context) -> JsResult
     Err(type_error("the DOM parent chain is too deep"))
 }
 
+/// The state's `tag` data (element nodes only): the uppercased tag name
+/// the selector query (D62) matches type selectors against. Fail-closed on
+/// a non-string.
+pub(crate) fn state_tag(state: &JsObject, context: &mut Context) -> JsResult<String> {
+    let value = state.get(JsString::from("tag"), context)?;
+    if !value.is_string() {
+        return Err(type_error("the DOM node state is malformed"));
+    }
+    Ok(value
+        .as_string()
+        .map(|text| text.to_std_string_lossy())
+        .unwrap_or_default())
+}
+
 /// The state's `text` data (text nodes only). Fail-closed on a
 /// non-string.
 fn state_text(state: &JsObject, context: &mut Context) -> JsResult<String> {
@@ -209,7 +225,7 @@ fn require_node(object: &JsObject, context: &mut Context, who: &str) -> JsResult
 
 /// Validates a string argument (fail-closed — the browser DOMString
 /// coercion is a recorded refinement).
-fn require_string(value: &JsValue, who: &str) -> JsResult<String> {
+pub(crate) fn require_string(value: &JsValue, who: &str) -> JsResult<String> {
     if !value.is_string() {
         return Err(type_error(format!("{who} expects a string")));
     }
@@ -231,6 +247,11 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         .property(
             JsString::from("kind"),
             JsString::from(KIND_ELEMENT),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("tag"),
+            JsString::from(tag_upper.clone()),
             Attribute::all(),
         )
         .property(JsString::from("attrs"), attrs, Attribute::all())
@@ -262,6 +283,13 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     let id_set = native_function(context, "id", id_set_shim);
     let class_get = native_function(context, "className", class_get_shim);
     let class_set = native_function(context, "className", class_set_shim);
+    let query_selector =
+        native_function(context, "querySelector", crate::query::query_selector_shim);
+    let query_selector_all = native_function(
+        context,
+        "querySelectorAll",
+        crate::query::query_selector_all_shim,
+    );
 
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -315,6 +343,16 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         .property(
             JsString::from("dispatchEvent"),
             dispatch_event,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("querySelector"),
+            query_selector,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("querySelectorAll"),
+            query_selector_all,
             Attribute::all(),
         )
         .accessor(
@@ -401,6 +439,13 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
     let create_element = native_function(context, "createElement", create_element_shim);
     let create_text_node = native_function(context, "createTextNode", create_text_node_shim);
     let get_element_by_id = native_function(context, "getElementById", get_element_by_id_shim);
+    let query_selector =
+        native_function(context, "querySelector", crate::query::query_selector_shim);
+    let query_selector_all = native_function(
+        context,
+        "querySelectorAll",
+        crate::query::query_selector_all_shim,
+    );
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 9u32, Attribute::all())
@@ -418,6 +463,16 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from("getElementById"),
             get_element_by_id,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("querySelector"),
+            query_selector,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("querySelectorAll"),
+            query_selector_all,
             Attribute::all(),
         );
     let document = initializer.build();
@@ -477,7 +532,7 @@ fn detach(parent: &JsObject, child: &JsObject, context: &mut Context) -> JsResul
 
 /// Pushes an array's children onto a walk stack in reverse, so a
 /// pre-order stack pop visits them in document order.
-fn push_children_in_reverse(
+pub(crate) fn push_children_in_reverse(
     array: &JsArray,
     stack: &mut Vec<JsObject>,
     context: &mut Context,

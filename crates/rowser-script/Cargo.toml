@@ -17,3 +17,8 @@ boa_engine = { version = "0.22", default-features = false }
 # mirrors a parsed `Document` into the realm (D59). Path dependency; no
 # external crates.
 rowser-dom = { path = "../rowser-dom" }
+# The CSS selector subset (Tier C — our code, docs/decisions.md D2/D33):
+# `querySelector`/`querySelectorAll` parse their selector lists with
+# `rowser_css::parse_selector_list` (D62). Path dependency; no external
+# crates.
+rowser-css = { path = "../rowser-css" }
