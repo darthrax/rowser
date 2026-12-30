@@ -3988,6 +3988,7 @@ mod tests {
             "error-404",
             "faq",
             "fieldset-box",
+            "figure-caption",
             "filter-form",
             "footer",
             "footer-nav",
