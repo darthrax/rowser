@@ -20,7 +20,8 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > DOM, and resolves the cascade (v0, pinned over the fixture stylesheets),
 > `rowser-layout` builds the box tree from DOM + cascade and lays out the
 > CSS box model with block/inline flow (v0, pinned over the fixture pages;
-> flex/grid/position follow), and `rowser-app` renders real HTML files
+> tables lay out since leg 43 — D51; flex/grid/position follow), and
+> `rowser-app` renders real HTML files
 > headlessly through the full pipeline (`--render <html> <png>`: parse →
 > style → layout → display-list glue → rasterize, leg 16 D35), gated by a
 > second byte-compared reference over the box-model fixture; `rowser-app`
@@ -81,7 +82,9 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > adds batch 11 — nine structural and adjacency shapes: nested panel,
 > empty panel, padded percent, button pair, password input, footer
 > dark ink, text wrap ink, span highlight, heading scale — the suite
-> reaches the ~100-site target at one hundred fixtures), while the
+> reaches the ~100-site target at one hundred fixtures; leg 43 adds the
+> table layout algorithm (D51) and its first painted fixture,
+> data-table — 101 fixtures), while the
 > `scripts/verify.sh`
 > Rust gate is green. The agent control surface is recorded as
 > decision D49 (leg 41) — an MCP server plus a WebDriver-compatible
