@@ -300,6 +300,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "the anchor carries its identity (D39)"
         );

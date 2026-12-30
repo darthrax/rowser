@@ -81,6 +81,7 @@ use crate::form::{FormKey, FormState, ToggleKind};
 use crate::hit::{self, FocusState, RunPath};
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 use crate::scroll::{ScrollInput, ScrollState};
+use crate::submit;
 
 /// Title of the window.
 const WINDOW_TITLE: &str = "rowser";
@@ -331,19 +332,31 @@ impl WindowApp {
         }
     }
 
-    /// Handles one pressed keyboard event (leg 24, leg 25, leg 56):
+    /// Handles one pressed keyboard event (leg 24, leg 25, leg 56, leg 63):
     /// a focused text-editable control captures the key (form editing);
-    /// Space toggles a focused checkbox/radio; Enter/Space activate a
-    /// focused `<button>` (leg 56, D64 — the keyboard shape of the D60
-    /// windowed click dispatch); Enter activates a focused link (leg 62,
-    /// D70 — the keyboard shape of the D68 windowed link navigation);
-    /// otherwise the navigation keys scroll the page (D37). The
-    /// focused-control checks read the laid-out tree through
+    /// Enter in a text-like input submits its enclosing form (leg 63,
+    /// D71 — implicit submission); Space toggles a focused checkbox/radio;
+    /// Enter/Space activate a focused `<button>` (leg 56, D64 — the
+    /// keyboard shape of the D60 windowed click dispatch; a submit button
+    /// submits its form after the dispatch — leg 63, D71's ordering
+    /// posture — the D68/D70 dispatch-first shape); Enter activates a
+    /// focused link (leg 62, D70 — the keyboard shape of the D68 windowed
+    /// link navigation); otherwise the navigation keys scroll the page
+    /// (D37). The focused-control checks read the laid-out tree through
     /// [`hit::run_at`], so the placeholder (no page) and plain text never
     /// capture.
     fn apply_key(&mut self, key: &Key) {
         if self.focused_is_text_editable() {
-            self.apply_form_key(key);
+            if matches!(key, Key::Named(NamedKey::Enter)) {
+                // Leg 63 (D71): implicit submission — Enter in a text-like
+                // input submits the enclosing form (the search-form shape).
+                // A textarea stays inert: newline insertion is a recorded
+                // editing gap (v0's form_key does not map Enter to a
+                // newline), and browsers never submit a textarea on Enter.
+                self.submit_focused_form();
+            } else {
+                self.apply_form_key(key);
+            }
         } else if Self::is_space(key) && self.focused_is_toggleable() {
             // Leg 25: Space is the checkbox/radio activation key.
             if let Some(path) = self.focus.focused().cloned()
@@ -415,17 +428,19 @@ impl WindowApp {
             .is_some_and(|identity| identity.tag == "a" && identity.href.is_some())
     }
 
-    /// Dispatches the focused button's `click` (leg 56, D64): the event
-    /// loop only calls this while a `<button>` run is focused and the key
-    /// is an activation key. The run's element index is extracted before
-    /// the dispatch (the [`Self::apply_click`] owned-extraction precedent —
-    /// the run's borrow ends here) and the engine resolves it through the
+    /// Dispatches the focused button's `click` (leg 56, D64) and — leg 63
+    /// (D71) — submits its form when the button is a submit button: the
+    /// activation mirrors the click path (the D68/D70 ordering posture —
+    /// the dispatch fires first, the default action rides after). The run's
+    /// element index and the submit facts are extracted before the dispatch
+    /// (the [`Self::apply_click`] owned-extraction precedent — the run's
+    /// borrow ends here) and the engine resolves the index through the
     /// hydration element map (D60). Failures are reported and the window
-    /// survives (the D26 degrade-style policy — the same reporting shape
-    /// as the click path); no repaint — a v0 listener cannot affect pixels
+    /// survives (the D26 degrade-style policy — the same reporting shape as
+    /// the click path); no repaint — a v0 listener cannot affect pixels
     /// (D60: no realm→layout wiring yet).
     fn dispatch_focused_button(&mut self) {
-        let index = {
+        let (index, submit_facts) = {
             let Some(page) = self.page.as_ref() else {
                 return;
             };
@@ -435,20 +450,134 @@ impl WindowApp {
             let Some(run) = hit::run_at(page.result(), path) else {
                 return;
             };
-            run.identity.as_ref().map(|identity| identity.index)
+            let identity = run.identity.as_ref();
+            (
+                identity.map(|identity| identity.index),
+                identity
+                    .filter(|identity| submit::is_submit_button(identity))
+                    .and_then(|identity| identity.form.clone()),
+            )
         };
         let Some(index) = index else {
             return;
         };
-        let Some(script) = self.script.as_mut() else {
-            return;
+        if let Some(script) = self.script.as_mut() {
+            match script.dispatch_click(index) {
+                Ok(true) => {}
+                Ok(false) => eprintln!(
+                    "rowser-app: button activation hit no realm surface at element index {index}"
+                ),
+                Err(err) => eprintln!("rowser-app: button activation dispatch failed ({err})"),
+            }
+        }
+        // Leg 63 (D71): the default action — a submit button submits its
+        // form after the dispatch. A `<button type="button">` carries no
+        // facts: dispatch-only (the D64 semantics stand).
+        if let Some(facts) = submit_facts {
+            self.submit_form(&facts);
+        }
+    }
+
+    /// Submits the focused control's enclosing form (leg 63, D71): the
+    /// implicit-submission target — Enter in a text-like input. The form
+    /// facts extract from the focused run's identity; an input outside any
+    /// form (or a textarea — inert, the recorded editing gap) submits
+    /// nothing (the normal case — no noise).
+    fn submit_focused_form(&mut self) {
+        let facts = {
+            let Some(page) = self.page.as_ref() else {
+                return;
+            };
+            let Some(path) = self.focus.focused() else {
+                return;
+            };
+            hit::run_at(page.result(), path)
+                .and_then(|run| run.identity.as_ref())
+                .filter(|identity| identity.tag == "input")
+                .and_then(|identity| identity.form.clone())
         };
-        match script.dispatch_click(index) {
-            Ok(true) => {}
-            Ok(false) => eprintln!(
-                "rowser-app: button activation hit no realm surface at element index {index}"
-            ),
-            Err(err) => eprintln!("rowser-app: button activation dispatch failed ({err})"),
+        if let Some(facts) = facts {
+            self.submit_form(&facts);
+        }
+    }
+
+    /// Submits a form (leg 63, D71): collects the form's data from the
+    /// laid-out tree + live form state ([`submit::collect_form_data`]),
+    /// encodes it, and rides the D68 navigation surface — GET appends the
+    /// encoded data as the action URL's query; POST rides it as the body
+    /// (`application/x-www-form-urlencoded`). The action resolves against
+    /// the base URL like a link href (the D68 posture); a form without
+    /// `action` submits to the current document URL (HTML).
+    ///
+    /// Without a navigation surface the submission is a no-op (the D68
+    /// recorded v0 state — the check comes first so a file-based page
+    /// never reports resolution noise for forms it cannot submit).
+    /// Failures are reported and the window survives (the D26 degrade
+    /// policy — the mouse-click posture); a successful submission rebuilds
+    /// the windowed state over the fetched document (the D68
+    /// `apply_navigated_result` posture — form/focus/scroll reset).
+    fn submit_form(&mut self, facts: &rowser_layout::FormFacts) {
+        if self.navigation.is_none() {
+            return;
+        }
+        // The action URL: the form's `action` resolved against the base
+        // (the D68 link-resolution posture), or the current document URL
+        // when the form carries no action (HTML: the form submits to its
+        // own URL).
+        let action_url = match facts.action.as_deref() {
+            Some(action) => match self.resolve_link_url(action) {
+                Some(url) => url,
+                // The resolution failure is reported (resolve_link_url).
+                None => return,
+            },
+            None => match &self.base_url {
+                Some(url) => url.clone(),
+                None => {
+                    eprintln!(
+                        "rowser-app: the page has no base URL; cannot submit a form without an action"
+                    );
+                    return;
+                }
+            },
+        };
+        // The form data at its current values (edits/toggles/selections
+        // ride the live form state), encoded per the urlencoded serializer.
+        let encoded = {
+            let Some(page) = self.page.as_ref() else {
+                return;
+            };
+            submit::encode_form_data(&submit::collect_form_data(
+                &page.result().root,
+                &self.form,
+                facts.form_index,
+            ))
+        };
+        // The method policy: HTML default GET; `post` rides the body; any
+        // other token fail-closes (reported — v0 pins the shape out).
+        let result = match facts.method.as_deref() {
+            None | Some("get") => {
+                let url = submit::with_form_query(action_url.clone(), &encoded);
+                let Some(navigation) = self.navigation.as_mut() else {
+                    return;
+                };
+                navigation.navigate(&url)
+            }
+            Some("post") => {
+                let Some(navigation) = self.navigation.as_mut() else {
+                    return;
+                };
+                navigation.submit(&action_url, encoded.as_bytes())
+            }
+            Some(other) => {
+                eprintln!(
+                    "rowser-app: unsupported form method {other:?}; the form was not submitted"
+                );
+                return;
+            }
+        };
+        match result {
+            Ok(result) => self.apply_navigated_result(result),
+            Err(err) => eprintln!("rowser-app: form submission to {action_url} failed ({err})"),
         }
     }
 
@@ -779,6 +908,18 @@ impl WindowApp {
                 .filter(|identity| identity.tag == "a")
                 .and_then(|identity| identity.href.clone())
         });
+        // Leg 63 (D71): the hit run's submit-button facts — a `<button>`/
+        // `<input type="submit">` run's enclosing form facts — extracted
+        // with the link href before the mutation phase; the submission
+        // rides after the dispatch (the D68/D70 ordering posture). A
+        // submit button outside any form carries no facts (dispatch-only).
+        let submit_facts = target.as_ref().and_then(|hit| {
+            hit.run
+                .identity
+                .as_ref()
+                .filter(|identity| submit::is_submit_button(identity))
+                .and_then(|identity| identity.form.clone())
+        });
         if let Some(path) = toggle_path {
             changed |= self.toggle_at(&path);
         }
@@ -807,6 +948,13 @@ impl WindowApp {
         // rebuilds over the fetched document.
         if let Some(href) = link_href {
             self.navigate_to_link(&href);
+        }
+        // Leg 63 (D71): a clicked submit button submits its form — the
+        // default action rides after the dispatch (the D68/D70 ordering
+        // posture). The link branch above never names a submit button
+        // (the tags are disjoint), so the two defaults cannot collide.
+        if let Some(facts) = submit_facts {
+            self.submit_form(&facts);
         }
     }
 
@@ -2193,10 +2341,15 @@ mod tests {
 
     // --- Link navigation (leg 60, D68) ---------------------------------------
 
-    /// The navigation mock's shared request recorder: `(url, Cookie
-    /// header)` pairs in request order. The handle lives outside the mock
-    /// so a test reads it while the navigation surface owns the connector.
-    type NavCaptured = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    /// One recorded request's facts: `(url, Cookie header, method, body,
+    /// Content-Type header)` — leg 63 (D71) extended the D68 pair with
+    /// the request shape the form-submission tests read.
+    type NavRequestFacts = (String, Option<String>, String, Vec<u8>, Option<String>);
+
+    /// The navigation mock's shared request recorder: request facts in
+    /// request order. The handle lives outside the mock so a test reads
+    /// it while the navigation surface owns the connector.
+    type NavCaptured = Arc<Mutex<Vec<NavRequestFacts>>>;
 
     /// Navigation-surface test double: canned responses keyed by the exact
     /// request URL + request recorder (the D66 mock shape; the seam is
@@ -2225,10 +2378,13 @@ mod tests {
         fn exchange(&self, request: &rowser_net::Request) -> Result<Vec<u8>, rowser_net::NetError> {
             let url = request.url.to_string();
             let cookie = request.header("cookie").map(str::to_string);
+            let method = request.method.to_string();
+            let body = request.body.clone();
+            let content_type = request.header("content-type").map(str::to_string);
             self.captured
                 .lock()
                 .expect("the recorder mutex is not poisoned")
-                .push((url.clone(), cookie));
+                .push((url.clone(), cookie, method, body, content_type));
             self.responses.get(&url).cloned().ok_or_else(|| {
                 rowser_net::NetError::Connector(format!("no canned response for {url}"))
             })
@@ -2398,5 +2554,371 @@ mod tests {
         );
         assert_eq!(scroll.offset(), 0.0);
         assert_eq!(final_url, url, "the final URL tracks the fetched document");
+    }
+
+    // --- Form submission (leg 63, D71) ---------------------------------------
+    //
+    // The windowed form path: implicit submission (Enter in a text input),
+    // submit-button activation (click + keyboard), the form-data collection
+    // over the laid-out tree, and the request riding the D68 navigation
+    // surface (GET query / POST body).
+
+    /// Builds a windowed app over `html` with the navigation surface
+    /// injected and the document's base URL (the form-submission fixture
+    /// shape — the D68 `app_navigating` seam).
+    fn form_app(
+        html: &str,
+        base: Option<&str>,
+        pages: &[(&str, &str)],
+    ) -> (WindowApp, NavCaptured) {
+        let (mock, captured) = NavMock::new(pages);
+        let base = base
+            .map(Url::parse)
+            .transpose()
+            .expect("the base must parse");
+        let app = app_navigating(html, mock, base);
+        (app, captured)
+    }
+
+    /// Reads the recorded requests out of a nav capture handle.
+    fn recorded(captured: &NavCaptured) -> Vec<NavRequestFacts> {
+        captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone()
+    }
+
+    #[test]
+    fn should_submit_a_get_form_when_enter_is_pressed_in_its_text_input() {
+        // The search-form shape: Enter in the focused text input submits
+        // the enclosing form — the query carries the encoded value (space
+        // → +), the request is a GET, and the fetched page rebuilds.
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/search\"><input name=\"q\" value=\"ada lovelace\"></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/search?q=ada+lovelace", "<b>RESULTS</b>")],
+        );
+        // Click inside the input's value run (the form block sits at the
+        // body's pen; the measured run spans x 0..4.8 — the D39
+        // measure-before-derive discipline): it focuses.
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the input focuses");
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the form submitted");
+        assert_eq!(requests[0].0, "http://form.test/search?q=ada+lovelace");
+        assert_eq!(requests[0].2, "GET", "the method defaults to GET");
+        assert!(requests[0].3.is_empty(), "a GET carries no body");
+        // The fetched page rebuilt over the submission.
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "RESULTS");
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://form.test/search?q=ada+lovelace"),
+            "the base URL tracks the submitted page"
+        );
+    }
+
+    #[test]
+    fn should_not_submit_when_enter_is_pressed_in_an_input_outside_a_form() {
+        // The common page shape: a formless input's Enter does nothing
+        // (the normal case — no fetch, no noise).
+        let (mut app, captured) = form_app(
+            "<body><input name=\"q\" value=\"x\"></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/page?q=x", "X")],
+        );
+        // The measured run spans x 0..4.8 (the D39 discipline).
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(
+            recorded(&captured).is_empty(),
+            "a formless input submits nothing"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "", "the page survives");
+    }
+
+    #[test]
+    fn should_not_submit_a_textarea_on_enter() {
+        // Parity: Enter in a textarea never submits (it inserts a newline
+        // in a browser — newline insertion is a recorded editing gap, so
+        // the key stays inert here).
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><textarea name=\"t\"></textarea></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s?t=x", "X")],
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(
+            recorded(&captured).is_empty(),
+            "a textarea's Enter is inert"
+        );
+    }
+
+    #[test]
+    fn should_submit_with_the_edited_value() {
+        // The edited value rides the submission: typing into the focused
+        // input edits it (the D24 seam), and Enter submits the edited
+        // value, not the attribute's seed.
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><input name=\"q\" value=\"ab\"></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s?q=abc", "X")],
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Character("c".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0, "http://form.test/s?q=abc",
+            "the edited value submitted"
+        );
+    }
+
+    #[test]
+    fn should_submit_the_live_toggle_states_of_its_controls() {
+        // The live form state rides the submission: a clicked checkbox
+        // checks, a clicked radio checks, and the implicit Enter collects
+        // both plus the seed-valued text input.
+        // Geometry (the D39 measure-before-derive discipline — the probe
+        // dump settles it): the checkbox run "on" spans x 0..9.6, the
+        // radio run "2" x 9.6..14.4, the input run "z" x 14.4..19.2.
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><input type=\"checkbox\" name=\"c\">\
+             <input type=\"radio\" name=\"r\" value=\"2\">\
+             <input name=\"q\" value=\"z\"></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s?c=on&r=2&q=z", "X")],
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click(); // The checkbox: focus + toggle (checked).
+        app.cursor = Some(PhysicalPosition::new(11.0, 8.0));
+        app.apply_click(); // The radio: focus + check.
+        app.cursor = Some(PhysicalPosition::new(16.0, 8.0));
+        app.apply_click(); // The text input: focus.
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0, "http://form.test/s?c=on&r=2&q=z",
+            "the live toggle states + the seed value collected"
+        );
+    }
+
+    #[test]
+    fn should_submit_when_clicking_a_submit_button() {
+        // The explicit shape: a `<button>` (the HTML default type is
+        // submit) submits its form — its click dispatches first (the D68
+        // ordering posture), then the submission rides. A nameless form
+        // collects no data: the GET carries no query.
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><button>Go</button></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s", "<b>DONE</b>")],
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the button click submitted");
+        assert_eq!(requests[0].0, "http://form.test/s", "no data: no query");
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "DONE");
+    }
+
+    #[test]
+    fn should_not_submit_when_clicking_a_non_submit_button() {
+        // A `<button type="button">` dispatches its click but submits
+        // nothing (the D64 semantics stand — the form path reads the type).
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><button type=\"button\">Go</button></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s", "X")],
+        );
+        // The button's element id: document order body 0, form 1, button 2.
+        app.script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate(
+                "document.querySelectorAll('button')[0].addEventListener('click', function () { \
+                 window.__hits = (window.__hits || 0) + 1; });",
+            )
+            .expect("the registration evaluates");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "the click dispatched"
+        );
+        assert!(
+            recorded(&captured).is_empty(),
+            "a non-submit button submits nothing"
+        );
+    }
+
+    #[test]
+    fn should_submit_when_clicking_an_input_submit() {
+        // `<input type="submit">` is a submit button too: its click
+        // dispatches (the run carries its value text) and submits.
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><input type=\"submit\" value=\"Go\"></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s", "X")],
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the input-submit click submitted");
+        assert_eq!(requests[0].0, "http://form.test/s");
+    }
+
+    #[test]
+    fn should_submit_the_focused_submit_button_on_enter() {
+        // The keyboard shape (the D64/D70 ordering posture): Enter on the
+        // focused submit button dispatches its click and submits — the
+        // activation mirrors the click path. The mock serves nothing: both
+        // submissions fail and the page survives (the D26 degrade policy).
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><button id=\"go\">Go</button></form></body>",
+            Some("http://form.test/page"),
+            &[],
+        );
+        register_click_counter(&mut app, "go");
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click(); // Click: dispatch (hits 1) + a failed submission.
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "the clicking click dispatched"
+        );
+        app.apply_key(&Key::Named(NamedKey::Enter)); // Enter: dispatch + submission.
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(2.0),
+            "Enter activated the focused submit button"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(
+            requests.len(),
+            2,
+            "both activations attempted the submission"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "Go", "the page survived");
+    }
+
+    #[test]
+    fn should_post_when_the_form_method_is_post() {
+        // The POST shape: the body rides the request (encoded), the
+        // content type names the encoding, and the URL carries no query.
+        // The method attribute is case-insensitive — "POST" rides.
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\" method=\"POST\"><input name=\"q\" value=\"x\">\
+             <button>Go</button></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s", "X")],
+        );
+        app.cursor = Some(PhysicalPosition::new(8.0, 8.0));
+        // The button's run sits after the input's (measured): the input's
+        // "x" spans x 0..4.8, the button's "Go" x 4.8..14.4.
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the button click submitted");
+        assert_eq!(requests[0].0, "http://form.test/s", "no query on a POST");
+        assert_eq!(requests[0].2, "POST");
+        assert_eq!(requests[0].3, b"q=x", "the encoded body rides");
+        assert_eq!(
+            requests[0].4.as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+    }
+
+    #[test]
+    fn should_submit_to_the_document_url_when_the_form_has_no_action() {
+        // HTML: a form without `action` submits to the current document
+        // URL — the base URL carries the query.
+        let (mut app, captured) = form_app(
+            "<body><form><input name=\"q\" value=\"x\"></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/page?q=x", "X")],
+        );
+        // The measured run spans x 0..4.8 (the D39 discipline).
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "http://form.test/page?q=x");
+    }
+
+    #[test]
+    fn should_not_submit_a_form_without_action_or_base() {
+        // Fail closed: no action and no base URL — nothing to submit to
+        // (reported; the window survives — the D26 degrade policy).
+        let (mut app, captured) = form_app(
+            "<body><form><input name=\"q\" value=\"x\"></form></body>",
+            None,
+            &[("http://form.test/x", "X")],
+        );
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(
+            recorded(&captured).is_empty(),
+            "nowhere to submit: no fetch"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "", "the page survives");
+    }
+
+    #[test]
+    fn should_not_submit_without_a_navigation_surface() {
+        // The D68 recorded v0 state extends: without a navigation surface
+        // (the file/default entries), a submission is a no-op — the check
+        // comes first so a file-based page never reports noise for forms
+        // it cannot submit.
+        let mut app =
+            app_over("<body><form action=\"/s\"><input name=\"q\" value=\"x\"></form></body>");
+        // The measured run spans x 0..4.8 (the D39 discipline).
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(document_text(page.document()), "", "the page survives");
+        assert!(
+            app.focus.focused().is_some(),
+            "the focus survives the inert submission"
+        );
+    }
+
+    #[test]
+    fn should_collect_only_the_submitting_forms_controls() {
+        // The membership token: two forms share the action, but only the
+        // submitting form's controls collect (the parser-assigned form id
+        // keeps them distinct).
+        let (mut app, captured) = form_app(
+            "<body><form action=\"/s\"><input name=\"a\" value=\"1\"></form>\
+             <form action=\"/s\"><input name=\"b\" value=\"2\"></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/s?a=1", "X")],
+        );
+        // The first form's input run sits at the body's pen (measured:
+        // x 0..4.8 — the D39 discipline).
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0, "http://form.test/s?a=1",
+            "only the submitting form's control collected"
+        );
     }
 }

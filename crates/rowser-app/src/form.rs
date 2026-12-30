@@ -353,6 +353,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             fragments: Vec::new(),
             intrinsic_box: false,

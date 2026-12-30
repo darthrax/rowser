@@ -121,7 +121,36 @@ impl Navigation {
     /// assert_eq!(result.html, "AB");
     /// ```
     pub fn navigate(&mut self, url: &Url) -> Result<NavigationResult, NavError> {
-        let request = Request::get(url.clone());
+        self.fetch_request(Request::get(url.clone()))
+    }
+
+    /// Fetches `url` with a POST carrying `body` as
+    /// `application/x-www-form-urlencoded` (leg 63, D71 — the form
+    /// submission seam): the request shape the app's form path rides for
+    /// `method=post` forms.
+    ///
+    /// Cookies and redirects ride the client unchanged (D65/D66); the
+    /// clock is the shell's wall time (the D56 posture). The status is
+    /// reported verbatim (the D68 posture — error pages are a later
+    /// slice).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NavError::Net`] when the net stack fails (the D66
+    /// taxonomy rides through) and [`NavError::InvalidEncoding`] when the
+    /// body is not valid UTF-8 (v0 is UTF-8-only, fail-closed).
+    pub fn submit(&mut self, url: &Url, body: &[u8]) -> Result<NavigationResult, NavError> {
+        let mut request = Request::post(url.clone(), body.to_vec());
+        request.set_header("Content-Type", "application/x-www-form-urlencoded");
+        self.fetch_request(request)
+    }
+
+    /// The shared fetch-and-decode half of [`Self::navigate`] and
+    /// [`Self::submit`]: the client fetches with the shell's wall time
+    /// (the D56 posture) and the body decodes as UTF-8 fail-closed (the
+    /// D68 posture — v0 is UTF-8-only; encoding sniffing is a recorded
+    /// refinement).
+    fn fetch_request(&mut self, request: Request) -> Result<NavigationResult, NavError> {
         let response = self
             .client
             .fetch(&request, wall_now_ms())
@@ -151,15 +180,18 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
-    /// The shared request recorder: `(url, Cookie header)` pairs in
-    /// request order. The handle lives outside the mock so a test can
-    /// read it while the navigation surface owns the connector.
-    type Captured = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    /// The shared request recorder: request facts in request order —
+    /// `(url, Cookie header, method, body, Content-Type header)` (leg 63,
+    /// D71 extended the tuple with the request shape the form-submission
+    /// tests read; the D68 link tests read the first two). The handle
+    /// lives outside the mock so a test can read it while the navigation
+    /// surface owns the connector.
+    type Captured = Arc<Mutex<Vec<(String, Option<String>, String, Vec<u8>, Option<String>)>>>;
 
     /// A canned-response connector + request recorder (the D66/D67 mock
     /// shape): responses keyed by the exact request URL; every request's
-    /// URL and `Cookie` header captured through a mutex (the seam is
-    /// `Send + Sync`).
+    /// URL, `Cookie` header, method, body, and `Content-Type` header
+    /// captured through a mutex (the seam is `Send + Sync`).
     struct MockConnector {
         responses: BTreeMap<String, Vec<u8>>,
         captured: Captured,
@@ -184,10 +216,13 @@ mod tests {
         fn exchange(&self, request: &Request) -> Result<Vec<u8>, NetError> {
             let url = request.url.to_string();
             let cookie = request.header("cookie").map(str::to_string);
+            let method = request.method.to_string();
+            let body = request.body.clone();
+            let content_type = request.header("content-type").map(str::to_string);
             self.captured
                 .lock()
                 .expect("the recorder mutex is not poisoned")
-                .push((url.clone(), cookie));
+                .push((url.clone(), cookie, method, body, content_type));
             self.responses
                 .get(&url)
                 .cloned()
@@ -323,5 +358,74 @@ mod tests {
             .expect("the 404 body must still decode");
         assert_eq!(result.status, 404);
         assert_eq!(result.html, "AB");
+    }
+
+    // Leg 63 (D71): the form-submission seam — `submit` POSTs the body
+    // with the application/x-www-form-urlencoded content type; the
+    // request shape rides the client unchanged (D65/D66: cookies,
+    // redirects, automatic Content-Length framing).
+
+    #[test]
+    fn should_submit_a_post_with_the_urlencoded_content_type() {
+        let (connector, captured) = MockConnector::new(&[(
+            "http://nav.test/search",
+            response(200, "OK", &[], b"<b>AB</b>"),
+        )]);
+        let mut navigation = Navigation::new(connector);
+        let result = navigation
+            .submit(
+                &Url::parse("http://nav.test/search").unwrap(),
+                b"q=ada+lovelace",
+            )
+            .expect("the canned page must fetch");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.html, "<b>AB</b>");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].2, "POST", "the method is POST");
+        assert_eq!(requests[0].3, b"q=ada+lovelace", "the body rides");
+        assert_eq!(
+            requests[0].4.as_deref(),
+            Some("application/x-www-form-urlencoded"),
+            "the content type names the encoding"
+        );
+    }
+
+    #[test]
+    fn should_ride_redirects_and_cookies_on_submit() {
+        // The D66 policy rides the submit unchanged: a 302 redirects (the
+        // classic browser shape converts the POST to a GET) and the jar's
+        // cookies ride the chain's next request.
+        let (connector, captured) = MockConnector::new(&[
+            (
+                "http://nav.test/submit",
+                response(
+                    302,
+                    "Found",
+                    &[("Location", "/done"), ("Set-Cookie", "sess=1")],
+                    b"",
+                ),
+            ),
+            ("http://nav.test/done", response(200, "OK", &[], b"BB")),
+        ]);
+        let mut navigation = Navigation::new(connector);
+        let result = navigation
+            .submit(&Url::parse("http://nav.test/submit").unwrap(), b"q=1")
+            .expect("the redirect chain must complete");
+        assert_eq!(result.final_url.to_string(), "http://nav.test/done");
+        assert_eq!(result.html, "BB");
+        let requests = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].1.as_deref(),
+            Some("sess=1"),
+            "the jar rides the redirect's next request"
+        );
     }
 }

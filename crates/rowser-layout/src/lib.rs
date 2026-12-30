@@ -44,7 +44,7 @@ mod style;
 mod values;
 
 pub use box_tree::{
-    BoxChild, InlineRun, InlineSegment, LayoutBox, RunIdentity, build, set_run_text,
+    BoxChild, FormFacts, InlineRun, InlineSegment, LayoutBox, RunIdentity, build, set_run_text,
 };
 pub use layout::{
     LaidBox, LaidChild, LaidInline, LaidLine, LaidRun, LaidSegment, LayoutError, LayoutResult,

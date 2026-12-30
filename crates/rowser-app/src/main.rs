@@ -26,6 +26,7 @@ mod render_page;
 mod sample;
 mod screenshot;
 mod scroll;
+mod submit;
 mod window;
 
 /// Command-line mode selected by the arguments passed to the binary.

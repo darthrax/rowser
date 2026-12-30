@@ -113,10 +113,12 @@ pub struct RunIdentity {
     /// The link target of an `<a href>` run (None for other tags, and for
     /// an anchor without `href`).
     pub href: Option<String>,
-    /// The `type` of an `<input>` run, ASCII-lowercased and defaulting to
-    /// `"text"` when the attribute is missing (HTML semantics); `None` for
-    /// every other tag. Leg 24: the app reads the focused control's type
-    /// from the identity to decide editability without the DOM.
+    /// The `type` of an `<input>` or `<button>` run, ASCII-lowercased
+    /// and defaulting to `"text"` (input) or `"submit"` (button) when the
+    /// attribute is missing (HTML semantics; leg 63, D71 extended the
+    /// button half); `None` for every other tag. Leg 24: the app reads
+    /// the focused control's type from the identity to decide editability
+    /// without the DOM.
     pub input_type: Option<String>,
     /// The `name` attribute of a form control run (leg 25): the radio
     /// group key the app spreads a check over; `None` for non-controls
@@ -139,6 +141,30 @@ pub struct RunIdentity {
     /// (`FormState`, D42's hybrid); this is the attribute's seed — the
     /// `checked` seed's select counterpart.
     pub selected: Option<usize>,
+    /// The submission facts of the run's nearest enclosing `<form>` (leg
+    /// 63, D71): `None` outside any form. The app submits a control's
+    /// form from the laid-out tree alone (the `name`/`checked`/`options`
+    /// precedent, D43).
+    pub form: Option<FormFacts>,
+}
+
+/// The submission facts of a run's nearest enclosing `<form>` (leg 63,
+/// D71): what the app needs to submit the form from the laid-out tree —
+/// the form's parser-assigned id as the membership token (two forms with
+/// identical action/method stay distinct), its `action` attribute as-is
+/// (`None` → the form submits to the current document URL — HTML), and
+/// its `method` attribute ASCII lowercased (HTML: the method attribute is
+/// case-insensitive; `None` → GET — the HTML default).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormFacts {
+    /// The enclosing form's parser-assigned element id (the D60 token).
+    pub form_index: usize,
+    /// The form's `action` attribute as-is; `None` when the form carries
+    /// no `action` (HTML: the form submits to the current document URL).
+    pub action: Option<String>,
+    /// The form's `method` attribute ASCII lowercased; `None` when absent
+    /// (HTML default: GET).
+    pub method: Option<String>,
 }
 
 /// Builds the layout tree for `document` under `sheet`: the root box is the
@@ -262,13 +288,13 @@ fn process_nodes(
                                 group.pending.push(PendingPart {
                                     text: value,
                                     style: style.clone(),
-                                    identity: Some(identity_for(element)),
+                                    identity: Some(identity_for(element, ancestors)),
                                 });
                             }
                         } else {
                             let mut chain: Vec<&Element> = ancestors.to_vec();
                             chain.push(element);
-                            let identity = Some(identity_for(element));
+                            let identity = Some(identity_for(element, ancestors));
                             process_nodes(
                                 &element.children,
                                 &style,
@@ -300,8 +326,9 @@ fn process_nodes(
 }
 
 /// The interaction identity of an inline element (D39): its tag, plus the
-/// `href` target for anchors and the normalized `type` for inputs (leg 24).
-fn identity_for(element: &Element) -> RunIdentity {
+/// `href` target for anchors, the normalized `type` for inputs and buttons,
+/// and the enclosing form's submission facts (leg 63, D71).
+fn identity_for(element: &Element, ancestors: &[&Element]) -> RunIdentity {
     // Leg 34: the option list and the chosen option's index ride the
     // identity so the app can step the selection without the DOM (the
     // `name`/`checked` precedent, D43). Fail closed: select-only.
@@ -318,16 +345,26 @@ fn identity_for(element: &Element) -> RunIdentity {
         } else {
             None
         },
-        input_type: if element.name == "input" {
+        input_type: match element.name.as_str() {
+            "input" =>
             // HTML semantics: a missing `type` defaults to "text".
-            Some(
+            {
+                Some(
+                    element
+                        .attribute("type")
+                        .unwrap_or("text")
+                        .to_ascii_lowercase(),
+                )
+            }
+            // Leg 63 (D71): a `<button>`'s type rides the identity too —
+            // the HTML default is "submit" when the attribute is missing.
+            "button" => Some(
                 element
                     .attribute("type")
-                    .unwrap_or("text")
+                    .unwrap_or("submit")
                     .to_ascii_lowercase(),
-            )
-        } else {
-            None
+            ),
+            _ => None,
         },
         name: if is_control(&element.name) {
             // Leg 25: the control's `name` attribute — the radio group
@@ -348,7 +385,27 @@ fn identity_for(element: &Element) -> RunIdentity {
             && element.attribute("checked").is_some(),
         options,
         selected,
+        form: form_facts(ancestors),
     }
+}
+
+/// The submission facts of the nearest enclosing `<form>` (leg 63, D71):
+/// the innermost ancestor form owns the run (HTML forbids nested forms,
+/// but the parser keeps them as plain elements — the nearest ancestor is
+/// the form owner). `None` outside any form.
+fn form_facts(ancestors: &[&Element]) -> Option<FormFacts> {
+    // `ancestors` runs outermost-first; the innermost match wins.
+    let form = ancestors
+        .iter()
+        .rev()
+        .find(|ancestor| ancestor.name == "form")?;
+    Some(FormFacts {
+        form_index: form.id,
+        action: form.attribute("action").map(str::to_owned),
+        method: form
+            .attribute("method")
+            .map(|method| method.to_ascii_lowercase()),
+    })
 }
 
 /// A `<select>`'s options (leg 34): the option texts in document order,
@@ -704,6 +761,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "the <span> carries its tag identity"
         );
@@ -750,6 +808,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             })
         );
         assert_eq!(
@@ -763,6 +822,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "an <a> without href is not a link target"
         );
@@ -777,6 +837,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             })
         );
     }
@@ -816,6 +877,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             })
         );
     }
@@ -1041,6 +1103,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "unknown inline tags keep their identity"
         );
@@ -1075,6 +1138,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "the input carries its tag identity"
         );
@@ -1097,6 +1161,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             })
         );
         // An explicit value wins.
@@ -1123,6 +1188,7 @@ mod tests {
                 checked: true,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "the checkbox carries its name and checked seed"
         );
@@ -1140,6 +1206,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             })
         );
         // Checkedness is gated on the checkbox/radio types: a text input
@@ -1158,6 +1225,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "a text input's checked attribute carries no checkedness"
         );
@@ -1175,6 +1243,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "fail closed: only form controls carry toggle metadata"
         );
@@ -1213,6 +1282,7 @@ mod tests {
                 checked: false,
                 options: vec!["Red".to_owned(), "Green".to_owned(), "Blue".to_owned()],
                 selected: Some(1),
+                form: None,
             })
         );
     }
@@ -1325,6 +1395,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             })
         );
     }
@@ -1340,11 +1411,13 @@ mod tests {
                 tag: "button".to_owned(),
                 index: 1,
                 href: None,
-                input_type: None,
+                // Leg 63 (D71): the button type rides the identity.
+                input_type: Some("submit".to_owned()),
                 name: None,
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             })
         );
     }
@@ -1376,6 +1449,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "the control keeps its own identity inside the label"
         );
@@ -1390,6 +1464,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "the label text carries the label identity"
         );
@@ -1424,6 +1499,7 @@ mod tests {
                 checked: false,
                 options: Vec::new(),
                 selected: None,
+                form: None,
             }),
             "the empty input keeps its identity"
         );
@@ -1517,16 +1593,18 @@ mod tests {
     }
 
     #[test]
-    fn should_not_carry_an_input_type_outside_inputs() {
+    fn should_not_carry_an_input_type_outside_inputs_and_buttons() {
+        // Leg 63 (D71) extends the pair: `<input>` and `<button>` carry
+        // an input_type; every other tag stays `None`.
         let root = build_html(
             "<body><textarea>hi</textarea><select><option>A</option></select>\
-             <button>B</button><span>C</span></body>",
+             <span>C</span></body>",
         );
         let runs = &first_inline(&root)[0].runs;
         assert_eq!(
             input_types(runs),
-            vec![None, None, None, None],
-            "only <input> carries an input_type"
+            vec![None, None, None],
+            "only <input>/<button> carry an input_type"
         );
     }
 
@@ -1567,5 +1645,126 @@ mod tests {
         );
         // A refused path changes nothing.
         assert_eq!(run_texts(&block_inline(first_block(&root))[0].runs), ["AB"]);
+    }
+
+    // Leg 63 (D71): form association — a run inside a `<form>` carries the
+    // form's submission facts on its identity (the form's parser-assigned
+    // id as the membership token, its `action` as-is, its `method` ASCII
+    // lowercased), so the app can submit the form from the laid-out tree
+    // alone (the `name`/`checked`/`options` precedent, D43). The `<button>`
+    // type rides the identity too (HTML default: "submit").
+
+    #[test]
+    fn should_capture_form_facts_on_a_control_inside_a_form() {
+        // Document order: body 0, form 1, input 2 (the D60 convention).
+        let root = build_html(
+            "<body><form action=\"/search\" method=\"POST\"><input name=\"q\" value=\"x\"></form></body>",
+        );
+        // The form is a block: its control run lives in its own inline group.
+        let form = first_block(&root);
+        let runs = &block_inline(form)[0].runs;
+        assert_eq!(run_texts(runs), ["x"], "the control's value run");
+        assert_eq!(
+            runs[0].identity.as_ref().and_then(|id| id.form.clone()),
+            Some(FormFacts {
+                form_index: 1,
+                action: Some("/search".to_owned()),
+                method: Some("post".to_owned()),
+            }),
+            "the control carries its form's facts; the method lowercases"
+        );
+    }
+
+    #[test]
+    fn should_capture_form_facts_on_any_inline_run_inside_a_form() {
+        // The association is uniform: every inline run inside the form
+        // carries it (a span's text run included), not only controls.
+        let root = build_html(
+            "<body><form action=\"/s\"><span>hi</span><input name=\"q\" value=\"x\"></form></body>",
+        );
+        let form = first_block(&root);
+        let runs = &block_inline(form)[0].runs;
+        assert_eq!(run_texts(runs), ["hi", "x"]);
+        for run in runs {
+            assert_eq!(
+                run.identity.as_ref().and_then(|id| id.form.clone()),
+                Some(FormFacts {
+                    form_index: 1,
+                    action: Some("/s".to_owned()),
+                    method: None,
+                }),
+                "every run inside the form carries its facts"
+            );
+        }
+    }
+
+    #[test]
+    fn should_capture_no_form_facts_outside_a_form() {
+        // A control and a link outside any form carry no facts (the
+        // common page shape — the field stays `None`).
+        let root = build_html("<body><input name=\"q\"><a href=\"x\">L</a></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert!(
+            runs.iter()
+                .all(|run| run.identity.as_ref().is_some_and(|id| id.form.is_none())),
+            "no form owner: no facts"
+        );
+    }
+
+    #[test]
+    fn should_let_the_nearest_form_own_a_control() {
+        // HTML forbids nested forms, but the parser keeps them as plain
+        // elements: the innermost ancestor form owns the control.
+        // Document order: body 0, outer form 1, inner form 2, input 3.
+        let root = build_html(
+            "<body><form action=\"/outer\"><form action=\"/inner\"><input name=\"q\"></form></form></body>",
+        );
+        // The inner form is the outer form's first block child.
+        let outer = first_block(&root);
+        let inner = first_block(outer);
+        let runs = &block_inline(inner)[0].runs;
+        assert_eq!(
+            runs[0].identity.as_ref().and_then(|id| id.form.clone()),
+            Some(FormFacts {
+                form_index: 2,
+                action: Some("/inner".to_owned()),
+                method: None,
+            }),
+            "the nearest form owns the control"
+        );
+    }
+
+    #[test]
+    fn should_capture_a_form_without_action_or_method() {
+        // The form exists but carries no attributes: the facts are
+        // present with `None` action (HTML: the form submits to the
+        // current document URL) and `None` method (HTML default: GET).
+        let root = build_html("<body><form><input name=\"q\"></form></body>");
+        let form = first_block(&root);
+        let runs = &block_inline(form)[0].runs;
+        assert_eq!(
+            runs[0].identity.as_ref().and_then(|id| id.form.clone()),
+            Some(FormFacts {
+                form_index: 1,
+                action: None,
+                method: None,
+            }),
+            "the bare form's facts ride with None fields"
+        );
+    }
+
+    #[test]
+    fn should_carry_the_button_type_with_submit_as_default() {
+        // Leg 63 (D71): a `<button>`'s type rides the identity like an
+        // input's — the HTML default is "submit" when the attribute is
+        // missing, and the value lowercases (the method attribute's
+        // case-insensitivity shape).
+        let root = build_html("<body><button>B</button><button type=\"BUTTON\">C</button></body>");
+        let runs = &first_inline(&root)[0].runs;
+        assert_eq!(
+            input_types(runs),
+            vec![Some("submit"), Some("button")],
+            "the button type rides; missing defaults to submit"
+        );
     }
 }
