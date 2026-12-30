@@ -124,7 +124,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > at-target (registration order), and a bubble phase (innermost outward,
 > gated on `bubbles`) — with the window joining the path via the document
 > root, so window/body delegation listeners fire for bubbled events and
-> windowed clicks; fetch rides a later Phase 3 slice. This repository holds
+> windowed clicks. **Selector queries v0 landed at leg 54 (D62):**
+> `querySelector`/`querySelectorAll` walk the realm tree over the
+> `rowser-css` selector subset (type/class/id/universal, descendant/child
+> combinators, comma lists) — the first match or `null`, the document-order
+> match array, the root itself never matching; fetch rides a later Phase 3
+> slice. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
