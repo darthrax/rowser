@@ -53,7 +53,7 @@ pub(crate) fn hydrate(
 /// The hydration walk: resolve the realm body, clear it, and mirror the
 /// source content onto it (the worklist keeps every step iterative).
 fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap<usize, JsObject>> {
-    let body = realm_body(context)?;
+    let body = realm_body(context, "hydrate into")?;
     clear_children(&body, context)?;
     let content = find_body(document).unwrap_or(&document.children);
     // D60: the element map — source element id → realm element — rebuilt
@@ -87,13 +87,15 @@ fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap
 }
 
 /// Resolves the realm's `document.body` as an element node (fail-closed on
-/// a missing, replaced, or tampered document/body — the D56 class).
-fn realm_body(context: &mut Context) -> JsResult<JsObject> {
+/// a missing, replaced, or tampered document/body — the D56 class). The
+/// `purpose` labels the failure message (the hydration walk and the D83
+/// snapshot walk share the resolution).
+pub(crate) fn realm_body(context: &mut Context, purpose: &str) -> JsResult<JsObject> {
     let global = context.global_object();
     let document = global
         .get(JsString::from("document"), context)?
         .as_object()
-        .ok_or_else(|| type_error("the realm has no document to hydrate into"))?;
+        .ok_or_else(|| type_error(format!("the realm has no document to {purpose}")))?;
     let body = document
         .get(JsString::from("body"), context)?
         .as_object()

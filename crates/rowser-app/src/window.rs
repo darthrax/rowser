@@ -97,7 +97,8 @@ use rowser_net::{
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
-    FetchOutcome, JsEngine, PendingFetch, ScriptError, StorageWriteKind, StorageWriteOp,
+    FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, StorageWriteKind,
+    StorageWriteOp,
 };
 use rowser_shell::{NavError, Navigation, NavigationResult};
 use rowser_storage::Storage;
@@ -195,6 +196,14 @@ struct WindowApp {
     /// fresh surface replaces the current one (the realm restarts —
     /// the D59 page-load semantics).
     script_epoch: Instant,
+    /// The baseline realm signature (leg 75, D83): the canonical signature
+    /// of the realm state the presented layout represents — captured
+    /// between hydration and the page-load script pass at both surface
+    /// build sites. The tick's sync step compares the realm's current
+    /// signature against it; a mismatch re-lays-out the page from the
+    /// realm snapshot (and the baseline advances to the snapshot's).
+    /// `None` without a script surface (the placeholder state).
+    realm_signature: Option<String>,
     /// The navigation surface (leg 60, D68): the shell's navigation core
     /// over the net stack — clicked links navigate through it. `None`
     /// mirrors the recorded v0 state: the windowed entry presents
@@ -342,6 +351,84 @@ impl WindowApp {
         {
             eprintln!("rowser-app: the script tick's job checkpoint failed ({err})");
         }
+        // D83: the realm→layout sync — the DOM writes the tick's steps
+        // made (timer/fetch/XHR handler writes, the classList surface)
+        // ride the page: the snapshot's signature gate decides the
+        // re-layout.
+        self.sync_realm_to_page();
+    }
+
+    /// One windowed realm→layout sync pass (leg 75, D83): snapshot the
+    /// realm, compare the canonical signature against the baseline the
+    /// presented layout represents, and on a change re-lay-out the page
+    /// from the snapshot document — committing the snapshot's element map
+    /// (the identity pairing — the snapshot's document-order ids replace
+    /// the parser's ids in the presented tree), resetting the interaction
+    /// state (a structural change invalidates every run path — the
+    /// navigation posture, D68), re-clamping the scroll, and re-presenting.
+    ///
+    /// Report-and-continue (the D26/D73 posture): a seam failure reports
+    /// and the window survives with the presented page — the baseline
+    /// stands, so the next tick retries. An unchanged realm is a no-op
+    /// (the signature gate).
+    fn sync_realm_to_page(&mut self) {
+        let Some(baseline) = self.realm_signature.clone() else {
+            return;
+        };
+        let snapshot = {
+            let Some(script) = self.script.as_mut() else {
+                return;
+            };
+            match script.document_snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    eprintln!("rowser-app: the script tick could not snapshot the realm ({err})");
+                    return;
+                }
+            }
+        };
+        if snapshot.signature == baseline {
+            return;
+        }
+        let RealmSnapshot {
+            document,
+            signature,
+        } = snapshot;
+        let (width, height) = self.canvas;
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        {
+            let Some(page) = self.page.as_mut() else {
+                return;
+            };
+            if let Err(err) = page.replace_document(document, width, &text) {
+                eprintln!(
+                    "rowser-app: the script tick could not re-lay-out the page from the realm snapshot ({err})"
+                );
+                return;
+            }
+        }
+        // The identity pairing: the element map commits with the re-layout
+        // (the snapshot's ids only line up once the tree carries them).
+        if let Some(script) = self.script.as_mut()
+            && let Err(err) = script.commit_realm_snapshot()
+        {
+            eprintln!(
+                "rowser-app: the script tick could not commit the realm snapshot's element map ({err})"
+            );
+        }
+        // The interaction state resets (the navigation posture — a
+        // structural change invalidates every run path, D68) and the
+        // scroll re-clamps to the re-laid-out content.
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        if let Some(page) = self.page.as_ref() {
+            self.scroll.resize(page.content_height(), height as f32);
+        }
+        self.realm_signature = Some(signature);
+        self.repaint();
     }
 
     /// One windowed fetch-drain pass (leg 67, D75; the D76 XHR entries
@@ -1461,6 +1548,21 @@ impl WindowApp {
             self.script = outgoing;
             return;
         }
+        // D83: the baseline signature — captured between hydration and the
+        // page-load script pass (the surface-build order): the page-load
+        // writes that follow diverge from it and the first tick's sync
+        // re-lays-out the page from the realm snapshot.
+        let realm_signature = match script.realm_signature() {
+            Ok(signature) => signature,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: navigation to {} fetched, but the realm baseline failed to read ({err})",
+                    result.final_url
+                );
+                self.script = outgoing;
+                return;
+            }
+        };
         // D73: the page-load script step over the fetched document — the
         // new page's inline scripts execute; failures report and the page
         // survives (report-and-continue).
@@ -1484,6 +1586,7 @@ impl WindowApp {
         self.page = Some(page);
         self.script = Some(script);
         self.script_epoch = script_epoch;
+        self.realm_signature = Some(realm_signature);
         self.storage_origin = bound_origin;
         self.scroll = ScrollState::new(content_height, height as f32);
         self.focus = FocusState::new();
@@ -2031,27 +2134,34 @@ fn apply_session_write(
     }
 }
 
-/// Builds the page's script surface (D60 + D73 + D79): a fresh engine,
-/// the storage binding when the document URL carries an origin (the
-/// preload rides the store + the session map — [`bind_page_storage`]),
-/// hydration, the page-load script pass, and the page-load storage
-/// drain. Returns the engine and the bound origin (`None` while the
-/// page carries no storage binding). Fail-fast at the realm level (the
-/// D36 discipline — the callers map it onto their own failure paths);
-/// the storage side degrades with a report (D26).
+/// Builds the page's script surface (D60 + D73 + D79 + D83): a fresh
+/// engine, the storage binding when the document URL carries an origin
+/// (the preload rides the store + the session map — [`bind_page_storage`]),
+/// hydration, the baseline realm signature (the realm state the presented
+/// layout represents — captured between hydration and the page-load
+/// script pass), the page-load script pass, and the page-load storage
+/// drain. Returns the engine, the bound origin (`None` while the page
+/// carries no storage binding), and the baseline signature. Fail-fast at
+/// the realm level (the D36 discipline — the callers map it onto their
+/// own failure paths); the storage side degrades with a report (D26).
 fn build_script_surface(
     document: &rowser_dom::Document,
     origin_label: &str,
     url: Option<&Url>,
     storage: &mut Option<Storage>,
     session: &mut BTreeMap<String, Vec<(String, String)>>,
-) -> Result<(JsEngine, Option<String>), WindowError> {
+) -> Result<(JsEngine, Option<String>, String), WindowError> {
     let mut script = JsEngine::new().map_err(WindowError::Script)?;
     let bound_origin = bind_page_storage(&mut script, url, storage, session);
     script.hydrate(document).map_err(WindowError::Script)?;
+    // D83: the baseline signature — the realm state the presented layout
+    // represents (the hydrated mirror). The page-load script writes that
+    // follow diverge from it, and the first tick's sync re-lays-out the
+    // page from the realm snapshot.
+    let realm_signature = script.realm_signature().map_err(WindowError::Script)?;
     execute_page_scripts(&mut script, document, origin_label);
     drain_storage_writes(&mut script, storage, bound_origin.as_deref(), session);
-    Ok((script, bound_origin))
+    Ok((script, bound_origin, realm_signature))
 }
 
 /// Builds the net request for one queued fetch (leg 67, D75; leg 73, D81
@@ -2184,7 +2294,7 @@ pub(crate) fn run(
     };
     let mut storage = None;
     let mut session = BTreeMap::new();
-    let (script, bound_origin) =
+    let (script, bound_origin, realm_signature) =
         build_script_surface(page.document(), &origin, url, &mut storage, &mut session)?;
     // D74: the realm's wall-clock origin — the realm's virtual clock
     // (D56) counts milliseconds from the surface's build.
@@ -2200,6 +2310,7 @@ pub(crate) fn run(
         page: Some(page),
         script: Some(script),
         script_epoch,
+        realm_signature: Some(realm_signature),
         navigation,
         base_url,
         csp,
@@ -2339,7 +2450,7 @@ mod tests {
         let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
         let mut storage = storage;
         let mut session = session;
-        let (script, bound_origin) = build_script_surface(
+        let (script, bound_origin, realm_signature) = build_script_surface(
             page.document(),
             "the test page",
             url,
@@ -2357,6 +2468,7 @@ mod tests {
             page: Some(page),
             script: Some(script),
             script_epoch: Instant::now(),
+            realm_signature: Some(realm_signature),
             navigation: None,
             base_url: None,
             csp: None,
@@ -2903,6 +3015,201 @@ mod tests {
         assert!(
             app.next_wake().is_none(),
             "the queue is empty — the loop falls back to idle"
+        );
+    }
+
+    // --- The realm→layout sync (leg 75, D83) --------------------------------
+    //
+    // The realm's DOM writes ride the page: the tick's sync step snapshots
+    // the realm, compares the canonical signature against the baseline the
+    // presented layout represents, and re-lays-out the page from the
+    // snapshot on a change (the element map commits with the re-layout —
+    // the identity pairing). Report-and-continue throughout (D26/D73).
+
+    /// The first element with `tag` in the document (the snapshot
+    /// structure assertion surface — D83).
+    fn find_element<'a>(
+        document: &'a rowser_dom::Document,
+        tag: &str,
+    ) -> Option<&'a rowser_dom::Element> {
+        fn walk<'a>(node: &'a rowser_dom::Node, tag: &str) -> Option<&'a rowser_dom::Element> {
+            match node {
+                rowser_dom::Node::Element(element) => {
+                    if element.name == tag {
+                        return Some(element);
+                    }
+                    element.children.iter().find_map(|child| walk(child, tag))
+                }
+                rowser_dom::Node::Text(_)
+                | rowser_dom::Node::Doctype(_)
+                | rowser_dom::Node::Comment(_) => None,
+            }
+        }
+        document.children.iter().find_map(|node| walk(node, tag))
+    }
+
+    /// An element's text content (the descendants' text, document order).
+    fn element_text(element: &rowser_dom::Element) -> String {
+        fn walk(node: &rowser_dom::Node, out: &mut String) {
+            match node {
+                rowser_dom::Node::Text(text) => out.push_str(&text.text),
+                rowser_dom::Node::Element(element) => {
+                    for child in &element.children {
+                        walk(child, out);
+                    }
+                }
+                rowser_dom::Node::Doctype(_) | rowser_dom::Node::Comment(_) => {}
+            }
+        }
+        let mut out = String::new();
+        for child in &element.children {
+            walk(child, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn should_relay_out_a_page_load_script_dom_write_on_the_first_tick() {
+        // D83: the page-load script's DOM write (the append after the
+        // hydration — the baseline the presented layout represents) rides
+        // the first tick's sync: the page re-lays-out from the realm
+        // snapshot and the appended paragraph's ink reaches the page.
+        let mut app = app_over(
+            "<body><script>var d = document.createElement('p'); \
+             d.textContent = 'ABC'; document.body.appendChild(d);</script></body>",
+        );
+        let before_height = app.page.as_ref().expect("the page exists").content_height();
+        assert_eq!(
+            before_height, 0.0,
+            "the script element contributes no height (the D34 SKIP_TAGS)"
+        );
+        app.tick_scripts_at(0);
+        let page = app.page.as_ref().expect("the page exists");
+        assert_eq!(
+            page.content_height(),
+            16.0,
+            "the appended paragraph lays out as one 16 px line"
+        );
+        let paragraph = find_element(page.document(), "p").expect("the appended p element");
+        assert_eq!(
+            element_text(paragraph),
+            "ABC",
+            "the snapshot document carries the appended content"
+        );
+        // The probe-measured ink (the D39/D44 measure-before-derive
+        // discipline): the "ABC" line lays out at the body level — the ink
+        // runs x 0–16 and 17–25 at cap height (y 0–8; the AA fringe
+        // reaches the 1 px gap at 16 and ends at 25), the line below the
+        // cap-height ink stays white.
+        let inked = |x: i32, y: i32| {
+            app.framebuffer
+                .pixel(x, y)
+                .is_some_and(|c| c != Color::WHITE)
+        };
+        assert!(inked(4, 4), "the A ink reaches the framebuffer");
+        assert!(inked(20, 4), "the C ink reaches the framebuffer");
+        assert!(!inked(16, 4), "the 1 px gap between the runs stands");
+        assert!(!inked(25, 4), "the ink ends before the fringe boundary");
+        assert!(
+            !inked(4, 14),
+            "the line below the cap-height ink stays white"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_page_when_the_realm_is_unchanged() {
+        // The signature gate: an unchanged realm keeps its signature and
+        // the presented page stands (no re-layout, no churn).
+        let mut app = app_over("<div>AB</div>");
+        let before_height = app.page.as_ref().expect("the page exists").content_height();
+        let before_signature = app.realm_signature.clone();
+        app.tick_scripts_at(0);
+        let page = app.page.as_ref().expect("the page exists");
+        assert_eq!(page.content_height(), before_height, "the height stands");
+        assert_eq!(app.realm_signature, before_signature, "the baseline stands");
+    }
+
+    #[test]
+    fn should_reset_interaction_state_when_the_realm_mutates() {
+        // D83: a realm mutation re-lays-out the page — the structural
+        // change invalidates every run path, so the interaction state
+        // resets (the navigation posture, D68: a new document invalidates
+        // every path).
+        let mut app = app_over("<div><a href=\"basic.html\">AB</a></div>");
+        // The div carries no margin: the anchor's fragment is at the
+        // document origin (0, 0, 17.6, 16.0) — the D39/D40 geometry.
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(
+            app.focus.focused().is_some(),
+            "the clicked link focuses (the D40 geometry)"
+        );
+        app.script
+            .as_mut()
+            .expect("the script surface")
+            .evaluate("document.body.appendChild(document.createTextNode('C'))")
+            .expect("valid source");
+        let before_height = app.page.as_ref().expect("the page exists").content_height();
+        app.tick_scripts_at(0);
+        assert_eq!(app.focus.focused(), None, "the mutation resets the focus");
+        let page = app.page.as_ref().expect("the page exists");
+        assert!(
+            page.content_height() > before_height,
+            "the appended text grows the page ({before_height} -> {})",
+            page.content_height()
+        );
+    }
+
+    #[test]
+    fn should_relay_out_a_fetch_handler_dom_write() {
+        // The chain's top closes end-to-end: the fetch settles (D75), the
+        // handler's DOM write lands, and the same tick's sync re-lays-out
+        // the page from the realm snapshot (D83).
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/api').then(function (r) { \
+             return r.text(); }).then(function (text) { \
+             var d = document.createElement('div'); \
+             d.textContent = 'C' + text; \
+             document.body.appendChild(d); });</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        let page = app.page.as_ref().expect("the page exists");
+        let div = find_element(page.document(), "div").expect("the handler's div");
+        assert_eq!(
+            element_text(div),
+            "CAPI-OK",
+            "the fetch-driven DOM write reached the snapshot document"
+        );
+        assert!(
+            page.content_height() > 0.0,
+            "the written line grew the page"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_a_click_onto_a_script_appended_element() {
+        // D83's identity pairing: the snapshot's element map commits with
+        // the re-layout, so a click on the appended button's run resolves
+        // through the new document-order ids to the realm element (the
+        // D60 identity path over the snapshot's ids).
+        let mut app = app_over(
+            "<body><script>var b = document.createElement('button'); \
+             b.textContent = 'A'; \
+             b.addEventListener('click', function () { window.__hits = (window.__hits || 0) + 1; }); \
+             document.body.appendChild(b);</script></body>",
+        );
+        app.tick_scripts_at(0);
+        // The button's "A" run lays out at the body level (the probe-measured
+        // fragment — the D39/D71 measure-before-derive discipline).
+        app.cursor = Some(PhysicalPosition::new(4.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            realm_flag(&mut app, "__hits"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the click dispatched onto the appended element"
         );
     }
 

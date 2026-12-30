@@ -17,6 +17,7 @@ use rowser_dom::Document;
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::snapshot::RealmSnapshot;
 use crate::{dom, events, fetch, timers, xhr};
 
 /// A persistent JavaScript evaluation realm behind the typed seam (D55).
@@ -37,6 +38,12 @@ pub struct JsEngine {
     /// through it ([`dispatch_click`](JsEngine::dispatch_click)). Private:
     /// the vendored engine's types never cross the crate API (D55).
     element_map: HashMap<usize, JsObject>,
+    /// The pending realm snapshot's element map (D83): captured by
+    /// [`document_snapshot`](JsEngine::document_snapshot), installed by
+    /// [`commit_realm_snapshot`](JsEngine::commit_realm_snapshot). `None`
+    /// when no snapshot is pending a commit. Private: the vendored
+    /// engine's types never cross the crate API (D55).
+    pending_snapshot_map: Option<HashMap<usize, JsObject>>,
 }
 
 impl JsEngine {
@@ -83,6 +90,7 @@ impl JsEngine {
         Ok(Self {
             context,
             element_map: HashMap::new(),
+            pending_snapshot_map: None,
         })
     }
 
@@ -237,6 +245,86 @@ impl JsEngine {
         events::dispatch_event_object(&mut self.context, element, &event)
             .map_err(|error| classify(&error))?;
         Ok(true)
+    }
+
+    /// The canonical signature of the realm's current body content (D83):
+    /// the equality key the windowed tick's sync step compares against the
+    /// baseline the presented layout represents. An unchanged realm keeps
+    /// its signature; any realm-body mutation (append, attribute write,
+    /// text write, the `classList` surface) moves it. The full snapshot's
+    /// document and element map are built and discarded — surface builds
+    /// are rare, so the shared walker keeps one implementation.
+    /// Fail-closed (the D56–D58 class): a malformed or tampered realm
+    /// state is a [`ScriptError::Engine`].
+    pub fn realm_signature(&mut self) -> Result<String, ScriptError> {
+        crate::snapshot::realm_signature(&mut self.context).map_err(dom::engine_error)
+    }
+
+    /// The realm snapshot (D83): the realm body mirrored back into a
+    /// layout-ready [`Document`] (the hydration walk's mirror — the
+    /// single-`body` content convention, parser-convention ids in document
+    /// order) plus the canonical [`RealmSnapshot::signature`]. The element
+    /// map (new id → realm element) rides the engine's pending slot until
+    /// [`commit_realm_snapshot`](JsEngine::commit_realm_snapshot) installs
+    /// it — the vendored engine's types never cross the crate API (D55).
+    ///
+    /// The snapshot pairs with a re-layout: the snapshot's ids replace the
+    /// parser's ids in the presented tree, so the caller re-lays-out from
+    /// the snapshot's document before committing the map (the windowed
+    /// sync step owns that pairing). Fail-closed like
+    /// [`realm_signature`](JsEngine::realm_signature).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::JsEngine;
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .hydrate(&rowser_dom::parse("<body><p>ab</p></body>"))
+    ///     .expect("the page hydrates");
+    /// let before = engine
+    ///     .document_snapshot()
+    ///     .expect("the snapshot builds");
+    /// engine
+    ///     .evaluate("document.body.appendChild(document.createTextNode('c'));")
+    ///     .expect("valid source");
+    /// let after = engine
+    ///     .document_snapshot()
+    ///     .expect("the snapshot builds");
+    /// assert_ne!(
+    ///     before.signature, after.signature,
+    ///     "the realm mutation moves the signature"
+    /// );
+    /// ```
+    pub fn document_snapshot(&mut self) -> Result<RealmSnapshot, ScriptError> {
+        let (document, map, signature) =
+            crate::snapshot::snapshot(&mut self.context).map_err(dom::engine_error)?;
+        self.pending_snapshot_map = Some(map);
+        Ok(RealmSnapshot {
+            document,
+            signature,
+        })
+    }
+
+    /// Installs the element map captured by the most recent
+    /// [`document_snapshot`](JsEngine::document_snapshot) (D83): the
+    /// snapshot's document-order ids replace the parser's ids as the
+    /// identity seam [`dispatch_click`](JsEngine::dispatch_click) resolves
+    /// through. Call it only together with a re-layout from the snapshot's
+    /// document — the ids only line up once the presented tree carries
+    /// them. Fail-closed without a pending snapshot (the pairing is the
+    /// caller's contract).
+    pub fn commit_realm_snapshot(&mut self) -> Result<(), ScriptError> {
+        match self.pending_snapshot_map.take() {
+            Some(map) => {
+                self.element_map = map;
+                Ok(())
+            }
+            None => Err(ScriptError::Engine(
+                "no realm snapshot is pending a commit".to_owned(),
+            )),
+        }
     }
 
     /// Runs the page-load script pass over a document (D73): every inline

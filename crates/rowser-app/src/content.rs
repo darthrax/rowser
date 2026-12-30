@@ -112,6 +112,32 @@ impl Page {
         Ok(())
     }
 
+    /// Re-lays-out the page from a realm snapshot's document (leg 75,
+    /// D83): the box tree rebuilds from the snapshot (the realm is the
+    /// live DOM now), the stylesheet stays parse-time (the realm surface
+    /// has no head-content access — D59; script-added `<style>` elements
+    /// are a recorded refinement), and the display list rebuilds with no
+    /// focus, toggles, or caret (the interaction state resets — the
+    /// mutation invalidates every run path, the navigation posture D68).
+    /// Atomic: on failure the previous document/result/list/height stay
+    /// (D35 precedent).
+    pub(crate) fn replace_document(
+        &mut self,
+        document: Document,
+        width: u32,
+        text: &TextContext<'_>,
+    ) -> Result<(), ContentError> {
+        let result =
+            layout(&document, &self.sheet, width as f32, text).map_err(ContentError::Layout)?;
+        let list = display_list(&result, text, None, &BTreeMap::new(), None)
+            .map_err(ContentError::Paint)?;
+        self.content_height = result.height_px;
+        self.result = result;
+        self.list = list;
+        self.document = document;
+        Ok(())
+    }
+
     /// Re-layouts the page with edited control values applied (the
     /// form-edit seam, leg 24), the toggled controls' checked state
     /// (leg 25), and the focused control's caret character index (leg

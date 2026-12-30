@@ -39,7 +39,7 @@ const DOM_STATE_PROPERTY: &str = "__rowser_script_dom";
 
 /// The state `kind` values (the discriminator every reader checks).
 pub(crate) const KIND_ELEMENT: &str = "element";
-const KIND_TEXT: &str = "text";
+pub(crate) const KIND_TEXT: &str = "text";
 pub(crate) const KIND_DOCUMENT: &str = "document";
 
 /// The step cap for every tree walk (the text-content collector, the
@@ -196,7 +196,7 @@ pub(crate) fn state_tag(state: &JsObject, context: &mut Context) -> JsResult<Str
 
 /// The state's `text` data (text nodes only). Fail-closed on a
 /// non-string.
-fn state_text(state: &JsObject, context: &mut Context) -> JsResult<String> {
+pub(crate) fn state_text(state: &JsObject, context: &mut Context) -> JsResult<String> {
     let value = state.get(JsString::from("text"), context)?;
     if !value.is_string() {
         return Err(type_error("the DOM node state is malformed"));

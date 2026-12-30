@@ -27,8 +27,10 @@
 //! `XMLHttpRequest` surface over the same queue (D76), then the Web
 //! Storage consumer chain (the realm-side `localStorage`/`sessionStorage`
 //! globals over the `rowser-storage` store's data shape — the in-memory
-//! mirror + the typed write-queue drain, D79). The engine type never
-//! leaks past this crate's public API.
+//! mirror + the typed write-queue drain, D79), then the realm snapshot
+//! (the realm tree mirrored back into a `rowser-dom` document + the
+//! canonical signature — the realm→layout wiring, D83). The engine type
+//! never leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
@@ -40,10 +42,12 @@ mod fetch;
 mod hydration;
 mod query;
 mod scripts;
+mod snapshot;
 mod storage;
 mod timers;
 mod xhr;
 
 pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
 pub use fetch::{FetchOutcome, PendingFetch};
+pub use snapshot::RealmSnapshot;
 pub use storage::{StorageWrite, StorageWriteKind, StorageWriteOp};
