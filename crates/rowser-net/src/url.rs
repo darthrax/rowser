@@ -69,7 +69,9 @@ impl fmt::Display for UrlError {
 impl std::error::Error for UrlError {}
 
 /// Is `c` a valid scheme character (scheme production, per WHATWG)?
-fn is_scheme_char(c: char) -> bool {
+/// Crate-visible: the CSP parser (D82) validates scheme-source tokens
+/// against the same production.
+pub(crate) fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 

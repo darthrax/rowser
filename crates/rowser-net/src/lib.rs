@@ -29,6 +29,9 @@
 //!   origin tuple comparison, the mixed-content gate, the simple-request
 //!   classification, and the CORS response gate the fetch/XHR drain
 //!   rides before and after the wire.
+//! - [`csp`]: the Content Security Policy machinery (leg 74, D82) — the
+//!   header-value parser, the source-list matcher, and the connect-class
+//!   check the fetch/XHR drain rides before the wire.
 //! - [`socket`]: the socket connector — [`SocketConnector`], the real
 //!   TCP/TLS transport over the seam (D67), plus [`bundled_roots`], the
 //!   production trust-anchor set (the roots-source decision, D69).
@@ -45,13 +48,14 @@
 //! host-only vs domain cookies ride the set-time origin host, `SameSite` is
 //! stored but not enforced, and the `Expires` parser covers the RFC 1123
 //! subset. See docs/decisions.md D65 (policy core), D66 (transport),
-//! D67 (socket connector), and D81 (cross-origin policy) for the full
-//! recorded-refinement lists.
+//! D67 (socket connector), D81 (cross-origin policy), and D82 (CSP
+//! directive machinery) for the full recorded-refinement lists.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 3).
 
 mod client;
 mod cookies;
+mod csp;
 mod http1;
 mod message;
 mod policy;
@@ -60,6 +64,7 @@ mod url;
 
 pub use client::{Client, Connector};
 pub use cookies::{Cookie, CookieError, CookieFileError, CookieJar, SameSite, parse_set_cookie};
+pub use csp::{CspPolicy, CspPolicyError, CspViolation, csp_connect_check};
 pub use http1::{ResponseHead, decode_chunked, frame_body, parse_response_head, serialize_request};
 pub use message::{Method, NetError, Request, Response};
 pub use policy::{

@@ -92,8 +92,8 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
 use rowser_net::{
-    CookieJar, Method, Request, SocketConnector, Url, bundled_roots, cors_response_check,
-    is_mixed_content, is_simple_request,
+    CookieJar, CspPolicy, Method, Request, SocketConnector, Url, bundled_roots,
+    cors_response_check, csp_connect_check, is_mixed_content, is_simple_request,
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
@@ -207,6 +207,16 @@ struct WindowApp {
     /// (the v0 file/default-page entries have none — a relative href
     /// fail-closes without one).
     base_url: Option<Url>,
+    /// The presented document's enforced Content Security Policy (leg 74,
+    /// D82): delivered from the document's response headers, reset on
+    /// every navigation (a policy never outlives the document that
+    /// delivered it). `None` when the document carries no policy — or the
+    /// header failed to parse (reported, the D26 posture).
+    csp: Option<CspPolicy>,
+    /// The presented document's report-only policy (D82): violations
+    /// report but do not block (the `Content-Security-Policy-Report-Only`
+    /// delivery); `None` when the document carries none.
+    csp_report_only: Option<CspPolicy>,
     /// The profile storage store (leg 71, D79): the `rowser-storage`
     /// database the realm's `localStorage` writes drain into and the
     /// hydration preload reads from. `None` when the presented page
@@ -426,6 +436,25 @@ impl WindowApp {
                     "mixed content blocked: the page at {page} cannot load the http resource {url}"
                 ),
             };
+        }
+        // D82: the CSP gate — the document's connect policy decides the
+        // request before the wire (the connect class: `connect-src`, the
+        // `default-src` fallback). An enforced violation fails closed (the
+        // fetch settles as a network error — the D81 settle shape); a
+        // report-only violation reports and rides. The gate keys off the
+        // document URL for `'self'`; a page without a base URL carries no
+        // delivered policy (the policies ride http responses).
+        if let (Some(base), Some(policy)) = (self.base_url.as_ref(), self.csp.as_ref())
+            && let Some(violation) = csp_connect_check(policy, base, &url)
+        {
+            let message = violation.to_string();
+            eprintln!("rowser-app: the CSP blocked a fetch ({message})");
+            return FetchOutcome::NetworkError { message };
+        }
+        if let (Some(base), Some(policy)) = (self.base_url.as_ref(), self.csp_report_only.as_ref())
+            && let Some(violation) = csp_connect_check(policy, base, &url)
+        {
+            eprintln!("rowser-app: the CSP report-only policy flagged a fetch ({violation})");
         }
         // D81: the origin comparison — same-origin rides ungated; a
         // cross-origin simple request rides with the Origin header and the
@@ -1444,7 +1473,14 @@ impl WindowApp {
             &mut self.session_storage,
         );
         let content_height = page.content_height();
+        // D82: the per-document CSP delivery — the response headers carry
+        // the document's policies (enforce + report-only); a document
+        // without the headers resets to none (a policy never outlives the
+        // document that delivered it).
+        let (csp, csp_report_only) = csp_policies_from_headers(&result.headers);
         self.base_url = Some(result.final_url);
+        self.csp = csp;
+        self.csp_report_only = csp_report_only;
         self.page = Some(page);
         self.script = Some(script);
         self.script_epoch = script_epoch;
@@ -1653,6 +1689,19 @@ fn build_initial_page(
     Ok((page, scroll, framebuffer))
 }
 
+/// The URL entry's resolved page (leg 61, D69; the D82 extension): the
+/// built page, its initial scroll and framebuffer, the document's final
+/// URL (the D68 base the click→navigate wiring resolves against), and
+/// the document's delivered CSP policies (D82).
+struct UrlPage {
+    page: Page,
+    scroll: ScrollState,
+    framebuffer: Framebuffer,
+    final_url: Url,
+    csp: Option<CspPolicy>,
+    csp_report_only: Option<CspPolicy>,
+}
+
 /// The URL entry (leg 61, D69): fetch the document through the navigation
 /// surface and build the initial page over it. Fail-fast (the D36
 /// discipline): an unfetchable or undecodable URL never consumes a window.
@@ -1662,10 +1711,21 @@ fn resolve_url_page(
     url: &Url,
     navigation: &mut Navigation,
     initial_scroll: f32,
-) -> Result<(Page, ScrollState, Framebuffer, Url), WindowError> {
+) -> Result<UrlPage, WindowError> {
     let result = navigation.navigate(url).map_err(WindowError::Navigation)?;
     let (page, scroll, framebuffer) = build_initial_page(&result.html, initial_scroll)?;
-    Ok((page, scroll, framebuffer, result.final_url))
+    // D82: the document's CSP delivery rides the response headers — the
+    // URL-entry path delivers the policy into the windowed state like the
+    // click-navigation path does.
+    let (csp, csp_report_only) = csp_policies_from_headers(&result.headers);
+    Ok(UrlPage {
+        page,
+        scroll,
+        framebuffer,
+        final_url: result.final_url,
+        csp,
+        csp_report_only,
+    })
 }
 
 /// The page-load script step (D73): the presented page's inline classic
@@ -1687,6 +1747,43 @@ fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, 
     if let Err(err) = script.run_jobs() {
         eprintln!("rowser-app: the page-load job checkpoint failed at {origin} ({err})");
     }
+}
+
+/// The first header value matching `name` (ASCII case-insensitive — the
+/// D81 `Response::header` posture): repeated headers are not combined in
+/// v0 (a recorded refinement).
+fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// The document's CSP delivery (leg 74, D82): the enforce policy and the
+/// report-only policy from the response headers. An absent header is no
+/// policy; a malformed header fails closed to no policy (reported — the
+/// D26 posture: the document rides without the policy, the window
+/// survives).
+fn csp_policies_from_headers(
+    headers: &[(String, String)],
+) -> (Option<CspPolicy>, Option<CspPolicy>) {
+    let deliver = |name: &str| -> Option<CspPolicy> {
+        let value = first_header(headers, name)?;
+        match CspPolicy::parse(value) {
+            Ok(policy) => Some(policy),
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the {name} response header is malformed ({err}); \
+                     the document carries no policy from it"
+                );
+                None
+            }
+        }
+    };
+    (
+        deliver("content-security-policy"),
+        deliver("content-security-policy-report-only"),
+    )
 }
 
 /// The profile directory's database file name (leg 71, D79).
@@ -2033,36 +2130,46 @@ pub(crate) fn run(
     // SocketConnector over the bundled roots, D69) and hands the surface
     // plus the document's base URL to the windowed state — the D68
     // click→navigate wiring goes live for URL-loaded pages.
-    let (page, scroll, framebuffer, navigation, base_url, cookie_path, cookies_saved_revision) =
-        match url {
-            Some(url) => {
-                // D80: the profile cookie file loads before the first
-                // fetch — persistent cookies ride across restarts; the
-                // revision the load left is the save gate's starting
-                // point (the first fetch's cookies save at the first save
-                // point or the exit flush).
-                let cookie_path = profile_cookies_path();
-                let jar = load_profile_cookies(cookie_path.as_deref());
-                let saved_revision = jar.revision();
-                let mut nav =
-                    Navigation::with_jar(Arc::new(SocketConnector::new(bundled_roots())), jar);
-                let (page, scroll, framebuffer, final_url) =
-                    resolve_url_page(url, &mut nav, initial_scroll)?;
-                (
-                    page,
-                    scroll,
-                    framebuffer,
-                    Some(nav),
-                    Some(final_url),
-                    cookie_path,
-                    saved_revision,
-                )
-            }
-            None => {
-                let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
-                (page, scroll, framebuffer, None, None, None, 0)
-            }
-        };
+    let (
+        page,
+        scroll,
+        framebuffer,
+        navigation,
+        base_url,
+        cookie_path,
+        cookies_saved_revision,
+        csp,
+        csp_report_only,
+    ) = match url {
+        Some(url) => {
+            // D80: the profile cookie file loads before the first
+            // fetch — persistent cookies ride across restarts; the
+            // revision the load left is the save gate's starting
+            // point (the first fetch's cookies save at the first save
+            // point or the exit flush).
+            let cookie_path = profile_cookies_path();
+            let jar = load_profile_cookies(cookie_path.as_deref());
+            let saved_revision = jar.revision();
+            let mut nav =
+                Navigation::with_jar(Arc::new(SocketConnector::new(bundled_roots())), jar);
+            let resolved = resolve_url_page(url, &mut nav, initial_scroll)?;
+            (
+                resolved.page,
+                resolved.scroll,
+                resolved.framebuffer,
+                Some(nav),
+                Some(resolved.final_url),
+                cookie_path,
+                saved_revision,
+                resolved.csp,
+                resolved.csp_report_only,
+            )
+        }
+        None => {
+            let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
+            (page, scroll, framebuffer, None, None, None, 0, None, None)
+        }
+    };
     // D60 + D73 + D79: the page's script surface — the fresh engine, the
     // storage binding when the document URL carries an origin (the store
     // opens on the first http(s) page — a file/default page binds
@@ -2095,6 +2202,8 @@ pub(crate) fn run(
         script_epoch,
         navigation,
         base_url,
+        csp,
+        csp_report_only,
         storage,
         storage_origin: bound_origin,
         session_storage: session,
@@ -2250,6 +2359,8 @@ mod tests {
             script_epoch: Instant::now(),
             navigation: None,
             base_url: None,
+            csp: None,
+            csp_report_only: None,
             storage,
             storage_origin: bound_origin,
             session_storage: session,
@@ -3309,6 +3420,190 @@ mod tests {
         assert!(app.script.is_some(), "the window survived the gate");
     }
 
+    // --- The CSP machinery over the drain (leg 74, D82) -----------------------
+    //
+    // The document's response headers deliver the policy (enforce +
+    // report-only) to the windowed state — per document, reset on every
+    // navigation — and the drain's connect class rides the D82 check:
+    // an enforced violation fails closed before the wire (the D81
+    // settle shape — the fetch promise rejects with the rendered
+    // violation), a report-only violation reports and rides. The queue
+    // and drain machinery stay generic; the policy is the new work.
+
+    /// Builds a `NavigationResult` over `headers` (the delivery tests'
+    /// fixture — the D81 `headered_response` sibling at the result level).
+    fn navigation_result_with_headers(headers: &[(&str, &str)]) -> NavigationResult {
+        NavigationResult {
+            final_url: Url::parse("http://nav.test/").unwrap(),
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            html: "<b>AB</b>".to_owned(),
+        }
+    }
+
+    #[test]
+    fn should_deliver_the_csp_headers_and_reset_them_per_document() {
+        let mut app = app_over("<b>AB</b>");
+        app.apply_navigated_result(navigation_result_with_headers(&[
+            ("Content-Security-Policy", "default-src 'self'"),
+            ("Content-Security-Policy-Report-Only", "connect-src 'none'"),
+        ]));
+        assert!(app.csp.is_some(), "the enforce policy rides");
+        assert!(
+            app.csp_report_only.is_some(),
+            "the report-only policy rides"
+        );
+        // A document without the headers resets both — a policy never
+        // outlives the document that delivered it.
+        app.apply_navigated_result(navigation_result_with_headers(&[]));
+        assert!(app.csp.is_none());
+        assert!(app.csp_report_only.is_none());
+    }
+
+    #[test]
+    fn should_fail_closed_to_no_policy_on_a_malformed_header() {
+        // The D82 delivery posture: a malformed policy header fails
+        // closed to no policy (reported on stderr — the D26 posture: the
+        // document rides without the policy, the window survives).
+        let mut app = app_over("<b>AB</b>");
+        app.apply_navigated_result(navigation_result_with_headers(&[(
+            "Content-Security-Policy",
+            "default-src",
+        )]));
+        assert!(
+            app.csp.is_none(),
+            "a malformed policy fails closed to no policy"
+        );
+    }
+
+    #[test]
+    fn should_deliver_only_the_first_csp_header() {
+        // The v0 posture: the first header of the name rides (the D81
+        // `Response::header` posture); the repeat is a recorded refinement.
+        let mut app = app_over("<b>AB</b>");
+        app.apply_navigated_result(navigation_result_with_headers(&[
+            ("Content-Security-Policy", "connect-src 'none'"),
+            ("Content-Security-Policy", "connect-src *"),
+        ]));
+        let policy = app.csp.expect("the first header must ride");
+        // The first header's 'none' blocks everything; the repeat would
+        // admit everything — the delivered policy must be the first.
+        let violation = rowser_net::csp_connect_check(
+            &policy,
+            &Url::parse("http://nav.test/").unwrap(),
+            &Url::parse("http://nav.test/api").unwrap(),
+        );
+        assert!(violation.is_some(), "the first header's 'none' must govern");
+    }
+
+    #[test]
+    fn should_block_a_cross_origin_fetch_under_default_src_self() {
+        // The enforced violation fails closed before the wire: no request
+        // is recorded, the fetch promise rejects with the rendered
+        // violation, and the window survives (the D81 settle shape).
+        let (mock, captured) = NavMock::new(&[("http://api.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function () { \
+             window.__resolved = 1; }, function (error) { \
+             window.__rejected = error.message; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.csp = CspPolicy::parse("default-src 'self'").ok();
+        app.tick_scripts_at(0);
+        let message = match realm_flag(&mut app, "__rejected") {
+            rowser_script::ScriptValue::String(message) => message,
+            other => panic!("the fetch must reject, got {other:?}"),
+        };
+        assert!(
+            message.contains("default-src"),
+            "the rejection names the directive: {message}"
+        );
+        assert!(
+            recorded(&captured).is_empty(),
+            "the blocked request never reached the wire"
+        );
+        assert!(app.script.is_some(), "the window survived the gate");
+    }
+
+    #[test]
+    fn should_admit_a_fetch_the_connect_src_allows() {
+        // connect-src present: default-src does not gate the connect
+        // class — the admitted host rides (the D75 shape unchanged; the
+        // response carries the D81 ACAO the cross-origin gate requires).
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/api",
+            headered_response(
+                "API-OK",
+                &[("Access-Control-Allow-Origin", "http://nav.test")],
+            ),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.csp = CspPolicy::parse("default-src 'none'; connect-src api.test").ok();
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        assert_eq!(recorded(&captured).len(), 1, "the admitted request rode");
+    }
+
+    #[test]
+    fn should_ride_a_same_origin_fetch_under_default_src_self() {
+        // 'self' admits the page's own origin — the same-origin fetch
+        // rides (the D75 shape unchanged under the policy).
+        let (mock, captured) = NavMock::new(&[("http://nav.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.csp = CspPolicy::parse("default-src 'self'").ok();
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        assert_eq!(recorded(&captured).len(), 1);
+    }
+
+    #[test]
+    fn should_report_a_report_only_violation_and_ride() {
+        // The report-only policy flags the violation (the report rides
+        // the app's stderr) but the request rides — the D82 shape (the
+        // response carries the D81 ACAO the cross-origin gate requires).
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/api",
+            headered_response(
+                "API-OK",
+                &[("Access-Control-Allow-Origin", "http://nav.test")],
+            ),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api').then(function (r) { \
+             window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.csp_report_only = CspPolicy::parse("connect-src 'none'").ok();
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0),
+            "the report-only violation does not block"
+        );
+        assert_eq!(recorded(&captured).len(), 1, "the flagged request rode");
+    }
+
     // --- Keyboard button activation (leg 56, D64) -----------------------------
     //
     // Enter/Space on a focused `<button>` dispatch its `click` through the
@@ -4355,15 +4650,49 @@ mod tests {
         let (mock, _captured) = NavMock::new(&[("http://entry.test/", "<b>AB</b>")]);
         let mut navigation = Navigation::new(mock);
         let url = Url::parse("http://entry.test/").unwrap();
-        let (page, scroll, _framebuffer, final_url) =
+        let resolved =
             resolve_url_page(&url, &mut navigation, 0.0).expect("the canned page must fetch");
         assert_eq!(
-            document_text(page.document()),
+            document_text(resolved.page.document()),
             "AB",
             "the fetched document is presented"
         );
-        assert_eq!(scroll.offset(), 0.0);
-        assert_eq!(final_url, url, "the final URL tracks the fetched document");
+        assert_eq!(resolved.scroll.offset(), 0.0);
+        assert_eq!(
+            resolved.final_url, url,
+            "the final URL tracks the fetched document"
+        );
+        assert!(
+            resolved.csp.is_none() && resolved.csp_report_only.is_none(),
+            "the document carries no policy"
+        );
+    }
+
+    #[test]
+    fn should_deliver_the_url_entry_document_csp_policy() {
+        // The URL-entry path (D69) delivers the document's policy too —
+        // the header rides the navigation result into the windowed state
+        // (the D82 delivery shape; the click-navigation path rides
+        // `apply_navigated_result`).
+        let (mock, _captured) = NavMock::new_raw(&[(
+            "http://entry.test/",
+            headered_response(
+                "<b>AB</b>",
+                &[("Content-Security-Policy", "default-src 'self'")],
+            ),
+        )]);
+        let mut navigation = Navigation::new(mock);
+        let url = Url::parse("http://entry.test/").unwrap();
+        let resolved =
+            resolve_url_page(&url, &mut navigation, 0.0).expect("the canned page must fetch");
+        assert!(
+            resolved.csp.is_some(),
+            "the URL entry delivers the enforce policy"
+        );
+        assert!(
+            resolved.csp_report_only.is_none(),
+            "the document carries no report-only"
+        );
     }
 
     // --- Form submission (leg 63, D71) ---------------------------------------

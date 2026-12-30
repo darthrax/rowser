@@ -16,7 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rowser_net::{Client, Connector, CookieJar, NetError, Request, Url};
 
 /// The outcome of one navigation: the final URL after any redirects, the
-/// response status, and the document body decoded as UTF-8.
+/// response status, the response headers, and the document body decoded
+/// as UTF-8.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationResult {
     /// The URL the response finally came from (the redirect chain's end).
@@ -24,6 +25,10 @@ pub struct NavigationResult {
     /// The response status code, reported verbatim (rendering an error
     /// page is a later slice — v0 hands the body to the caller).
     pub status: u16,
+    /// The response headers in wire order (leg 74, D82 — the names keep
+    /// their case, the D81 posture): the document's CSP delivery reads
+    /// the policy headers from here.
+    pub headers: Vec<(String, String)>,
     /// The response body decoded as UTF-8 (v0 is UTF-8-only, fail-closed;
     /// encoding sniffing is a recorded refinement).
     pub html: String,
@@ -190,6 +195,7 @@ impl Navigation {
         Ok(NavigationResult {
             final_url: response.url,
             status: response.status,
+            headers: response.headers,
             html,
         })
     }
@@ -286,6 +292,41 @@ mod tests {
         assert_eq!(result.final_url.to_string(), "http://nav.test/page");
         assert_eq!(result.status, 200);
         assert_eq!(result.html, "<b>AB</b>");
+    }
+
+    #[test]
+    fn should_carry_the_response_headers_into_the_result() {
+        // Leg 74 (D82): the document's response headers ride the
+        // result — the CSP delivery reads them from the navigation
+        // surface. The wire order and the header case stay verbatim.
+        let (connector, _captured) = MockConnector::new(&[(
+            "http://nav.test/page",
+            response(
+                200,
+                "OK",
+                &[
+                    ("Content-Security-Policy", "default-src 'self'"),
+                    ("X-Custom", "1"),
+                ],
+                b"<b>AB</b>",
+            ),
+        )]);
+        let mut navigation = Navigation::new(connector);
+        let result = navigation
+            .navigate(&Url::parse("http://nav.test/page").unwrap())
+            .expect("the canned page must fetch");
+        assert_eq!(
+            result.headers,
+            vec![
+                (
+                    "Content-Security-Policy".to_owned(),
+                    "default-src 'self'".to_owned()
+                ),
+                ("X-Custom".to_owned(), "1".to_owned()),
+                ("Content-Length".to_owned(), "9".to_owned()),
+            ],
+            "the response headers ride the result in wire order"
+        );
     }
 
     #[test]
