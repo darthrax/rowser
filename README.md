@@ -132,7 +132,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > leg 55 (D63):** `document` carries the same `addEventListener`/
 > `removeEventListener`/`dispatchEvent` trio as every element, so document
 > delegation listeners fire over the D61 propagation path (capture before the
-> target, bubble after it) and `document` works as a direct event target;
+> target, bubble after it) and `document` works as a direct event target.
+> **Keyboard button activation landed at leg 56 (D64):** Enter/Space on a
+> focused `<button>` dispatch its `click` through the same D60 identity path
+> — the keyboard shape of the windowed click dispatch;
 > fetch rides a later Phase 3 slice. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
