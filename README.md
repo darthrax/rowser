@@ -128,8 +128,12 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > `querySelector`/`querySelectorAll` walk the realm tree over the
 > `rowser-css` selector subset (type/class/id/universal, descendant/child
 > combinators, comma lists) — the first match or `null`, the document-order
-> match array, the root itself never matching; fetch rides a later Phase 3
-> slice. This repository holds
+> match array, the root itself never matching. **Document event trio landed at
+> leg 55 (D63):** `document` carries the same `addEventListener`/
+> `removeEventListener`/`dispatchEvent` trio as every element, so document
+> delegation listeners fire over the D61 propagation path (capture before the
+> target, bubble after it) and `document` works as a direct event target;
+> fetch rides a later Phase 3 slice. This repository holds
 > the plan, the locked decisions, the
 > feature tiers, the roadmap, a benchmark harness, and the Relay packet at
 > `.pi-web/relays/rowser-from-scratch/` (working state, never committed).
