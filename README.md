@@ -64,7 +64,10 @@ renderer/shell) is our code; only non-engine infrastructure may be crates.
 > dialog, hgroup, ordered steps, chat thread, address; leg 35 adds
 > batch 7 — eight commerce shapes: product card, product rows, cart
 > lines, cart summary, order confirmation, shipping radios, promo
-> strip, review card — sixty-seven fixtures), while the
+> strip, review card; leg 36 adds batch 8 — eight media and utility
+> shapes: video player, image gallery, avatar list, keyboard
+> shortcuts, badge row, loading skeleton, code diff, notification
+> stack — seventy-five fixtures), while the
 > `scripts/verify.sh`
 > Rust gate is green. This repository holds
 > the plan, the locked decisions, the
