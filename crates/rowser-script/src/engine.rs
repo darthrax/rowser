@@ -13,6 +13,7 @@
 //! callers see only the three types above.
 
 use boa_engine::{Context, JsError, JsValue, Source};
+use rowser_dom::Document;
 use std::fmt;
 
 use crate::{dom, events, timers};
@@ -120,6 +121,39 @@ impl JsEngine {
     /// ```
     pub fn run_jobs(&mut self) -> Result<(), ScriptError> {
         self.context.run_jobs().map_err(|error| classify(&error))
+    }
+
+    /// Hydrates a parsed `rowser-dom` [`Document`] into the realm (D59):
+    /// the page's content becomes visible to page script through the DOM
+    /// bridge (D58) — `document.getElementById` finds the hydrated elements,
+    /// the hydrated text rides `textContent`, and the hydrated elements are
+    /// full event targets.
+    ///
+    /// The content convention mirrors the layout root (D34): the first
+    /// `<body>` element in document order supplies the hydrated content when
+    /// the parsed document carries one; otherwise every top-level node lands
+    /// under the realm body. Doctype and comment nodes never land (the realm
+    /// has no such node kinds in v0 — recorded). Hydration is a page load:
+    /// the realm body's existing content is replaced. Fail-closed: a
+    /// realm-operation failure is a [`ScriptError::Engine`], never a panic.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rowser_script::{JsEngine, ScriptValue};
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// let document = rowser_dom::parse("<body><p id='greeting'>Hello</p></body>");
+    /// engine.hydrate(&document).expect("the page hydrates");
+    /// assert_eq!(
+    ///     engine
+    ///         .evaluate("document.getElementById('greeting').textContent")
+    ///         .expect("valid source"),
+    ///     ScriptValue::String("Hello".to_owned()),
+    /// );
+    /// ```
+    pub fn hydrate(&mut self, document: &Document) -> Result<(), ScriptError> {
+        crate::hydration::hydrate(&mut self.context, document)
     }
 }
 

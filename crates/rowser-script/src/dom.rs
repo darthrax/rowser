@@ -32,7 +32,7 @@ use crate::events;
 const DOM_STATE_PROPERTY: &str = "__rowser_script_dom";
 
 /// The state `kind` values (the discriminator every reader checks).
-const KIND_ELEMENT: &str = "element";
+pub(crate) const KIND_ELEMENT: &str = "element";
 const KIND_TEXT: &str = "text";
 const KIND_DOCUMENT: &str = "document";
 
@@ -62,13 +62,13 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
 }
 
 /// Maps a vendored-engine failure onto the seam taxonomy.
-fn engine_error(error: JsError) -> ScriptError {
+pub(crate) fn engine_error(error: JsError) -> ScriptError {
     ScriptError::Engine(error.to_string())
 }
 
 /// A native `TypeError` for the fail-closed binding failures (the D56/D57
 /// form).
-fn type_error(message: impl Into<std::borrow::Cow<'static, str>>) -> JsError {
+pub(crate) fn type_error(message: impl Into<std::borrow::Cow<'static, str>>) -> JsError {
     JsError::from_native(JsNativeError::typ().with_message(message))
 }
 
@@ -82,7 +82,7 @@ fn native_function(context: &mut Context, name: &str, shim: NativeFunctionPointe
 
 /// The node's hidden DOM state. Fail-closed on a missing or non-object
 /// state (tampering or corruption — the D56 class).
-fn node_state(object: &JsObject, context: &mut Context) -> JsResult<JsObject> {
+pub(crate) fn node_state(object: &JsObject, context: &mut Context) -> JsResult<JsObject> {
     let value = object.get(JsString::from(DOM_STATE_PROPERTY), context)?;
     value
         .as_object()
@@ -91,7 +91,7 @@ fn node_state(object: &JsObject, context: &mut Context) -> JsResult<JsObject> {
 
 /// The state's `kind` discriminator. Fail-closed on anything but the three
 /// known kinds.
-fn state_kind(state: &JsObject, context: &mut Context) -> JsResult<&'static str> {
+pub(crate) fn state_kind(state: &JsObject, context: &mut Context) -> JsResult<&'static str> {
     let value = state.get(JsString::from("kind"), context)?;
     if let Some(text) = value.as_string() {
         match text.to_std_string_lossy().as_str() {
@@ -106,7 +106,7 @@ fn state_kind(state: &JsObject, context: &mut Context) -> JsResult<&'static str>
 }
 
 /// The state's `attrs` table. Fail-closed on a non-object table.
-fn state_attrs(state: &JsObject, context: &mut Context) -> JsResult<JsObject> {
+pub(crate) fn state_attrs(state: &JsObject, context: &mut Context) -> JsResult<JsObject> {
     let value = state.get(JsString::from("attrs"), context)?;
     value
         .as_object()
@@ -114,7 +114,7 @@ fn state_attrs(state: &JsObject, context: &mut Context) -> JsResult<JsObject> {
 }
 
 /// The state's `kids` children list. Fail-closed on a non-array list.
-fn state_kids(state: &JsObject, context: &mut Context) -> JsResult<JsArray> {
+pub(crate) fn state_kids(state: &JsObject, context: &mut Context) -> JsResult<JsArray> {
     let value = state.get(JsString::from("kids"), context)?;
     let object = value
         .as_object()
@@ -188,7 +188,7 @@ fn require_string(value: &JsValue, who: &str) -> JsResult<String> {
 /// method shims, the event trio (the D57 shims attached per element — the
 /// per-target listener store needs no rework), and the reflected
 /// accessors.
-fn build_element(context: &mut Context, tag: String) -> JsResult<JsObject> {
+pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsObject> {
     let tag_upper = tag.to_ascii_uppercase();
     let attrs = ObjectInitializer::new(context).build();
     let kids = JsArray::new(context)?;
@@ -314,7 +314,7 @@ fn build_element(context: &mut Context, tag: String) -> JsResult<JsObject> {
 /// Builds one text node: the hidden state and the `textContent`/
 /// `parentNode` accessors (the event trio stays element-only in v0 —
 /// recorded).
-fn build_text_node(context: &mut Context, text: String) -> JsResult<JsObject> {
+pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<JsObject> {
     let state = ObjectInitializer::new(context)
         .property(
             JsString::from("kind"),

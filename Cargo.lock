@@ -2166,6 +2166,7 @@ name = "rowser-script"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
+ "rowser-dom",
 ]
 
 [[package]]

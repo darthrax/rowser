@@ -13,3 +13,7 @@ workspace = true
 # set: the core language only — float16/xsum/temporal (and intl) wait for a
 # consumer that needs them (recorded in D55).
 boa_engine = { version = "0.22", default-features = false }
+# The parsed HTML tree (Tier C — our code, docs/decisions.md D2): hydration
+# mirrors a parsed `Document` into the realm (D59). Path dependency; no
+# external crates.
+rowser-dom = { path = "../rowser-dom" }
