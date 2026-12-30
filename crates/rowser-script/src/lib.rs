@@ -23,8 +23,11 @@
 //! execution (the page-load script pass over the source tree — report-and-
 //! continue, D73), then the event-loop tick (the windowed path drives the
 //! realm's loop — D74), then the fetch glue (the `fetch` global over a
-//! hidden fetch queue + the typed drain/settle seam, D75). XHR rides a
-//! later slice over the same queue; the engine type never
+//! hidden fetch queue + the typed drain/settle seam, D75), then the
+//! `XMLHttpRequest` surface over the same queue (D76), then the Web
+//! Storage consumer chain (the realm-side `localStorage`/`sessionStorage`
+//! globals over the `rowser-storage` store's data shape — the in-memory
+//! mirror + the typed write-queue drain, D79). The engine type never
 //! leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
@@ -37,8 +40,10 @@ mod fetch;
 mod hydration;
 mod query;
 mod scripts;
+mod storage;
 mod timers;
 mod xhr;
 
 pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
 pub use fetch::{FetchOutcome, PendingFetch};
+pub use storage::{StorageWrite, StorageWriteKind, StorageWriteOp};

@@ -34,6 +34,11 @@ rowser-shell = { path = "../rowser-shell" }
 # Our own net stack (Tier-C policy over the Tier-A connector seam): the
 # URL model the navigation surface resolves link hrefs against (D65/D68).
 rowser-net = { path = "../rowser-net" }
+# Our own storage crate (Tier-A rusqlite over SQLite): the origin-scoped
+# key-value store behind `localStorage`/`sessionStorage` (D77) — the
+# windowed path opens the profile store and drains the realm's writes
+# into it (D79).
+rowser-storage = { path = "../rowser-storage" }
 
 [[bin]]
 name = "rowser-app"

@@ -192,6 +192,42 @@ impl Url {
         }
     }
 
+    /// The Web Storage origin key (D79): the serialized origin —
+    /// `scheme://host`, with the port riding only when it is not the
+    /// scheme's default (the WHATWG origin-serialization shape; the parse
+    /// already lowercases the scheme and host).
+    ///
+    /// Only `http`/`https` URLs carry an origin; every other scheme is
+    /// opaque (`None`) — the storage consumer binds http(s) pages only,
+    /// and file/default pages carry no `localStorage`/`sessionStorage`
+    /// globals (a recorded D79 refinement).
+    ///
+    /// ```
+    /// use rowser_net::Url;
+    ///
+    /// assert_eq!(
+    ///     Url::parse("https://example.com:8443/a?q=1").unwrap().origin().as_deref(),
+    ///     Some("https://example.com:8443"),
+    /// );
+    /// assert_eq!(
+    ///     Url::parse("file://localhost/tmp/a.html").unwrap().origin(),
+    ///     None,
+    /// );
+    /// ```
+    pub fn origin(&self) -> Option<String> {
+        if self.scheme != "http" && self.scheme != "https" {
+            return None;
+        }
+        let port_suffix = match self.port {
+            None => String::new(),
+            Some(port) if Some(port) == Self::default_port_for_scheme(&self.scheme) => {
+                String::new()
+            }
+            Some(port) => format!(":{port}"),
+        };
+        Some(format!("{}://{}{}", self.scheme, self.host, port_suffix))
+    }
+
     /// Resolve a relative reference against this URL as the base (the
     /// WHATWG-relative-reference rules, v0 subset).
     ///
@@ -587,5 +623,68 @@ mod tests {
         assert_eq!(Url::default_port_for_scheme("http"), Some(80));
         assert_eq!(Url::default_port_for_scheme("https"), Some(443));
         assert_eq!(Url::default_port_for_scheme("ftp"), None);
+    }
+
+    // --- The storage origin production (leg 71, D79) --------------------------
+    //
+    // The Web Storage origin key: scheme + host (+ a non-default port),
+    // ASCII lowercase. Only http/https URLs carry an origin; every other
+    // scheme is opaque (the storage consumer binds only http(s) pages).
+
+    #[test]
+    fn should_report_the_origin_for_http_and_https_urls() {
+        assert_eq!(
+            parse("http://a.com/x?y=1#z").origin().as_deref(),
+            Some("http://a.com")
+        );
+        assert_eq!(
+            parse("https://a.com/").origin().as_deref(),
+            Some("https://a.com")
+        );
+        // The origin carries no path, query, or fragment.
+        assert_eq!(
+            parse("http://a.com:8080/deep/path?q=1").origin().as_deref(),
+            Some("http://a.com:8080")
+        );
+    }
+
+    #[test]
+    fn should_omit_the_default_port_in_the_origin() {
+        // WHATWG origin serialization: the port rides only when it is not
+        // the scheme's default (the serialization posture extends).
+        assert_eq!(
+            parse("http://a.com:80/").origin().as_deref(),
+            Some("http://a.com")
+        );
+        assert_eq!(
+            parse("https://a.com:443/").origin().as_deref(),
+            Some("https://a.com")
+        );
+    }
+
+    #[test]
+    fn should_report_no_origin_for_non_http_schemes() {
+        // file/default pages and other schemes carry no Web Storage origin
+        // (the storage consumer binds http(s) pages only).
+        // (v0's hierarchical parser rejects empty hosts — `file:///...`
+        // never parses; the localhost form parses and carries no origin.)
+        assert_eq!(parse("file://localhost/tmp/a.html").origin(), None);
+        assert_eq!(parse("ftp://a.com/").origin(), None);
+        // (Non-hierarchical schemes like `data:` never parse in v0 — the
+        // fail-closed parser rejects them before an origin is asked.)
+    }
+
+    #[test]
+    fn should_normalize_the_origin_case() {
+        // The parse lowercases the scheme and host; the origin inherits it.
+        assert_eq!(
+            parse("HTTP://Example.COM/x").origin().as_deref(),
+            Some("http://example.com")
+        );
+        // Same host, different scheme: different origins.
+        assert_ne!(
+            parse("http://a.com/").origin(),
+            parse("https://a.com/").origin()
+        );
     }
 }

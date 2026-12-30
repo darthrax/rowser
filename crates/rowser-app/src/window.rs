@@ -40,20 +40,25 @@
 //! hrefs fail closed until the page loads from a URL; the `--url` entry
 //! loads pages from a URL, leg 61/D69).
 //!
-//! Event loop (leg 66, D74 + leg 67, D75): the windowed app drives the
-//! realm's event loop. Each pass through [`ApplicationHandler::about_to_wait`]
-//! runs a tick — advance the realm's virtual clock (D56, host-driven) to
-//! the wall time since the script surface was built
-//! ([`WindowApp::script_epoch`]), fire the due timers, drain the queued
-//! fetch requests (the D75 drain bridges the realm's async fetch queue to
-//! the navigation surface's synchronous `Client::fetch`), and drain
-//! microtasks — report-and-continue (the window survives a failing tick).
-//! The loop arms its next wake at the earliest of the run's exit deadline,
-//! the next pending timer deadline (`JsEngine::next_timer_deadline`), and
-//! an immediate wake while residual fetches remain, so a page's timers
-//! and fetch chains progress even while idle; with none pending it blocks
-//! on events. The page-load script pass (D73) ends with its own
-//! microtask checkpoint.
+//! Event loop (leg 66, D74 + leg 67, D75 + leg 71, D79): the windowed
+//! app drives the realm's event loop. Each pass through
+//! [`ApplicationHandler::about_to_wait`] runs a tick — advance the
+//! realm's virtual clock (D56, host-driven) to the wall time since the
+//! script surface was built ([`WindowApp::script_epoch`]), fire the due
+//! timers, drain the queued fetch requests (the D75 drain bridges the
+//! realm's async fetch queue to the navigation surface's synchronous
+//! `Client::fetch`), drain the realm's queued `localStorage`/`sessionStorage`
+//! writes (the D79 drain applies them to the profile store and the
+//! per-run session map), and drain microtasks — report-and-continue (the
+//! window survives a failing tick). The loop arms its next wake at the
+//! earliest of the run's exit deadline, the next pending timer deadline
+//! (`JsEngine::next_timer_deadline`), and an immediate wake while
+//! residual fetches remain, so a page's timers and fetch chains progress
+//! even while idle; with none pending it blocks on events. The page-load
+//! script pass (D73) ends with its own microtask checkpoint and a
+//! storage-drain pass; the outgoing realm's writes drain before a
+//! navigation replaces it, and the exit flush drains the final realm
+//! (D79).
 //!
 //! v0 semantics (leg 40, D48): a real content page is laid out and
 //! rasterized at the surface size — a window resize re-lays it out at the
@@ -70,9 +75,10 @@
 //! the scale factor is ignored (the surface is sized in physical pixels).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -87,8 +93,11 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use rowser_layout::TextContext;
 use rowser_net::{Method, Request, SocketConnector, Url, bundled_roots};
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
-use rowser_script::{FetchOutcome, JsEngine, PendingFetch, ScriptError};
+use rowser_script::{
+    FetchOutcome, JsEngine, PendingFetch, ScriptError, StorageWriteKind, StorageWriteOp,
+};
 use rowser_shell::{NavError, Navigation, NavigationResult};
+use rowser_storage::Storage;
 
 use crate::content::{self, ContentError, Page};
 use crate::default_page;
@@ -195,6 +204,21 @@ struct WindowApp {
     /// (the v0 file/default-page entries have none — a relative href
     /// fail-closes without one).
     base_url: Option<Url>,
+    /// The profile storage store (leg 71, D79): the `rowser-storage`
+    /// database the realm's `localStorage` writes drain into and the
+    /// hydration preload reads from. `None` when the presented page
+    /// carries no origin (file/default) or the store failed to open (the
+    /// D26 degrade — reported, the run survives without storage).
+    storage: Option<Storage>,
+    /// The origin the current realm's storage surface is bound to (D79):
+    /// the key local writes drain under and the session map is keyed by.
+    /// `None` while the realm carries no storage binding.
+    storage_origin: Option<String>,
+    /// The per-run session map (D79): `sessionStorage` entries keyed by
+    /// origin, surviving same-tab navigations (the browser shape — the
+    /// realm restarts per navigation, the map does not). Never persisted
+    /// (the session map rides memory only).
+    session_storage: BTreeMap<String, Vec<(String, String)>>,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
     scroll: ScrollState,
@@ -248,13 +272,14 @@ impl WindowApp {
         }
     }
 
-    /// One windowed event-loop tick (leg 66, D74 + leg 67, D75): advance
-    /// the realm's virtual clock to the wall time since the surface was
-    /// built, fire the due timers, drain the queued fetch requests, and
-    /// drain microtasks. Report-and-continue (the D26/D73 posture): each
-    /// failing step reports and the window survives — a throwing timer's
-    /// pass ends at the D56 semantics (its entry is consumed; the
-    /// remaining due timers stay queued for the next tick).
+    /// One windowed event-loop tick (leg 66, D74 + leg 67, D75 + leg 71,
+    /// D79): advance the realm's virtual clock to the wall time since the
+    /// surface was built, fire the due timers, drain the queued fetch
+    /// requests, drain the queued storage writes, and drain microtasks.
+    /// Report-and-continue (the D26/D73 posture): each failing step
+    /// reports and the window survives — a throwing timer's pass ends at
+    /// the D56 semantics (its entry is consumed; the remaining due timers
+    /// stay queued for the next tick).
     fn tick_scripts(&mut self) {
         let elapsed_ms = u64::try_from(self.script_epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.tick_scripts_at(elapsed_ms);
@@ -286,6 +311,10 @@ impl WindowApp {
         // queued requests (fetch promises and XHR instances share the
         // queue) to the navigation surface's client.
         self.drain_fetches();
+        // D79: the storage drain — the tick applies the realm's queued
+        // localStorage/sessionStorage writes to the profile store and
+        // the per-run session map.
+        self.drain_storage();
         if let Some(script) = self.script.as_mut()
             && let Err(err) = script.run_jobs()
         {
@@ -356,6 +385,25 @@ impl WindowApp {
                 );
             }
         }
+    }
+
+    /// One windowed storage drain pass (leg 71, D79): the tick takes the
+    /// realm's queued writes and applies them — local writes to the
+    /// profile store, session writes to the per-run session map
+    /// ([`drain_storage_writes`]). The realm surface goes through a take
+    /// for the pass (the drain borrows the storage fields alongside the
+    /// script) and is restored after.
+    fn drain_storage(&mut self) {
+        let Some(mut script) = self.script.take() else {
+            return;
+        };
+        drain_storage_writes(
+            &mut script,
+            &mut self.storage,
+            self.storage_origin.as_deref(),
+            &mut self.session_storage,
+        );
+        self.script = Some(script);
     }
 
     /// The earliest pending timer deadline in realm milliseconds, for
@@ -1227,6 +1275,20 @@ impl WindowApp {
                 return;
             }
         };
+        // D79: the outgoing realm's queued writes drain under its origin
+        // before the swap — a handler write since the last tick would
+        // otherwise die with the realm. The realm goes back if the fresh
+        // surface fails to build (the D26 policy — the presented page
+        // stays).
+        let mut outgoing = self.script.take();
+        if let Some(script) = outgoing.as_mut() {
+            drain_storage_writes(
+                script,
+                &mut self.storage,
+                self.storage_origin.as_deref(),
+                &mut self.session_storage,
+            );
+        }
         let mut script = match JsEngine::new() {
             Ok(script) => script,
             Err(err) => {
@@ -1234,9 +1296,18 @@ impl WindowApp {
                     "rowser-app: navigation to {} fetched, but the script surface failed to build ({err})",
                     result.final_url
                 );
+                self.script = outgoing;
                 return;
             }
         };
+        // D79: the fresh realm's storage binding — the final URL's origin
+        // preloads from the store and the per-run session map.
+        let bound_origin = bind_page_storage(
+            &mut script,
+            Some(&result.final_url),
+            &mut self.storage,
+            &mut self.session_storage,
+        );
         // D74: the fresh realm's wall-clock origin — its virtual clock
         // restarts with the surface (the D59 page-load semantics).
         let script_epoch = Instant::now();
@@ -1245,17 +1316,26 @@ impl WindowApp {
                 "rowser-app: navigation to {} fetched, but the page failed to hydrate ({err})",
                 result.final_url
             );
+            self.script = outgoing;
             return;
         }
         // D73: the page-load script step over the fetched document — the
         // new page's inline scripts execute; failures report and the page
         // survives (report-and-continue).
         execute_page_scripts(&mut script, page.document(), &result.final_url.to_string());
+        // D79: the fresh realm's page-load storage drain.
+        drain_storage_writes(
+            &mut script,
+            &mut self.storage,
+            bound_origin.as_deref(),
+            &mut self.session_storage,
+        );
         let content_height = page.content_height();
         self.base_url = Some(result.final_url);
         self.page = Some(page);
         self.script = Some(script);
         self.script_epoch = script_epoch;
+        self.storage_origin = bound_origin;
         self.scroll = ScrollState::new(content_height, height as f32);
         self.focus = FocusState::new();
         self.form = FormState::new();
@@ -1391,10 +1471,11 @@ impl ApplicationHandler for WindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // D74 + D75: the windowed event-loop tick — advance the realm's
-        // virtual clock to wall time, fire due timers, drain the queued
-        // fetch requests, and drain microtasks (report-and-continue: the
-        // window survives a failing tick).
+        // D74 + D75 + D79: the windowed event-loop tick — advance the
+        // realm's virtual clock to wall time, fire due timers, drain the
+        // queued fetch requests, drain the queued storage writes, and
+        // drain microtasks (report-and-continue: the window survives a
+        // failing tick).
         self.tick_scripts();
         // The run's exit deadline bounds the lifecycle (bounded runs):
         // past it, the loop exits.
@@ -1495,6 +1576,214 @@ fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, 
     }
 }
 
+/// The profile directory's database file name (leg 71, D79).
+const PROFILE_STORAGE_FILE: &str = "storage.sqlite3";
+
+/// Resolves the profile directory (D79): the `ROUSER_PROFILE_DIR`
+/// override, else `$HOME/.local/share/rowser` (the XDG-style shape on
+/// every tier-1 platform — platform-native directories are a recorded
+/// refinement). Blank inputs are filtered; `None` when neither input
+/// exists (the run proceeds without storage — the D26 degrade).
+///
+/// Pure (the env inputs are parameters) — the production caller reads
+/// the environment ([`profile_storage_dir`]) so the resolution stays
+/// unit-testable.
+fn resolve_profile_dir(override_dir: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = home.map(str::trim).filter(|home| !home.is_empty())?;
+    Some(PathBuf::from(home).join(".local/share/rowser"))
+}
+
+/// The production profile-dir resolution (D79): the environment inputs
+/// of [`resolve_profile_dir`].
+fn profile_storage_dir() -> Option<PathBuf> {
+    resolve_profile_dir(
+        std::env::var("ROUSER_PROFILE_DIR").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Opens the store at `dir`, creating the directory first (`Storage::open`
+/// requires the parent to exist — the D77 recorded profile-dir
+/// boundary).
+fn open_storage_at(dir: &Path) -> Result<Storage, String> {
+    fs::create_dir_all(dir)
+        .map_err(|err| format!("creating the profile directory {}: {err}", dir.display()))?;
+    Storage::open(dir.join(PROFILE_STORAGE_FILE))
+        .map_err(|err| format!("opening the profile store: {err}"))
+}
+
+/// Opens the profile store (D79): `None` — reported — when the directory
+/// cannot be resolved or opened; the page binds without storage (the
+/// D26 degrade posture: the window survives, the feature degrades).
+fn open_profile_storage() -> Option<Storage> {
+    let dir = match profile_storage_dir() {
+        Some(dir) => dir,
+        None => {
+            eprintln!(
+                "rowser-app: no profile directory (set ROUSER_PROFILE_DIR or HOME); \
+                 the page will have no web storage"
+            );
+            return None;
+        }
+    };
+    match open_storage_at(&dir) {
+        Ok(storage) => Some(storage),
+        Err(err) => {
+            eprintln!(
+                "rowser-app: the profile store failed ({err}); the page will have no web storage"
+            );
+            None
+        }
+    }
+}
+
+/// The page's storage binding (D79): the origin the document URL
+/// produces (`Url::origin` — http/https only; a file/default page carries
+/// no origin and binds nothing), the store's entries for it, and the
+/// session map's entries for it preload into the realm. Returns the
+/// bound origin — `None` when the page carries no origin or the store
+/// fails (reported; the page binds without storage — the D26 degrade).
+fn bind_page_storage(
+    script: &mut JsEngine,
+    url: Option<&Url>,
+    storage: &mut Option<Storage>,
+    session: &mut BTreeMap<String, Vec<(String, String)>>,
+) -> Option<String> {
+    let origin = url.and_then(|url| url.origin())?;
+    if storage.is_none() {
+        *storage = open_profile_storage();
+    }
+    let local_entries = match storage
+        .as_ref()
+        .and_then(|store| store.entries(&origin).ok())
+    {
+        Some(entries) => entries,
+        None => {
+            eprintln!(
+                "rowser-app: the storage preload for {origin} failed; the page binds without \
+                 web storage"
+            );
+            return None;
+        }
+    };
+    let session_entries = session.get(&origin).cloned().unwrap_or_default();
+    if let Err(err) = script.bind_storage(&origin, &local_entries, &session_entries) {
+        eprintln!("rowser-app: the storage binding for {origin} failed ({err})");
+        return None;
+    }
+    Some(origin)
+}
+
+/// One storage-drain pass (D79): take the realm's queued writes and apply
+/// them — local writes to the store under the bound origin, session
+/// writes to the app's per-run session map (origin-keyed). The tick
+/// rides it after the fetch drain; the page-load checkpoint, the
+/// pre-replacement drain, and the exit flush ride it too.
+///
+/// Report-and-continue (the D26 posture): a seam or store failure
+/// reports and the run survives — the realm's mirror stays authoritative
+/// for reads (the recorded refinement: a failed drain write is not
+/// retried; the next write to the key re-syncs it).
+fn drain_storage_writes(
+    script: &mut JsEngine,
+    storage: &mut Option<Storage>,
+    origin: Option<&str>,
+    session: &mut BTreeMap<String, Vec<(String, String)>>,
+) {
+    let writes = match script.take_storage_writes() {
+        Ok(writes) => writes,
+        Err(err) => {
+            eprintln!("rowser-app: the script tick could not read pending storage writes ({err})");
+            return;
+        }
+    };
+    for write in writes {
+        let Some(origin) = origin else {
+            // Unreachable through the binding (writes exist only while
+            // the realm is bound): report rather than guess.
+            eprintln!("rowser-app: a queued storage write arrived without a bound origin");
+            continue;
+        };
+        match write.kind {
+            StorageWriteKind::Local => {
+                let Some(store) = storage.as_mut() else {
+                    eprintln!("rowser-app: a local storage write arrived without a store");
+                    continue;
+                };
+                if let Err(err) = apply_local_write(store, origin, &write.op) {
+                    eprintln!("rowser-app: the storage write for {origin} failed ({err})");
+                }
+            }
+            StorageWriteKind::Session => apply_session_write(session, origin, &write.op),
+        }
+    }
+}
+
+/// Applies one local write to the store (D79); the store's error rides
+/// through as the rendered message (the D26 report posture).
+fn apply_local_write(store: &mut Storage, origin: &str, op: &StorageWriteOp) -> Result<(), String> {
+    match op {
+        StorageWriteOp::Set { key, value } => {
+            store.set(origin, key, value).map_err(|err| err.to_string())
+        }
+        StorageWriteOp::Remove { key } => store.remove(origin, key).map_err(|err| err.to_string()),
+        StorageWriteOp::Clear => store.clear(origin).map_err(|err| err.to_string()),
+    }
+}
+
+/// Applies one session write to the app's per-run session map (D79):
+/// the memory-only mirror (an overwrite keeps the key's position — the
+/// store's rowid contract extends; `clear` drops the origin's map).
+fn apply_session_write(
+    session: &mut BTreeMap<String, Vec<(String, String)>>,
+    origin: &str,
+    op: &StorageWriteOp,
+) {
+    match op {
+        StorageWriteOp::Set { key, value } => {
+            let entries = session.entry(origin.to_owned()).or_default();
+            match entries.iter_mut().find(|(existing, _)| existing == key) {
+                Some((_, slot)) => *slot = value.clone(),
+                None => entries.push((key.clone(), value.clone())),
+            }
+        }
+        StorageWriteOp::Remove { key } => {
+            if let Some(entries) = session.get_mut(origin) {
+                entries.retain(|(existing, _)| existing != key);
+            }
+        }
+        StorageWriteOp::Clear => {
+            session.remove(origin);
+        }
+    }
+}
+
+/// Builds the page's script surface (D60 + D73 + D79): a fresh engine,
+/// the storage binding when the document URL carries an origin (the
+/// preload rides the store + the session map — [`bind_page_storage`]),
+/// hydration, the page-load script pass, and the page-load storage
+/// drain. Returns the engine and the bound origin (`None` while the
+/// page carries no storage binding). Fail-fast at the realm level (the
+/// D36 discipline — the callers map it onto their own failure paths);
+/// the storage side degrades with a report (D26).
+fn build_script_surface(
+    document: &rowser_dom::Document,
+    origin_label: &str,
+    url: Option<&Url>,
+    storage: &mut Option<Storage>,
+    session: &mut BTreeMap<String, Vec<(String, String)>>,
+) -> Result<(JsEngine, Option<String>), WindowError> {
+    let mut script = JsEngine::new().map_err(WindowError::Script)?;
+    let bound_origin = bind_page_storage(&mut script, url, storage, session);
+    script.hydrate(document).map_err(WindowError::Script)?;
+    execute_page_scripts(&mut script, document, origin_label);
+    drain_storage_writes(&mut script, storage, bound_origin.as_deref(), session);
+    Ok((script, bound_origin))
+}
+
 /// Builds the net request for one queued fetch (leg 67, D75): the URL
 /// parses (a parse failure settles the fetch as a network error — the
 /// realm's gate admits the `http(s)` prefix shape; the net stack owns the
@@ -1583,27 +1872,25 @@ pub(crate) fn run(
             (page, scroll, framebuffer, None, None)
         }
     };
-    // D60: the page's script surface — the engine hydrates the presented
-    // page's document, and the windowed click→dispatch wiring resolves a
-    // hit run's element identity onto a hydrated realm element through it.
-    // Fail-fast (the D36 discipline): a page whose script surface cannot be
-    // built never consumes a window.
-    let mut script = JsEngine::new().map_err(WindowError::Script)?;
-    // D74: the realm's wall-clock origin — the realm's virtual clock
-    // (D56) counts milliseconds from the surface's build.
-    let script_epoch = Instant::now();
-    script
-        .hydrate(page.document())
-        .map_err(WindowError::Script)?;
-    // D73: the page-load script step — the presented page's inline classic
-    // scripts execute over the hydrated realm; a script's failure reports
-    // and the page survives (report-and-continue).
+    // D60 + D73 + D79: the page's script surface — the fresh engine, the
+    // storage binding when the document URL carries an origin (the store
+    // opens on the first http(s) page — a file/default page binds
+    // nothing), hydration, the page-load script pass, and the page-load
+    // storage drain ([`build_script_surface`]). Fail-fast (the D36
+    // discipline): a page whose script surface cannot be built never
+    // consumes a window; the storage side degrades with a report (D26).
     let origin = match (url, html) {
         (Some(url), _) => url.to_string(),
         (None, Some(path)) => path.display().to_string(),
         (None, None) => "the default page".to_owned(),
     };
-    execute_page_scripts(&mut script, page.document(), &origin);
+    let mut storage = None;
+    let mut session = BTreeMap::new();
+    let (script, bound_origin) =
+        build_script_surface(page.document(), &origin, url, &mut storage, &mut session)?;
+    // D74: the realm's wall-clock origin — the realm's virtual clock
+    // (D56) counts milliseconds from the surface's build.
+    let script_epoch = Instant::now();
     let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
     let mut app = WindowApp {
         deadline: exit_after.map(|duration| Instant::now() + duration),
@@ -1617,6 +1904,9 @@ pub(crate) fn run(
         script_epoch,
         navigation,
         base_url,
+        storage,
+        storage_origin: bound_origin,
+        session_storage: session,
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -1628,9 +1918,19 @@ pub(crate) fn run(
     if let Some(deadline) = app.deadline {
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
-    event_loop
-        .run_app(&mut app)
-        .map_err(WindowError::EventLoop)?;
+    let run_result = event_loop.run_app(&mut app);
+    // D79: the exit flush — the final realm's queued writes drain before
+    // the realm dies (the browser's periodic-flush posture's exit-time
+    // end; report-and-continue — the flush runs on both exit paths).
+    if let Some(mut script) = app.script.take() {
+        drain_storage_writes(
+            &mut script,
+            &mut app.storage,
+            app.storage_origin.as_deref(),
+            &mut app.session_storage,
+        );
+    }
+    run_result.map_err(WindowError::EventLoop)?;
     match app.failure {
         Some(err) => Err(err),
         None => {
@@ -1702,6 +2002,18 @@ mod tests {
     /// no window): the click path drives the same state the event loop
     /// would (leg 21).
     fn app_over(html: &str) -> WindowApp {
+        app_over_with(html, None, None, BTreeMap::new())
+    }
+
+    /// Builds a windowed app with an optional document URL (the storage
+    /// origin source, D79), an optional profile store, and an optional
+    /// session map — the storage-chain test shape (leg 71).
+    fn app_over_with(
+        html: &str,
+        url: Option<&Url>,
+        storage: Option<Storage>,
+        session: BTreeMap<String, Vec<(String, String)>>,
+    ) -> WindowApp {
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
@@ -1709,12 +2021,16 @@ mod tests {
         let page = content::build(html, SAMPLE_WIDTH, &text).expect("the pipeline must not fail");
         let scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
         let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
-        let mut script = JsEngine::new().expect("the script surface builds");
-        let script_epoch = Instant::now();
-        script
-            .hydrate(page.document())
-            .expect("the presented page hydrates");
-        execute_page_scripts(&mut script, page.document(), "the test page");
+        let mut storage = storage;
+        let mut session = session;
+        let (script, bound_origin) = build_script_surface(
+            page.document(),
+            "the test page",
+            url,
+            &mut storage,
+            &mut session,
+        )
+        .expect("the script surface builds");
         WindowApp {
             deadline: None,
             failure: None,
@@ -1724,9 +2040,12 @@ mod tests {
             degraded: false,
             page: Some(page),
             script: Some(script),
-            script_epoch,
+            script_epoch: Instant::now(),
             navigation: None,
             base_url: None,
+            storage,
+            storage_origin: bound_origin,
+            session_storage: session,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -3765,5 +4084,221 @@ mod tests {
             requests[0].0, "http://form.test/s?a=1",
             "only the submitting form's control collected"
         );
+    }
+
+    // --- The storage consumer chain (leg 71, D79) ---------------------------
+    //
+    // The windowed path wires the realm's `localStorage`/`sessionStorage`
+    // globals to the `rowser-storage` store: the binding preloads the
+    // origin's entries, the page-load checkpoint and the tick drain the
+    // realm's queued writes, and the session map rides the app across
+    // same-tab navigations.
+
+    /// The in-memory store shape the storage tests drive (no FS —
+    /// AGENTS.md; the profile-dir FS boundary rides the real runs).
+    fn memory_store() -> Storage {
+        Storage::open_in_memory().expect("the in-memory store opens")
+    }
+
+    #[test]
+    fn should_bind_the_storage_globals_for_an_http_page() {
+        // The origin production: the document URL's origin binds the
+        // globals, and the store's entries preload into the mirror.
+        let store = memory_store();
+        store
+            .set("http://nav.test", "token", "abc")
+            .expect("the seed write lands");
+        let url = Url::parse("http://nav.test/page").expect("the url parses");
+        let mut app = app_over_with(
+            "<body><p>x</p></body>",
+            Some(&url),
+            Some(store),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            app.storage_origin.as_deref(),
+            Some("http://nav.test"),
+            "the realm bound the url's origin"
+        );
+        let token = app
+            .script
+            .as_mut()
+            .expect("the script surface")
+            .evaluate("localStorage.getItem('token')")
+            .expect("valid source");
+        assert_eq!(
+            token,
+            rowser_script::ScriptValue::String("abc".to_owned()),
+            "the store's entries preload into the mirror"
+        );
+    }
+
+    #[test]
+    fn should_report_no_storage_globals_for_a_file_page() {
+        // The file/default-page posture: no origin, no globals — the
+        // tick's drain is a graceful no-op (the unbound realm).
+        let mut app = app_over("<body><p>x</p></body>");
+        assert_eq!(app.storage_origin, None);
+        assert!(
+            app.storage.is_none(),
+            "a file/default page never opens the store (no origin to bind)"
+        );
+        let typeof_storage = app
+            .script
+            .as_mut()
+            .expect("the script surface")
+            .evaluate("typeof localStorage")
+            .expect("valid source");
+        assert_eq!(
+            typeof_storage,
+            rowser_script::ScriptValue::String("undefined".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_apply_an_inline_script_write_to_the_store_at_page_load() {
+        // The page-load checkpoint drain: the inline script's write is
+        // synchronously visible in the mirror and lands in the store
+        // before the loop's first tick.
+        let store = memory_store();
+        let url = Url::parse("http://nav.test/page").expect("the url parses");
+        let mut app = app_over_with(
+            "<body><script>localStorage.setItem('early', 'v'); \
+             window.__seen = localStorage.getItem('early');</script></body>",
+            Some(&url),
+            Some(store),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__seen"),
+            rowser_script::ScriptValue::String("v".to_owned()),
+            "the mirror is synchronous"
+        );
+        let storage = app.storage.as_ref().expect("the store opened");
+        assert_eq!(
+            storage
+                .get("http://nav.test", "early")
+                .expect("the read lands"),
+            Some("v".to_owned()),
+            "the page-load drain landed the write"
+        );
+    }
+
+    #[test]
+    fn should_apply_a_timer_write_at_the_tick() {
+        // The tick drain: a timer callback's write queues, and the same
+        // tick's drain pass applies it (the tick order: timers → fetch →
+        // storage → jobs).
+        let store = memory_store();
+        let url = Url::parse("http://nav.test/page").expect("the url parses");
+        let mut app = app_over_with(
+            "<body><script>setTimeout(function () { \
+             localStorage.setItem('later', 'yes'); }, 10);</script></body>",
+            Some(&url),
+            Some(store),
+            BTreeMap::new(),
+        );
+        app.tick_scripts_at(10);
+        let storage = app.storage.as_ref().expect("the store opened");
+        assert_eq!(
+            storage
+                .get("http://nav.test", "later")
+                .expect("the read lands"),
+            Some("yes".to_owned()),
+            "the tick's drain applied the timer's write"
+        );
+    }
+
+    #[test]
+    fn should_keep_session_entries_out_of_the_store() {
+        // The sessionStorage lifetime: the write rides the app's per-run
+        // session map (origin-keyed), never the persisted store.
+        let store = memory_store();
+        let url = Url::parse("http://nav.test/page").expect("the url parses");
+        let app = app_over_with(
+            "<body><script>sessionStorage.setItem('s', 'v');</script></body>",
+            Some(&url),
+            Some(store),
+            BTreeMap::new(),
+        );
+        let storage = app.storage.as_ref().expect("the store opened");
+        assert!(
+            storage
+                .is_empty("http://nav.test")
+                .expect("the empty check lands"),
+            "the session write never rode the store"
+        );
+        assert_eq!(
+            app.session_storage
+                .get("http://nav.test")
+                .and_then(|entries| entries.first().cloned()),
+            Some(("s".to_owned(), "v".to_owned())),
+            "the session map carries the write"
+        );
+    }
+
+    #[test]
+    fn should_carry_storage_across_a_navigation() {
+        // The browser shape: page A's writes land (local → the store,
+        // session → the map), and page B — a fresh realm over the same
+        // origin — preloads both. The session map rides the app across
+        // the realm restart.
+        let (mock, _captured) = NavMock::new(&[(
+            "http://nav.test/b.html",
+            "<body><script>window.__k = localStorage.getItem('k'); \
+                 window.__s = sessionStorage.getItem('s');</script><b>BC</b></body>",
+        )]);
+        let url = Url::parse("http://nav.test/page").expect("the url parses");
+        let mut app = app_over_with(
+            "<body><script>localStorage.setItem('k', 'A'); \
+             sessionStorage.setItem('s', 'S');</script>\
+             <a href=\"http://nav.test/b.html\">AB</a></body>",
+            Some(&url),
+            Some(memory_store()),
+            BTreeMap::new(),
+        );
+        app.navigation = Some(Navigation::new(mock));
+        app.base_url = Some(url);
+        // The anchor's run sits at the body's pen (the scripts produce no
+        // runs — the D39-measured shape).
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://nav.test/b.html"),
+            "the click navigated"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__k"),
+            rowser_script::ScriptValue::String("A".to_owned()),
+            "page B preloaded the local entry page A wrote"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__s"),
+            rowser_script::ScriptValue::String("S".to_owned()),
+            "page B preloaded the session entry page A wrote"
+        );
+    }
+
+    #[test]
+    fn should_resolve_the_profile_dir_from_its_inputs() {
+        // The pure resolution (D79): the override wins; the HOME fallback
+        // is the XDG-style shape; blank inputs are filtered; no input is
+        // no profile dir (the run degrades without storage).
+        assert_eq!(
+            resolve_profile_dir(Some("/tmp/override"), Some("/home/x")),
+            Some(PathBuf::from("/tmp/override"))
+        );
+        assert_eq!(
+            resolve_profile_dir(None, Some("/home/x")),
+            Some(PathBuf::from("/home/x/.local/share/rowser"))
+        );
+        assert_eq!(
+            resolve_profile_dir(Some("  "), Some("/home/x")),
+            Some(PathBuf::from("/home/x/.local/share/rowser")),
+            "a blank override falls through to HOME"
+        );
+        assert_eq!(resolve_profile_dir(None, None), None);
+        assert_eq!(resolve_profile_dir(None, Some("")), None);
     }
 }

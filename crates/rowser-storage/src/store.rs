@@ -183,6 +183,39 @@ impl Storage {
             .map_err(|error| query_error("reading the keys", error))
     }
 
+    /// Lists every `(key, value)` pair stored under `origin` in insertion
+    /// order — the bulk read the consumer chain's hydration preload rides
+    /// (D79; the `keys` + per-key `get` pair would be an N+1).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let storage = rowser_storage::Storage::open_in_memory()
+    ///     .expect("the in-memory store opens");
+    /// storage
+    ///     .set("https://example.test", "token", "abc")
+    ///     .expect("the write lands");
+    /// assert_eq!(
+    ///     storage
+    ///         .entries("https://example.test")
+    ///         .expect("the listing lands"),
+    ///     vec![("token".to_owned(), "abc".to_owned())],
+    /// );
+    /// ```
+    pub fn entries(&self, origin: &str) -> Result<Vec<(String, String)>, StorageError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT key, value FROM storage_entries WHERE origin = ?1 ORDER BY rowid")
+            .map_err(|error| query_error("preparing the entry listing", error))?;
+        let rows = statement
+            .query_map(params![origin], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| query_error("listing the entries", error))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| query_error("reading the entries", error))
+    }
+
     /// The number of entries stored under `origin`.
     pub fn len(&self, origin: &str) -> Result<usize, StorageError> {
         let count: i64 = self
@@ -477,6 +510,55 @@ mod tests {
                 .keys("https://example.test")
                 .expect("the key listing lands"),
             vec!["".to_owned()]
+        );
+    }
+
+    #[test]
+    fn should_list_every_entry_in_insertion_order_when_entries() {
+        // The consumer chain's bulk read (D79): the hydration preload
+        // takes a whole origin's entries in one call — the rowid order
+        // matches `keys` (an overwrite keeps position; a remove + re-set
+        // re-inserts at the end).
+        let storage = memory();
+        assert!(
+            storage
+                .entries("https://example.test")
+                .expect("the listing lands")
+                .is_empty(),
+            "an unknown origin lists nothing"
+        );
+        storage
+            .set("https://example.test", "a", "1")
+            .expect("the first write lands");
+        storage
+            .set("https://example.test", "b", "2")
+            .expect("the second write lands");
+        storage
+            .set("https://other.test", "x", "9")
+            .expect("the other origin's write lands");
+        assert_eq!(
+            storage
+                .entries("https://example.test")
+                .expect("the listing lands"),
+            vec![
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), "2".to_owned()),
+            ],
+            "the origin's entries list in insertion order"
+        );
+        // An overwrite keeps the key's position (the rowid contract).
+        storage
+            .set("https://example.test", "a", "11")
+            .expect("the overwrite lands");
+        assert_eq!(
+            storage
+                .entries("https://example.test")
+                .expect("the listing lands"),
+            vec![
+                ("a".to_owned(), "11".to_owned()),
+                ("b".to_owned(), "2".to_owned()),
+            ],
+            "the overwritten entry keeps its position with its new value"
         );
     }
 
