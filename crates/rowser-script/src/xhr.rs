@@ -568,11 +568,11 @@ fn get_response_header_shim(
     Ok(JsValue::null())
 }
 
-/// The `xhr.getAllResponseHeaders()` method (leg 82, D90): the instance's
-/// hidden response list as the browser's header-string shape — each pair
-/// as `name: value`, joined with CRLF (the trailing-CRLF nuance is
-/// recorded); an empty list reads as the empty string. No state gate
-/// (the D90 posture).
+/// The `xhr.getAllResponseHeaders()` method (leg 82, D90; the D125
+/// trailing-CRLF close): the instance's hidden response list as the
+/// browser's header-string shape — each pair as `name: value`,
+/// terminated by CRLF (the D125 probe-measured shape); an empty list
+/// reads as the empty string. No state gate (the D90 posture).
 fn get_all_response_headers_shim(
     this: &JsValue,
     _args: &[JsValue],
@@ -582,9 +582,8 @@ fn get_all_response_headers_shim(
     let pairs = read_response_headers(&instance, context)?;
     let rendered = pairs
         .iter()
-        .map(|(name, value)| format!("{name}: {value}"))
-        .collect::<Vec<String>>()
-        .join("\r\n");
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect::<String>();
     Ok(JsValue::from(JsString::from(rendered)))
 }
 
@@ -1298,9 +1297,9 @@ mod tests {
 
     #[test]
     fn should_format_get_all_response_headers() {
-        // The v0 wire shape: each pair as `name: value`, joined with CRLF
-        // (the browser's header-string shape; the trailing-CRLF nuance is
-        // recorded).
+        // The browser's header-string shape (the D125 probe-measured
+        // shape — the D90 recorded trailing-CRLF item closes): each pair
+        // as `name: value`, terminated by CRLF.
         let mut engine = JsEngine::new().expect("the engine builds");
         engine
             .evaluate(
@@ -1321,8 +1320,8 @@ mod tests {
             .expect("valid source");
         assert_eq!(
             engine.evaluate("window.__all").expect("valid source"),
-            ScriptValue::String("Content-Type: text/plain\r\nX-Server: nav".to_owned()),
-            "the pairs join as `name: value` with CRLF"
+            ScriptValue::String("Content-Type: text/plain\r\nX-Server: nav\r\n".to_owned()),
+            "each pair rides as `name: value` terminated by CRLF (the D125 probe shape)"
         );
     }
 

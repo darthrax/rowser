@@ -1427,6 +1427,11 @@ mod tests {
             "fetch('http://example.com/', { headers: [['A']] });",
             "fetch('http://example.com/', { headers: ['A'] });",
             "fetch('http://example.com/', { headers: [['A', '1', '2']] });",
+            // The D125 settle: the array-of-records shape fails closed on
+            // the fetch init too (the shared parser — the browser rejects
+            // the shape with a TypeError as well).
+            "fetch('http://example.com/', { headers: [{ name: 'A', value: '1' }] });",
+            "fetch('http://example.com/', { headers: [['A', '1'], 42] });",
         ] {
             let error = engine
                 .evaluate(source)

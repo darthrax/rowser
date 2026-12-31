@@ -665,6 +665,31 @@ mod tests {
     }
 
     #[test]
+    fn should_fail_closed_on_the_array_of_records_init_shape() {
+        // The D125 settle (the D89/D91 recorded refinement-list item):
+        // the browser rejects an array-of-records init — an object member
+        // throws `TypeError` ("The object must have a callable
+        // @@iterator property"), a non-array member throws ("The provided
+        // value cannot be converted to a sequence") — so the realm's
+        // fail-closed pair gate is the aligned parity shape, not a gap.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "new Headers([{ name: 'a', value: 'b' }]);",
+            "new Headers([{ name: 'a' }]);",
+            "new Headers([42]);",
+            "new Headers([['a', 'b'], 42]);",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn should_set_replace_all_matching_names_case_insensitively() {
         let mut engine = JsEngine::new().expect("the engine builds");
         engine
