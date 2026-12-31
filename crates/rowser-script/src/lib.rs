@@ -29,7 +29,9 @@
 //! globals over the `rowser-storage` store's data shape — the in-memory
 //! mirror + the typed write-queue drain, D79), then the realm snapshot
 //! (the realm tree mirrored back into a `rowser-dom` document + the
-//! canonical signature — the realm→layout wiring, D83), then the
+//! canonical signature — the realm→layout wiring, D83), then the element
+//! `style` surface (the CSSStyleDeclaration v0 shape over the reflected
+//! `style` attribute — the D88 inline tier's realm consumer, D102), then the
 //! realm-side `WebSocket` global over the hidden store + the lifecycle
 //! delivery seam (the plan §1 JS-APIs floor's WebSocket item's realm
 //! surface — the D96–D99 net layers' consumer, D100). The engine type
@@ -52,6 +54,7 @@ mod scripts;
 mod search_params;
 mod snapshot;
 mod storage;
+mod style;
 mod timers;
 mod url;
 mod websocket;

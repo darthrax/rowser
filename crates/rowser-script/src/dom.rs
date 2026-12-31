@@ -7,7 +7,8 @@
 //! `removeEventListener`/`dispatchEvent` trio that makes it a
 //! first-class event target), element and text nodes, the `window`
 //! alias, and — since D78 — the element `classList` surface (its own
-//! module: [`crate::class_list`])
+//! module: [`crate::class_list`]) and — since D102 — the element `style`
+//! surface (its own module: [`crate::style`])
 //! land atop the D56/D57 binding pattern: safe function-pointer shims (the
 //! workspace denies `unsafe_code`), state riding the node object itself (a
 //! hidden `__rowser_script_dom` property per node — the D57 per-target
@@ -31,6 +32,7 @@ use boa_engine::{
 use crate::class_list::{CLASS_LIST_PROPERTY, build_class_list, class_list_get_shim};
 use crate::engine::ScriptError;
 use crate::events;
+use crate::style::{STYLE_PROPERTY, build_style, style_get_shim};
 
 /// The per-node hidden property carrying the DOM state
 /// (`kind`/`tag`/`attrs`/`kids`/`parent`/`text` — `tag` is element-only,
@@ -305,6 +307,7 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         crate::query::query_selector_all_shim,
     );
     let class_list_get = native_function(context, "classList", class_list_get_shim);
+    let style_get = native_function(context, "style", style_get_shim);
 
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -389,6 +392,12 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
             Attribute::all(),
         )
         .accessor(
+            JsString::from("style"),
+            Some(style_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
             JsString::from("textContent"),
             Some(text_content_get),
             Some(text_content_set),
@@ -409,6 +418,8 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         true,
         context,
     )?;
+    let style = build_style(context, element.clone())?;
+    element.set(JsString::from(STYLE_PROPERTY), style, true, context)?;
     Ok(element)
 }
 
