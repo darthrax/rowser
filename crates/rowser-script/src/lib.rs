@@ -45,7 +45,11 @@
 //! complement, D111), then the listener options + capture-qualified
 //! removal (`once` auto-removal + `passive` preventDefault-suppression +
 //! the removal capture match — the D57/D61 recorded options family closes,
-//! D112). The engine type never leaks past this crate's
+//! D112), then the event-phase property + the phase-constants family
+//! (`eventPhase` tracks the running phase — 1 capturing, 2 at-target,
+//! 3 bubbling — resetting to NONE before the checkpoint; the four phase
+//! constants ride the `Event` constructor — the D61 recorded refinement
+//! closes, D113). The engine type never leaks past this crate's
 //! public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).

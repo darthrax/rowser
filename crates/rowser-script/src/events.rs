@@ -1,6 +1,7 @@
 //! Event model v0: the event surface over the JS seam
 //! (docs/decisions.md D57, leg 49; propagation D61, leg 53; listener
-//! options + capture-qualified removal D112, leg 104).
+//! options + capture-qualified removal D112, leg 104; the event-phase
+//! property + the phase constants D113, leg 105).
 //!
 //! The `Event`/`CustomEvent` constructors and the
 //! `addEventListener`/`removeEventListener`/`dispatchEvent` methods land atop
@@ -16,7 +17,10 @@
 //! ahead of the document when the chain root is the document — and the
 //! event runs capture phase (outermost inward, `capture: true`
 //! registrations), at-target (registration order, both kinds), and bubble
-//! phase (innermost outward, gated on the event's `bubbles` flag). A target
+//! phase (innermost outward, gated on the event's `bubbles` flag). The
+//! event's `eventPhase` property tracks the running phase (1 capturing,
+//! 2 at-target, 3 bubbling — the probe-measured browser shape) and resets
+//! to NONE (0) before the microtask checkpoint (D113). A target
 //! without DOM state (the global object, a borrowed-method plain object) or
 //! a detached node is its own path — the window never joins. Listeners fire
 //! in registration order per node; `stopImmediatePropagation` skips the rest
@@ -62,6 +66,19 @@ const STOP_IMMEDIATE_PROPAGATION_FLAG: &str = "__stopImmediatePropagation";
 /// every passive invocation so it never leaks into a later listener).
 const PASSIVE_CALL_FLAG: &str = "__passiveListenerCall";
 
+/// The event-phase values (the browser's `Event` constants — the DOM spec's
+/// phase shape; the probe-measured values, D113). The `eventPhase` property
+/// is a plain data property like the rest of the event's state (the D57
+/// plain-object posture — the browser's getter-only shape is the recorded
+/// divergence, the D56 tamper class).
+const PHASE_NONE: u32 = 0;
+/// The capturing phase value (`Event.CAPTURING_PHASE`).
+const PHASE_CAPTURING: u32 = 1;
+/// The at-target phase value (`Event.AT_TARGET`).
+const PHASE_AT_TARGET: u32 = 2;
+/// The bubbling phase value (`Event.BUBBLING_PHASE`).
+const PHASE_BUBBLING: u32 = 3;
+
 /// Installs the event-model globals into a fresh realm. Called from
 /// [`JsEngine::new`](crate::JsEngine::new); fail-closed — a construction
 /// failure is a [`ScriptError::Engine`].
@@ -74,7 +91,23 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
         remove_event_listener_shim,
     )?;
     register_callable(context, "dispatchEvent", 1, dispatch_event_shim)?;
-    register_constructor(context, "Event", 1, event_shim)?;
+    let event_constructor = register_constructor(context, "Event", 1, event_shim)?;
+    // The phase constants ride the constructor (the browser shape —
+    // `Event.NONE` and friends, the D100 WebSocket-statics precedent; not
+    // on the global object — the probe-measured shape: the browser's
+    // `window.CAPTURING_PHASE` is `undefined`). `CustomEvent` does not
+    // inherit them — no prototype layer (the D91/D93 posture; the browser's
+    // prototype-chain access is the recorded divergence).
+    for (name, value) in [
+        ("NONE", PHASE_NONE),
+        ("CAPTURING_PHASE", PHASE_CAPTURING),
+        ("AT_TARGET", PHASE_AT_TARGET),
+        ("BUBBLING_PHASE", PHASE_BUBBLING),
+    ] {
+        event_constructor
+            .set(JsString::from(name), value, true, context)
+            .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    }
     register_constructor(context, "CustomEvent", 1, custom_event_shim)?;
     Ok(())
 }
@@ -105,7 +138,7 @@ fn register_constructor(
     name: &str,
     length: usize,
     shim: NativeFunctionPointer,
-) -> Result<(), ScriptError> {
+) -> Result<JsObject, ScriptError> {
     let function = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(shim))
         .constructor(true)
         .name(name)
@@ -113,9 +146,9 @@ fn register_constructor(
         .build();
     context
         .global_object()
-        .set(JsString::from(name), function, true, context)
-        .map(|_| ())
-        .map_err(|error| ScriptError::Engine(error.to_string()))
+        .set(JsString::from(name), function.clone(), true, context)
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    Ok(function.into())
 }
 
 /// A native `TypeError` for the fail-closed binding failures.
@@ -245,6 +278,7 @@ pub(crate) fn make_event(
             Attribute::all(),
         )
         .property(JsString::from("defaultPrevented"), false, Attribute::all())
+        .property(JsString::from("eventPhase"), PHASE_NONE, Attribute::all())
         .property(
             JsString::from(STOP_PROPAGATION_FLAG),
             false,
@@ -501,7 +535,11 @@ pub(crate) fn dispatch_event_shim(
 /// The dispatch core over an already-resolved target and event object.
 ///
 /// `target` is set before the phases; `currentTarget` tracks the firing
-/// node. The propagation path (D61) runs capture phase (outermost inward,
+/// node; the event's `eventPhase` tracks the running phase (1 capturing,
+/// 2 at-target, 3 bubbling — D113) and resets to NONE (0) before the
+/// microtask checkpoint (a throwing listener ends the dispatch before the
+/// reset — the realm's fail-closed posture, recorded). The propagation path
+/// (D61) runs capture phase (outermost inward,
 /// `capture` registrations), at-target (registration order — both kinds),
 /// and bubble phase (innermost outward, gated on the event's `bubbles`
 /// flag); a target without DOM state or a detached node is its own path.
@@ -545,6 +583,7 @@ pub(crate) fn dispatch_event_object(
     let event_value = JsValue::from(event.clone());
 
     // Capture phase: outermost → the target's parent.
+    set_event_phase(context, event, PHASE_CAPTURING)?;
     for node in path[..path.len() - 1].iter() {
         if stopped(context, event)? {
             break;
@@ -563,6 +602,7 @@ pub(crate) fn dispatch_event_object(
     // At-target: registration order, capture and non-capture alike.
     if !stopped(context, event)? {
         set_current_target(context, target, event)?;
+        set_event_phase(context, event, PHASE_AT_TARGET)?;
         invoke_phase(
             context,
             target,
@@ -575,6 +615,7 @@ pub(crate) fn dispatch_event_object(
 
     // Bubble phase (gated on the event's `bubbles` flag): innermost outward.
     if bubbles {
+        set_event_phase(context, event, PHASE_BUBBLING)?;
         for node in path[..path.len() - 1].iter().rev() {
             if stopped(context, event)? {
                 break;
@@ -590,6 +631,14 @@ pub(crate) fn dispatch_event_object(
             )?;
         }
     }
+
+    // The phase resets to NONE before the microtask checkpoint — the
+    // probe-measured browser shape: after the dispatch the event reads the
+    // NONE phase, and the browser's checkpoint runs after the dispatch task
+    // (by which time the phase has reset), so a listener's microtask reads
+    // NONE too; the realm's checkpoint rides the dispatch tail, so the
+    // reset rides before it.
+    set_event_phase(context, event, PHASE_NONE)?;
 
     // The microtask checkpoint: jobs queued by listeners drain when the
     // dispatch completes (the DOM event-loop order).
@@ -624,6 +673,22 @@ fn set_current_target(context: &mut Context, node: &JsObject, event: &JsObject) 
         .set(
             JsString::from("currentTarget"),
             JsValue::from(node.clone()),
+            true,
+            context,
+        )
+        .map(|_| ())
+}
+
+/// Points the event's `eventPhase` at one of the browser's numeric phase
+/// values (D113 — the probe-measured shape: 1 capturing, 2 at-target,
+/// 3 bubbling, 0 none). A plain data property write like the rest of the
+/// event's state (the D57 plain-object posture — the browser's getter-only
+/// shape is the recorded divergence, the D56 tamper class).
+fn set_event_phase(context: &mut Context, event: &JsObject, phase: u32) -> JsResult<()> {
+    event
+        .set(
+            JsString::from("eventPhase"),
+            JsValue::from(phase),
             true,
             context,
         )
@@ -1826,6 +1891,284 @@ mod tests {
                 .expect("the second dispatch runs"),
             ScriptValue::String("true".to_owned()),
             "the once listener is spent at its invocation attempt — the browser removes it too"
+        );
+    }
+
+    // --- the event-phase property + the phase-constants family (D113, leg 105) ---
+
+    #[test]
+    fn should_read_the_event_phase_as_zero_before_dispatch() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("new Event('x').eventPhase + ',' + new CustomEvent('c').eventPhase")
+                .expect("valid source evaluates"),
+            ScriptValue::String("0,0".to_owned()),
+            "a freshly built event reads the NONE phase (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_expose_the_phase_constants_on_the_event_constructor() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "Event.NONE + ',' + Event.CAPTURING_PHASE + ',' + Event.AT_TARGET + ',' \
+                     + Event.BUBBLING_PHASE"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0,1,2,3".to_owned()),
+            "the four phase constants ride the Event constructor (the D100 statics precedent)"
+        );
+    }
+
+    #[test]
+    fn should_not_expose_the_phase_constants_on_the_global_object() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "typeof window.NONE + ',' + typeof window.CAPTURING_PHASE + ',' \
+                     + typeof window.AT_TARGET + ',' + typeof window.BUBBLING_PHASE"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("undefined,undefined,undefined,undefined".to_owned()),
+            "the constants ride the constructor only (the probe-measured shape: the \
+             browser's `window.CAPTURING_PHASE` is undefined)"
+        );
+    }
+
+    #[test]
+    fn should_read_the_event_phase_one_two_three_across_the_dispatch_phases() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var seen = ''; \
+                     window.addEventListener('x', function (e) { \
+                         seen += 'cap:' + e.eventPhase + ','; \
+                     }, { capture: true }); \
+                     inner.addEventListener('x', function (e) { \
+                         seen += 'tgt:' + e.eventPhase + ','; \
+                     }); \
+                     div.addEventListener('x', function (e) { \
+                         seen += 'bub:' + e.eventPhase; \
+                     }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     seen"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("cap:1,tgt:2,bub:3".to_owned()),
+            "capture reads 1, at-target reads 2, bubble reads 3 (the probe-measured \
+             browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_read_the_event_phase_two_for_a_single_node_path() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var win = ''; \
+                     window.addEventListener('z', function (e) { \
+                         win = String(e.eventPhase); \
+                     }); \
+                     window.dispatchEvent(new Event('z')); \
+                     var d = document.createElement('div'); \
+                     var det = ''; \
+                     d.addEventListener('y', function (e) { \
+                         det = String(e.eventPhase); \
+                     }); \
+                     d.dispatchEvent(new Event('y')); \
+                     win + ',' + det"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2,2".to_owned()),
+            "a window or detached target is its own path — the at-target phase reads 2"
+        );
+    }
+
+    #[test]
+    fn should_read_the_event_phase_during_a_non_bubbling_dispatch() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var seen = ''; \
+                     div.addEventListener('x', function (e) { \
+                         seen += 'cap:' + e.eventPhase + ','; \
+                     }, { capture: true }); \
+                     inner.addEventListener('x', function (e) { \
+                         seen += 'tgt:' + e.eventPhase + ','; \
+                     }); \
+                     div.addEventListener('x', function () { seen += 'bub'; }); \
+                     inner.dispatchEvent(new Event('x')); \
+                     seen"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("cap:1,tgt:2,".to_owned()),
+            "a non-bubbling event still runs the capture phase (1) and at-target (2) — \
+             the bubble listener never runs"
+        );
+    }
+
+    #[test]
+    fn should_reset_the_event_phase_to_zero_after_the_dispatch_completes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var e = new Event('x', { bubbles: true }); \
+                     window.dispatchEvent(e); \
+                     String(e.eventPhase)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0".to_owned()),
+            "the phase resets to NONE after a bubbled dispatch (the probe-measured shape)"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var e = new Event('y'); \
+                     window.dispatchEvent(e); \
+                     String(e.eventPhase)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0".to_owned()),
+            "the phase resets after a non-bubbling dispatch too"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     div.addEventListener('x', function (e) { \
+                         e.stopPropagation(); \
+                     }, { capture: true }); \
+                     var e = new Event('x', { bubbles: true }); \
+                     inner.dispatchEvent(e); \
+                     String(e.eventPhase)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0".to_owned()),
+            "the phase resets even when the dispatch stops early"
+        );
+    }
+
+    #[test]
+    fn should_reset_the_event_phase_before_the_microtask_checkpoint() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var seen = 'unset'; \
+                 addEventListener('x', function (e) { \
+                     Promise.resolve().then(function () { seen = String(e.eventPhase); }); \
+                 });",
+            )
+            .expect("valid source evaluates");
+        engine
+            .evaluate("dispatchEvent(new Event('x'));")
+            .expect("the dispatch runs");
+        assert_eq!(
+            engine.evaluate("seen").expect("valid source"),
+            ScriptValue::String("0".to_owned()),
+            "the phase reset rides before the microtask checkpoint — the listener's \
+             microtask reads NONE (the browser's checkpoint runs after the dispatch \
+             task, by which time the phase has reset)"
+        );
+    }
+
+    #[test]
+    fn should_re_run_the_phases_and_reset_on_a_redispatched_event() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var phases = []; \
+                     inner.addEventListener('x', function (e) { \
+                         phases.push(e.eventPhase); \
+                     }); \
+                     var e = new Event('x', { bubbles: true }); \
+                     inner.dispatchEvent(e); \
+                     var afterFirst = e.eventPhase; \
+                     inner.dispatchEvent(e); \
+                     afterFirst + '->' + e.eventPhase + ':' + phases.join(',')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0->0:2,2".to_owned()),
+            "each dispatch re-runs the phases and resets (the probe-measured reuse shape)"
+        );
+    }
+
+    #[test]
+    fn should_let_a_listener_write_the_event_phase_within_the_dispatch() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var div = document.createElement('div'); \
+                     var inner = document.createElement('button'); \
+                     document.body.appendChild(div); \
+                     div.appendChild(inner); \
+                     var seen = ''; \
+                     inner.addEventListener('x', function (e) { e.eventPhase = 42; }); \
+                     inner.addEventListener('x', function (e) { \
+                         seen = String(e.eventPhase); \
+                     }); \
+                     inner.dispatchEvent(new Event('x', { bubbles: true })); \
+                     seen"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("42".to_owned()),
+            "the realm keeps the D57 plain-object posture — the event-phase property is \
+             a plain writable data property (the browser's getter-only shape is the \
+             recorded divergence; the D56 tamper class)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_last_phase_value_when_a_listener_throws_ends_the_dispatch() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var div = document.createElement('div'); \
+                 var inner = document.createElement('button'); \
+                 document.body.appendChild(div); \
+                 div.appendChild(inner); \
+                 window.__phaseEvent = new Event('x', { bubbles: true }); \
+                 inner.addEventListener('x', function () { throw new Error('boom'); });",
+            )
+            .expect("valid source evaluates");
+        let error = engine
+            .evaluate("inner.dispatchEvent(window.__phaseEvent);")
+            .expect_err("a throwing listener fails the dispatch closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .evaluate("String(window.__phaseEvent.eventPhase)")
+                .expect("valid source"),
+            ScriptValue::String("2".to_owned()),
+            "the dispatch fails closed before the reset — the event keeps its last \
+             phase value (the realm's throw posture; the browser continues and resets)"
         );
     }
 }
