@@ -42,7 +42,10 @@
 //! element-aware traversal reads (`firstElementChild`/`lastElementChild`/
 //! `previousElementSibling`/`nextElementSibling` over the hidden `kids`
 //! state — the D105 list's remaining named item and its family
-//! complement, D111). The engine type never leaks past this crate's
+//! complement, D111), then the listener options + capture-qualified
+//! removal (`once` auto-removal + `passive` preventDefault-suppression +
+//! the removal capture match — the D57/D61 recorded options family closes,
+//! D112). The engine type never leaks past this crate's
 //! public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).

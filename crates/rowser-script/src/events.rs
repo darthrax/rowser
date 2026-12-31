@@ -1,5 +1,6 @@
 //! Event model v0: the event surface over the JS seam
-//! (docs/decisions.md D57, leg 49; propagation D61, leg 53).
+//! (docs/decisions.md D57, leg 49; propagation D61, leg 53; listener
+//! options + capture-qualified removal D112, leg 104).
 //!
 //! The `Event`/`CustomEvent` constructors and the
 //! `addEventListener`/`removeEventListener`/`dispatchEvent` methods land atop
@@ -50,6 +51,16 @@ const STOP_PROPAGATION_FLAG: &str = "__stopPropagation";
 
 /// The event object's hidden `stopImmediatePropagation` flag.
 const STOP_IMMEDIATE_PROPAGATION_FLAG: &str = "__stopImmediatePropagation";
+
+/// The event object's hidden passive-call marker (D112): the dispatcher
+/// sets it around a `passive: true` listener's invocation and [`prevent_default_shim`]
+/// reads it — a passive listener's `preventDefault` is ignored (the
+/// probe-measured browser shape: `defaultPrevented` stays `false` and the
+/// dispatch result stays `true`). A plain-object property like the rest of
+/// the event's state (the D56 tamper class — a tampered non-boolean marker
+/// reads inert through [`read_flag`], and the dispatcher resets it after
+/// every passive invocation so it never leaks into a later listener).
+const PASSIVE_CALL_FLAG: &str = "__passiveListenerCall";
 
 /// Installs the event-model globals into a fresh realm. Called from
 /// [`JsEngine::new`](crate::JsEngine::new); fail-closed — a construction
@@ -302,7 +313,10 @@ fn read_init_value(
 }
 
 /// The `preventDefault()` method: a no-op unless the event is cancelable
-/// (the spec behaviour), otherwise it flips `defaultPrevented`.
+/// (the spec behaviour), otherwise it flips `defaultPrevented`. A call made
+/// while a `passive: true` listener is invoking is ignored outright (D112 —
+/// the probe-measured browser shape: the flag stays `false` and the dispatch
+/// result stays `true`).
 fn prevent_default_shim(
     this: &JsValue,
     _args: &[JsValue],
@@ -311,6 +325,9 @@ fn prevent_default_shim(
     let event = this
         .as_object()
         .ok_or_else(|| type_error("preventDefault called on a non-object"))?;
+    if read_flag(&event, PASSIVE_CALL_FLAG, context)? {
+        return Ok(JsValue::undefined());
+    }
     if read_flag(&event, "cancelable", context)? {
         event.set(JsString::from("defaultPrevented"), true, true, context)?;
     }
@@ -355,12 +372,14 @@ fn stop_immediate_propagation_shim(
 /// The `addEventListener(type, callback, options?)` method: registers
 /// `callback` for `type` on `this`. The type must be a string and the
 /// callback callable (native `TypeError` otherwise — the D56 fail-closed
-/// form); the options argument carries the `capture` flag (D61): a boolean
-/// is the browser shorthand, an object's `capture` field is read (absent →
+/// form); the options argument carries the `capture` flag (D61), the
+/// `once` auto-removal flag, and the `passive` preventDefault-suppression
+/// flag (D112): a boolean is the browser shorthand (the capture flag only —
+/// `once`/`passive` stay `false`), an object's fields are read (absent →
 /// `false`), anything else fails closed (the D57 class — the Web IDL
-/// coercion is a recorded refinement). `once`/`passive` stay ignored
-/// (recorded). Identical registrations are not deduplicated (recorded
-/// refinement).
+/// coercion is a recorded refinement; the probe-measured browser coerces a
+/// non-boolean flag instead). Identical registrations are not deduplicated
+/// (recorded refinement — the probe-measured browser dedups).
 ///
 /// Crate-visible: the DOM bridge attaches the same shim to every element so
 /// elements work as event targets (D58).
@@ -375,7 +394,7 @@ pub(crate) fn add_event_listener_shim(
     if !callback.is_callable() {
         return Err(type_error("addEventListener expects a callable callback"));
     }
-    let capture = read_listener_capture(args.get_or_undefined(2), context)?;
+    let options = read_listener_options(args.get_or_undefined(2), context)?;
 
     let store = ensure_listeners_store(&target, context)?;
     let next_id = read_next_id(&store, context)?;
@@ -387,7 +406,9 @@ pub(crate) fn add_event_listener_shim(
             Attribute::all(),
         )
         .property(JsString::from("callback"), callback, Attribute::all())
-        .property(JsString::from("capture"), capture, Attribute::all())
+        .property(JsString::from("capture"), options.capture, Attribute::all())
+        .property(JsString::from("once"), options.once, Attribute::all())
+        .property(JsString::from("passive"), options.passive, Attribute::all())
         .build();
     let incremented = next_id
         .checked_add(1)
@@ -402,12 +423,17 @@ pub(crate) fn add_event_listener_shim(
     Ok(JsValue::undefined())
 }
 
-/// The `removeEventListener(type, callback)` method: removes the first
-/// matching registration (type + callback identity, registration order). A
-/// non-callable callback removes nothing (the browser behaviour); an absent
-/// store or an unknown pair is a no-op. The capture qualifier does not
-/// participate in the match (recorded D61 refinement — a capture-registered
-/// listener is removed by a bare call too).
+/// The `removeEventListener(type, callback, options?)` method: removes the
+/// first matching registration (type + callback identity + capture flag,
+/// registration order — D112: the capture qualifier participates in the
+/// match, the D61-recorded divergence closes). A bare call (or one whose
+/// options read `capture: false`) matches only non-capture registrations;
+/// `{ capture: true }` (or the boolean shorthand) matches only capture
+/// registrations. The options argument rides the same reader as the
+/// registration options (a malformed one fails closed — the D57 class; only
+/// the `capture` flag participates). A non-callable callback removes
+/// nothing (the browser behaviour); an absent store or an unknown pair is a
+/// no-op.
 ///
 /// Crate-visible: the DOM bridge attaches the same shim to every element
 /// (D58).
@@ -422,21 +448,28 @@ pub(crate) fn remove_event_listener_shim(
     if !callback.is_callable() {
         return Ok(JsValue::undefined());
     }
+    let options = read_listener_options(args.get_or_undefined(2), context)?;
 
     if let Some(store) = listeners_store(&target, context)? {
         let entries = entries_object(&store, context)?;
         let mut registrations = collect_registrations(&entries, context)?;
-        registrations.sort_by_key(|registration| registration.0);
-        for (id, stored_type, stored_callback, _capture) in registrations {
-            if stored_type != event_type {
+        registrations.sort_by_key(|registration| registration.id);
+        for registration in registrations {
+            if registration.event_type != event_type {
                 continue;
             }
-            let same_callback = match (stored_callback.as_object(), callback.as_object()) {
+            if registration.capture != options.capture {
+                continue;
+            }
+            let same_callback = match (registration.callback.as_object(), callback.as_object()) {
                 (Some(left), Some(right)) => left == right,
                 _ => false,
             };
             if same_callback {
-                entries.delete_property_or_throw(JsString::from(id.to_string()), context)?;
+                entries.delete_property_or_throw(
+                    JsString::from(registration.id.to_string()),
+                    context,
+                )?;
                 break;
             }
         }
@@ -599,7 +632,14 @@ fn set_current_target(context: &mut Context, node: &JsObject, event: &JsObject) 
 
 /// Runs one node's listeners for one phase: the matching registrations fire
 /// in registration order with `this` = the firing node (the spec's
-/// currentTarget identity); `stopImmediatePropagation` skips the rest.
+/// currentTarget identity); `stopImmediatePropagation` skips the rest. A
+/// `once` registration's entry is consumed **before** its invocation (the
+/// D56 timer posture — a throwing once listener is spent; the probe-measured
+/// browser removes it at the invocation attempt too). A `passive` registration
+/// invokes under the event's passive-call marker so its `preventDefault`
+/// call is ignored (D112); the marker is reset after every passive
+/// invocation — even when the listener throws — so it never leaks into a
+/// later listener.
 fn invoke_phase(
     context: &mut Context,
     node: &JsObject,
@@ -608,38 +648,54 @@ fn invoke_phase(
     phase: Phase,
     event: &JsObject,
 ) -> JsResult<()> {
-    let mut registrations = match listeners_store(node, context)? {
+    let store = listeners_store(node, context)?;
+    let mut registrations = match store.as_ref() {
         Some(store) => {
-            let entries = entries_object(&store, context)?;
+            let entries = entries_object(store, context)?;
             collect_registrations(&entries, context)?
                 .into_iter()
-                .filter(|(_, stored_type, _, _)| *stored_type == event_type)
+                .filter(|registration| registration.event_type == event_type)
                 .collect::<Vec<_>>()
         }
         None => Vec::new(),
     };
-    registrations.sort_by_key(|registration| registration.0);
+    registrations.sort_by_key(|registration| registration.id);
 
-    for (_id, _stored_type, callback, capture) in registrations {
+    for registration in registrations {
         if read_flag(event, STOP_IMMEDIATE_PROPAGATION_FLAG, context)? {
             break;
         }
         let matches = match phase {
-            Phase::Capture => capture,
-            Phase::Bubble => !capture,
+            Phase::Capture => registration.capture,
+            Phase::Bubble => !registration.capture,
             Phase::AtTarget => true,
         };
         if !matches {
             continue;
         }
-        let callable = callback
+        if registration.once
+            && let Some(store) = store.as_ref()
+        {
+            let entries = entries_object(store, context)?;
+            entries
+                .delete_property_or_throw(JsString::from(registration.id.to_string()), context)?;
+        }
+        let callable = registration
+            .callback
             .as_callable()
             .ok_or_else(|| type_error("a registered event listener is no longer callable"))?;
-        callable.call(
+        if registration.passive {
+            event.set(JsString::from(PASSIVE_CALL_FLAG), true, true, context)?;
+        }
+        let result = callable.call(
             &JsValue::from(node.clone()),
             std::slice::from_ref(event_value),
             context,
-        )?;
+        );
+        if registration.passive {
+            event.set(JsString::from(PASSIVE_CALL_FLAG), false, true, context)?;
+        }
+        result?;
     }
     Ok(())
 }
@@ -720,16 +776,31 @@ fn read_next_id(store: &JsObject, context: &mut Context) -> JsResult<u32> {
         .map_err(|_| type_error("the listener registration id space is exhausted"))
 }
 
-/// Collects the registrations as `(id, type, callback, capture)` quadruples.
-/// Malformed entries (a non-object value, a non-string type, a non-numeric
-/// key) are skipped rather than registered — the store is host-written and
-/// page-tampering is the recorded D56 refinement class. A missing or
-/// non-boolean `capture` reads as `false` (the fail-toward-inert tamper
-/// direction).
-fn collect_registrations(
-    entries: &JsObject,
-    context: &mut Context,
-) -> JsResult<Vec<(u32, String, JsValue, bool)>> {
+/// One collected listener registration (the store-entry shape the dispatch
+/// and the removal match ride — D112 grew it from the D61 quadruple).
+struct Registration {
+    /// The store key (the registration id).
+    id: u32,
+    /// The registered event type.
+    event_type: String,
+    /// The registered callback (as stored — a tampered non-callable fails
+    /// the dispatch closed at the invocation site).
+    callback: JsValue,
+    /// The `capture` flag (D61).
+    capture: bool,
+    /// The `once` auto-removal flag (D112).
+    once: bool,
+    /// The `passive` preventDefault-suppression flag (D112).
+    passive: bool,
+}
+
+/// Collects the registrations as [`Registration`] values. Malformed entries
+/// (a non-object value, a non-string type, a non-numeric key) are skipped
+/// rather than registered — the store is host-written and page-tampering is
+/// the recorded D56 refinement class. A missing or non-boolean `capture` /
+/// `once` / `passive` flag reads as `false` (the fail-toward-inert tamper
+/// direction — a tampered `once` never auto-removes).
+fn collect_registrations(entries: &JsObject, context: &mut Context) -> JsResult<Vec<Registration>> {
     let mut registrations = Vec::new();
     for key in entries.own_property_keys(context)? {
         let id = match &key {
@@ -757,36 +828,74 @@ fn collect_registrations(
             .unwrap_or_default();
         let callback = entry.get(JsString::from("callback"), context)?;
         let capture = read_flag(&entry, "capture", context)?;
-        registrations.push((id, stored_type, callback, capture));
+        let once = read_flag(&entry, "once", context)?;
+        let passive = read_flag(&entry, "passive", context)?;
+        registrations.push(Registration {
+            id,
+            event_type: stored_type,
+            callback,
+            capture,
+            once,
+            passive,
+        });
     }
     Ok(registrations)
 }
 
-/// Reads the listener options' `capture` flag (D61): undefined/null →
-/// `false`; a boolean → the boolean (the browser shorthand); an object →
-/// its `capture` field (absent → `false`). Anything else fails closed (the
-/// D57 fail-closed class — the browser's Web IDL coercion is a recorded
-/// refinement).
-fn read_listener_capture(value: &JsValue, context: &mut Context) -> JsResult<bool> {
+/// The listener registration options (D61 `capture` + D112 `once`/`passive`).
+struct ListenerOptions {
+    /// The capture flag (D61).
+    capture: bool,
+    /// The once auto-removal flag (D112).
+    once: bool,
+    /// The passive preventDefault-suppression flag (D112).
+    passive: bool,
+}
+
+/// Reads the listener options argument (D61/D112): undefined/null → all
+/// flags `false`; a boolean → the capture flag (the browser shorthand —
+/// `once`/`passive` stay `false`); an object → its `capture`/`once`/`passive`
+/// fields (absent → `false`). Anything else — or a present non-boolean flag
+/// — fails closed (the D57 fail-closed class — the probe-measured browser
+/// Web IDL-coerces a non-boolean flag instead; recorded divergence).
+fn read_listener_options(value: &JsValue, context: &mut Context) -> JsResult<ListenerOptions> {
     if value.is_undefined() || value.is_null() {
-        return Ok(false);
+        return Ok(ListenerOptions {
+            capture: false,
+            once: false,
+            passive: false,
+        });
     }
     if value.is_boolean() {
-        return Ok(value.as_boolean().unwrap_or(false));
+        return Ok(ListenerOptions {
+            capture: value.as_boolean().unwrap_or(false),
+            once: false,
+            passive: false,
+        });
     }
     let options = value
         .as_object()
         .ok_or_else(|| type_error("the listener options must be an object or a boolean"))?;
-    let capture = options.get(JsString::from("capture"), context)?;
-    if capture.is_undefined() {
+    Ok(ListenerOptions {
+        capture: read_option_bool(&options, "capture", context)?,
+        once: read_option_bool(&options, "once", context)?,
+        passive: read_option_bool(&options, "passive", context)?,
+    })
+}
+
+/// Reads one boolean field off the options object (absent → `false`; a
+/// present non-boolean fails closed — the D57 class).
+fn read_option_bool(options: &JsObject, name: &str, context: &mut Context) -> JsResult<bool> {
+    let value = options.get(JsString::from(name), context)?;
+    if value.is_undefined() {
         return Ok(false);
     }
-    if !capture.is_boolean() {
-        return Err(type_error(
-            "the listener options' capture must be a boolean",
-        ));
+    if !value.is_boolean() {
+        return Err(type_error(format!(
+            "the listener options' {name} must be a boolean"
+        )));
     }
-    Ok(capture.as_boolean().unwrap_or(false))
+    Ok(value.as_boolean().unwrap_or(false))
 }
 
 /// Reads one boolean flag off an object. A missing or non-boolean flag reads
@@ -1465,6 +1574,258 @@ mod tests {
         assert!(
             matches!(error, ScriptError::Runtime(_)),
             "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fire_a_once_listener_only_on_the_first_dispatch() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     el.addEventListener('x', function () { n += 1; }, { once: true }); \
+                     el.dispatchEvent(new Event('x')); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1".to_owned()),
+            "a once listener fires on the first dispatch only"
+        );
+    }
+
+    #[test]
+    fn should_remove_only_the_once_listener_and_keep_the_other_registrations() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var order = ''; \
+                     el.addEventListener('x', function () { order += 'once,'; }, { once: true }); \
+                     el.addEventListener('x', function () { order += 'keep,'; }); \
+                     el.dispatchEvent(new Event('x')); \
+                     var first = order; \
+                     el.dispatchEvent(new Event('x')); \
+                     first + '|' + order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("once,keep,|once,keep,keep,".to_owned()),
+            "the once removal spends only its own registration — the keeper fires on both dispatches"
+        );
+    }
+
+    #[test]
+    fn should_keep_a_once_listener_when_stop_immediate_propagation_skips_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     var stopper = function (e) { e.stopImmediatePropagation(); }; \
+                     el.addEventListener('y', stopper); \
+                     el.addEventListener('y', function () { n += 1; }, { once: true }); \
+                     el.dispatchEvent(new Event('y')); \
+                     el.removeEventListener('y', stopper); \
+                     el.dispatchEvent(new Event('y')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1".to_owned()),
+            "a once listener skipped by stopImmediatePropagation is not removed"
+        );
+    }
+
+    #[test]
+    fn should_ignore_prevent_default_from_a_passive_listener() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var dp = null; \
+                     el.addEventListener('x', function (e) { \
+                         e.preventDefault(); \
+                         dp = e.defaultPrevented; \
+                     }, { passive: true }); \
+                     var ret = el.dispatchEvent(new Event('x', { cancelable: true })); \
+                     String(dp) + ',' + String(ret)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("false,true".to_owned()),
+            "a passive listener's preventDefault is ignored (the browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_let_a_later_non_passive_listener_prevent_default_after_a_passive_one() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var dp = null; \
+                     el.addEventListener('x', function (e) { e.preventDefault(); }, \
+                         { passive: true }); \
+                     el.addEventListener('x', function (e) { \
+                         dp = e.defaultPrevented; \
+                         e.preventDefault(); \
+                     }); \
+                     var ret = el.dispatchEvent(new Event('x', { cancelable: true })); \
+                     String(dp) + ',' + String(ret)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("false,false".to_owned()),
+            "the passive marker does not leak into a later listener's preventDefault"
+        );
+    }
+
+    #[test]
+    fn should_keep_a_capture_registration_when_a_bare_remove_event_listener_call_targets_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var cap = 0; var bub = 0; \
+                     var capFn = function () { cap += 1; }; \
+                     el.addEventListener('x', capFn, { capture: true }); \
+                     el.addEventListener('x', function () { bub += 1; }); \
+                     el.removeEventListener('x', capFn); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(cap) + ',' + String(bub)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,1".to_owned()),
+            "a bare removal matches only non-capture registrations"
+        );
+    }
+
+    #[test]
+    fn should_keep_a_bubble_registration_when_a_capture_qualified_removal_targets_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var cap = 0; var bub = 0; \
+                     var bubFn = function () { bub += 1; }; \
+                     el.addEventListener('x', function () { cap += 1; }, { capture: true }); \
+                     el.addEventListener('x', bubFn); \
+                     el.removeEventListener('x', bubFn, { capture: true }); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(cap) + ',' + String(bub)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,1".to_owned()),
+            "a capture-qualified removal matches only capture registrations"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_listener_options_carry_a_non_boolean_once_or_passive_flag() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("addEventListener('x', function () {}, { once: 'yes' });")
+            .expect_err("a non-boolean once flag fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate("addEventListener('x', function () {}, { passive: 1 });")
+            .expect_err("a non-boolean passive flag fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_removal_options_are_malformed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("removeEventListener('x', function () {}, 42);")
+            .expect_err("a non-object, non-boolean removal options argument fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate("removeEventListener('x', function () {}, { once: 'yes' });")
+            .expect_err("a non-boolean flag in the removal options fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_read_a_tampered_once_flag_as_false() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     el.addEventListener('x', function () { n += 1; }, { once: true }); \
+                     el.__rowser_script_event_listeners.entries[1].once = 'yes'; \
+                     el.dispatchEvent(new Event('x')); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2".to_owned()),
+            "a tampered non-boolean once flag reads false — no auto-removal (the D56 direction)"
+        );
+    }
+
+    #[test]
+    fn should_keep_once_false_under_the_boolean_options_shorthand() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     el.addEventListener('x', function () { n += 1; }, true); \
+                     el.dispatchEvent(new Event('x')); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2".to_owned()),
+            "the boolean shorthand sets the capture flag only — once stays false"
+        );
+    }
+
+    #[test]
+    fn should_consume_a_once_listener_before_invoking_it_when_the_listener_throws() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__el = document.createElement('div'); \
+                 window.__el.addEventListener('x', function () { \
+                     throw new Error('boom'); \
+                 }, { once: true });",
+            )
+            .expect("valid source evaluates");
+        let error = engine
+            .evaluate("window.__el.dispatchEvent(new Event('x'));")
+            .expect_err("a throwing once listener fails the dispatch closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .evaluate("String(window.__el.dispatchEvent(new Event('x')))")
+                .expect("the second dispatch runs"),
+            ScriptValue::String("true".to_owned()),
+            "the once listener is spent at its invocation attempt — the browser removes it too"
         );
     }
 }
