@@ -112,7 +112,10 @@ pub use policy::{
     CorsBlock, cors_response_check, is_mixed_content, is_simple_request, same_origin,
 };
 pub use socket::{SocketConnector, bundled_roots};
-pub use url::{Url, UrlError};
+pub use url::{
+    Url, UrlError, is_valid_scheme, normalize_host, percent_encode_userinfo_part,
+    remove_dot_segments, split_authority,
+};
 pub use websocket::{
     WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame,
     parse_close_payload,

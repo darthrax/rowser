@@ -87,9 +87,21 @@ pub(crate) fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 
+/// Is `scheme` a valid URL scheme — non-empty with every character in the
+/// scheme production? Public so the realm-side `URL` setter surface (D124)
+/// validates a protocol value against the same production the parser
+/// rides — one scheme model across parse and set. (The WHATWG production
+/// also requires an ASCII-letter first character; the parser's check is
+/// the lenient shape both ride — the divergence is recorded, D124.)
+pub fn is_valid_scheme(scheme: &str) -> bool {
+    !scheme.is_empty() && scheme.chars().all(is_scheme_char)
+}
+
 /// Validate and normalize a host part: non-empty, allowed characters only,
 /// ASCII lowercase outside percent-escapes (which keep their case).
-fn normalize_host(raw: &str) -> Result<String, UrlError> {
+/// Public so the realm-side `URL` setter surface (D124) normalizes a
+/// hostname value through the same single source the parser rides.
+pub fn normalize_host(raw: &str) -> Result<String, UrlError> {
     if raw.is_empty() {
         return Err(UrlError::InvalidHost);
     }
@@ -156,8 +168,10 @@ fn is_userinfo_percent_encode_set(c: char) -> bool {
 /// browser shape): a set member or a character above U+007E rides as
 /// UTF-8 percent-escapes (uppercase hex); everything else — including
 /// existing (valid or malformed) percent-escapes — rides as given (the
-/// host's escape validation is host-only, recorded).
-fn percent_encode_userinfo_part(part: &str) -> String {
+/// host's escape validation is host-only, recorded). Public so the
+/// realm-side `URL` setter surface (D124) encodes a username/password
+/// value through the same single source the parser rides.
+pub fn percent_encode_userinfo_part(part: &str) -> String {
     const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(part.len());
     for c in part.chars() {
@@ -203,8 +217,10 @@ fn split_userinfo_components(userinfo: &str) -> (String, String) {
     )
 }
 
-/// Split an authority (`host[:port]`) into its normalized parts.
-fn split_authority(authority: &str) -> Result<(String, Option<u16>), UrlError> {
+/// Split an authority (`host[:port]`) into its normalized parts. Public
+/// so the realm-side `URL` setter surface (D124) splits a host value
+/// through the same single source the parser rides.
+pub fn split_authority(authority: &str) -> Result<(String, Option<u16>), UrlError> {
     match authority.find(':') {
         None => Ok((normalize_host(authority)?, None)),
         Some(idx) => {
@@ -249,7 +265,7 @@ impl Url {
             return Err(UrlError::Empty);
         }
         let (scheme_raw, rest) = input.split_once(':').ok_or(UrlError::MissingScheme)?;
-        if scheme_raw.is_empty() || !scheme_raw.chars().all(is_scheme_char) {
+        if !is_valid_scheme(scheme_raw) {
             return Err(UrlError::InvalidScheme);
         }
         let scheme = scheme_raw.to_ascii_lowercase();
@@ -445,8 +461,10 @@ impl Url {
 
 /// Remove dot segments from a merged path (the WHATWG algorithm, v0 shape):
 /// `.` drops, `..` pops, a trailing `.`/`..` keeps the trailing slash, and
-/// popping past the root yields the root.
-fn remove_dot_segments(path: &str) -> String {
+/// popping past the root yields the root. Public so the realm-side `URL`
+/// setter surface (D124) resolves a pathname value's dot segments through
+/// the same single source the resolver rides.
+pub fn remove_dot_segments(path: &str) -> String {
     let trailing = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
     let mut out: Vec<&str> = Vec::new();
     for segment in path.split('/') {

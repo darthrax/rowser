@@ -228,6 +228,19 @@ fn build_url_instance(url: &Url, context: &mut Context) -> JsResult<JsObject> {
     let hash_get = getter(context, "hash", hash_shim);
     let origin_get = getter(context, "origin", origin_shim);
     let search_params_get = getter(context, "searchParams", search_params_shim);
+    // The D124 setter surface: the settable components ride as accessor
+    // setters (the same native-function builder as the getters); origin
+    // and searchParams stay getter-only (the browser shape).
+    let href_set = getter(context, "href", set_href_shim);
+    let protocol_set = getter(context, "protocol", set_protocol_shim);
+    let username_set = getter(context, "username", set_username_shim);
+    let password_set = getter(context, "password", set_password_shim);
+    let host_set = getter(context, "host", set_host_shim);
+    let hostname_set = getter(context, "hostname", set_hostname_shim);
+    let port_set = getter(context, "port", set_port_shim);
+    let pathname_set = getter(context, "pathname", set_pathname_shim);
+    let search_set = getter(context, "search", set_search_shim);
+    let hash_set = getter(context, "hash", set_hash_shim);
     let to_string = FunctionObjectBuilder::new(
         context.realm(),
         boa_engine::NativeFunction::from_fn_ptr(to_string_shim),
@@ -289,61 +302,61 @@ fn build_url_instance(url: &Url, context: &mut Context) -> JsResult<JsObject> {
         .accessor(
             JsString::from("href"),
             Some(href_get),
-            None,
+            Some(href_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("protocol"),
             Some(protocol_get),
-            None,
+            Some(protocol_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("username"),
             Some(username_get),
-            None,
+            Some(username_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("password"),
             Some(password_get),
-            None,
+            Some(password_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("host"),
             Some(host_get),
-            None,
+            Some(host_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("hostname"),
             Some(hostname_get),
-            None,
+            Some(hostname_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("port"),
             Some(port_get),
-            None,
+            Some(port_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("pathname"),
             Some(pathname_get),
-            None,
+            Some(pathname_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("search"),
             Some(search_get),
-            None,
+            Some(search_set),
             Attribute::all(),
         )
         .accessor(
             JsString::from("hash"),
             Some(hash_get),
-            None,
+            Some(hash_set),
             Attribute::all(),
         )
         .accessor(
@@ -669,6 +682,282 @@ fn origin_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsRe
 /// source — the D65 `Display`).
 fn to_string_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     href_shim(this, _args, context)
+}
+
+// ---- D124: the setter surface ----
+//
+// The setters ride the D65 parser's normalization as the single source
+// (the `rowser_net` primitives exposed for this surface): the href
+// setter re-parses, the protocol/hostname/host setters ride the scheme
+// and host rules, the username/password setters ride the D123 userinfo
+// encoder, and the pathname setter rides the dot-segment algorithm. The
+// non-string value gate is the D90 string-gate posture (the browser's
+// Web IDL coercion is recorded as a divergence); every setter reads the
+// hidden components before writing, so a tampered receiver fails closed
+// (the D56 class — the href setter replaces every component and so
+// reads nothing).
+
+/// The D124 setter value gate: a non-string is a `TypeError` (the D90
+/// string-gate posture — no Web IDL ToString conversion, recorded).
+/// `prop` names the property in the message.
+fn require_setter_string(args: &[JsValue], prop: &str) -> JsResult<String> {
+    let value = args.get_or_undefined(0).clone();
+    if !value.is_string() {
+        return Err(type_error(format!(
+            "Failed to set '{prop}' on 'URL': the value must be a string"
+        )));
+    }
+    Ok(value
+        .as_string()
+        .map(|text| text.to_std_string_lossy())
+        .unwrap_or_default())
+}
+
+/// Writes the eight hidden components back onto the instance (the D124
+/// setter write-back — one shape across every setter).
+fn write_url_parts(instance: &JsObject, parts: &UrlParts, context: &mut Context) -> JsResult<()> {
+    fn set_prop(
+        instance: &JsObject,
+        context: &mut Context,
+        property: &str,
+        value: JsValue,
+    ) -> JsResult<()> {
+        instance
+            .set(JsString::from(property), value, true, context)
+            .map(|_| ())
+            .map_err(|error| type_error(format!("URL: the setter write-back failed ({error})")))
+    }
+    set_prop(
+        instance,
+        context,
+        SCHEME_PROPERTY,
+        JsValue::from(JsString::from(parts.scheme.clone())),
+    )?;
+    set_prop(
+        instance,
+        context,
+        USERNAME_PROPERTY,
+        JsValue::from(JsString::from(parts.username.clone())),
+    )?;
+    set_prop(
+        instance,
+        context,
+        PASSWORD_PROPERTY,
+        JsValue::from(JsString::from(parts.password.clone())),
+    )?;
+    set_prop(
+        instance,
+        context,
+        HOST_PROPERTY,
+        JsValue::from(JsString::from(parts.host.clone())),
+    )?;
+    set_prop(
+        instance,
+        context,
+        PORT_PROPERTY,
+        match parts.port {
+            None => JsValue::null(),
+            Some(port) => JsValue::from(port),
+        },
+    )?;
+    set_prop(
+        instance,
+        context,
+        PATH_PROPERTY,
+        JsValue::from(JsString::from(parts.path.clone())),
+    )?;
+    set_prop(
+        instance,
+        context,
+        QUERY_PROPERTY,
+        match &parts.query {
+            None => JsValue::null(),
+            Some(query) => JsValue::from(JsString::from(query.clone())),
+        },
+    )?;
+    set_prop(
+        instance,
+        context,
+        FRAGMENT_PROPERTY,
+        match &parts.fragment {
+            None => JsValue::null(),
+            Some(fragment) => JsValue::from(JsString::from(fragment.clone())),
+        },
+    )?;
+    Ok(())
+}
+
+/// The receiver gate for the setter write-back: the instance object (a
+/// non-object receiver fails closed — the D56 class).
+fn require_url_instance(this: &JsValue) -> JsResult<JsObject> {
+    this.as_object()
+        .ok_or_else(|| type_error("URL set without a URL instance"))
+}
+
+/// The `url.href` setter (D124): re-parse the value as an absolute url
+/// (the setter carries no base — the probe-measured browser shape) and
+/// replace every component. A relative, malformed, or empty value is a
+/// value error (the browser's `TypeError`).
+fn set_href_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "href")?;
+    let parsed = Url::parse(&value)
+        .map_err(|_| type_error("Failed to set 'href' on 'URL': the url is invalid"))?;
+    let instance = require_url_instance(this)?;
+    let parts = UrlParts {
+        scheme: parsed.scheme,
+        username: parsed.username,
+        password: parsed.password,
+        host: parsed.host,
+        port: parsed.port,
+        path: parsed.path,
+        query: parsed.query,
+        fragment: parsed.fragment,
+    };
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.protocol` setter (D124): set the scheme (the trailing colon
+/// is optional, the value lowercases through the parser's rule). A value
+/// that is not a valid scheme is a silent no-op (the probe-measured
+/// browser shape — the url is unchanged, no throw).
+fn set_protocol_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "protocol")?;
+    let mut parts = read_url_parts(this, context)?;
+    let scheme = value
+        .strip_suffix(':')
+        .unwrap_or(value.as_str())
+        .to_ascii_lowercase();
+    if rowser_net::is_valid_scheme(&scheme) {
+        parts.scheme = scheme;
+    }
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.username` setter (D124): the value rides the D123 userinfo
+/// percent-encode set; the password component is preserved.
+fn set_username_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "username")?;
+    let mut parts = read_url_parts(this, context)?;
+    parts.username = rowser_net::percent_encode_userinfo_part(&value);
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.password` setter (D124): the value rides the D123 userinfo
+/// percent-encode set; the username component is preserved.
+fn set_password_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "password")?;
+    let mut parts = read_url_parts(this, context)?;
+    parts.password = rowser_net::percent_encode_userinfo_part(&value);
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.host` setter (D124): split the value as `host[:port]`
+/// through the parser's authority rule; a value port overrides, and a
+/// value without a port keeps the current port (the probe-measured
+/// browser shape).
+fn set_host_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "host")?;
+    let mut parts = read_url_parts(this, context)?;
+    let (host, port) = rowser_net::split_authority(&value)
+        .map_err(|_| type_error("Failed to set 'host' on 'URL': the host is invalid"))?;
+    parts.host = host;
+    if let Some(port) = port {
+        parts.port = Some(port);
+    }
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.hostname` setter (D124): the host normalizes through the
+/// parser's host rule (lowercase outside percent-escapes); the port is
+/// preserved.
+fn set_hostname_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "hostname")?;
+    let mut parts = read_url_parts(this, context)?;
+    parts.host = rowser_net::normalize_host(&value)
+        .map_err(|_| type_error("Failed to set 'hostname' on 'URL': the hostname is invalid"))?;
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.port` setter (D124): the empty value clears the port, a
+/// decimal in `u16` range sets it, and a non-numeric or out-of-range
+/// value is a silent no-op (the probe-measured browser shape).
+fn set_port_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "port")?;
+    let mut parts = read_url_parts(this, context)?;
+    if value.is_empty() {
+        parts.port = None;
+    } else if value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(port) = value.parse::<u16>()
+    {
+        parts.port = Some(port);
+    }
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.pathname` setter (D124): a relative value gains a leading
+/// slash, dot segments resolve through the parser's algorithm, and the
+/// empty value normalizes to `/`; the query and fragment are preserved.
+fn set_pathname_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "pathname")?;
+    let mut parts = read_url_parts(this, context)?;
+    parts.path = if value.is_empty() {
+        "/".to_string()
+    } else {
+        let with_slash = if value.starts_with('/') {
+            value.clone()
+        } else {
+            format!("/{value}")
+        };
+        rowser_net::remove_dot_segments(&with_slash)
+    };
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.search` setter (D124): the leading `?` is optional, the
+/// empty value clears the query, and the fragment is preserved.
+fn set_search_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "search")?;
+    let mut parts = read_url_parts(this, context)?;
+    let query = value.strip_prefix('?').unwrap_or(value.as_str());
+    parts.query = if query.is_empty() {
+        None
+    } else {
+        Some(query.to_string())
+    };
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The `url.hash` setter (D124): the leading `#` is optional, the empty
+/// value clears the fragment, and the query is preserved.
+fn set_hash_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = require_setter_string(args, "hash")?;
+    let mut parts = read_url_parts(this, context)?;
+    let fragment = value.strip_prefix('#').unwrap_or(value.as_str());
+    parts.fragment = if fragment.is_empty() {
+        None
+    } else {
+        Some(fragment.to_string())
+    };
+    let instance = require_url_instance(this)?;
+    write_url_parts(&instance, &parts, context)?;
+    Ok(JsValue::undefined())
 }
 
 #[cfg(test)]
@@ -1368,5 +1657,399 @@ mod tests {
                 "{source} expected a runtime error, got {error:?}"
             );
         }
+    }
+
+    // ---- D124: the URL setter surface (the probe-measured shapes) ----
+
+    /// The D124 probe base URL every setter shape below was measured
+    /// against: `https://example.com:8443/a/b?q=1#top`.
+    const SETTER_BASE: &str = "https://example.com:8443/a/b?q=1#top";
+
+    #[test]
+    fn should_set_href_by_reparsing_an_absolute_url() {
+        // The A probe shape: the href setter re-parses the value as an
+        // absolute url (no base) and replaces every component.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.href = 'https://other.com/x'; \
+                 window.__href = u.href;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__href").expect("valid source"),
+            ScriptValue::String("https://other.com/x".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_throw_when_the_href_setter_receives_an_unparseable_url() {
+        // The href setter has no base: a relative, malformed, or empty
+        // value is a value error (the browser's TypeError shape).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for value in ["'/rel'", "'not a url'", "''"] {
+            let source =
+                format!("var u = new URL('{SETTER_BASE}'); u.href = {value}; window.__x = 1;");
+            let error = engine
+                .evaluate(&source)
+                .expect_err(&format!("u.href = {value} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_set_the_protocol_and_keep_the_other_components() {
+        // The protocol probe shapes: the colon is optional and the other
+        // components ride unchanged (the port 8443 is non-default for
+        // both http and https, so it rides).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.protocol = 'http:'; \
+                 window.__protocol = u.protocol; \
+                 window.__href = u.href;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__protocol").expect("valid source"),
+            ScriptValue::String("http:".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__href").expect("valid source"),
+            ScriptValue::String("http://example.com:8443/a/b?q=1#top".to_owned())
+        );
+        engine
+            .evaluate(&format!(
+                "var v = new URL('{SETTER_BASE}'); \
+                 v.protocol = 'ftp'; \
+                 window.__ftp = v.protocol;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__ftp").expect("valid source"),
+            ScriptValue::String("ftp:".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_ignore_an_invalid_protocol_value() {
+        // The protocol.bad probe shape: a value that is not a valid
+        // scheme is a silent no-op (the url is unchanged, no throw).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for value in ["'ht tp'", "''", "'http!'"] {
+            let source = format!(
+                "var u = new URL('{SETTER_BASE}'); u.protocol = {value}; window.__p = u.protocol;"
+            );
+            engine.evaluate(&source).expect("valid source");
+            assert_eq!(
+                engine.evaluate("window.__p").expect("valid source"),
+                ScriptValue::String("https:".to_owned()),
+                "u.protocol = {value} must be a no-op"
+            );
+        }
+    }
+
+    #[test]
+    fn should_percent_encode_the_username_and_password_setters() {
+        // The username/password probe shapes: the value rides the D123
+        // userinfo percent-encode set (space -> %20) and the href
+        // serialization carries the userinfo.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.username = 'us er'; \
+                 window.__username = u.username; \
+                 window.__href = u.href;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__username").expect("valid source"),
+            ScriptValue::String("us%20er".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__href").expect("valid source"),
+            ScriptValue::String("https://us%20er@example.com:8443/a/b?q=1#top".to_owned())
+        );
+        engine
+            .evaluate(&format!(
+                "var v = new URL('{SETTER_BASE}'); \
+                 v.password = 'pass'; \
+                 window.__password = v.password; \
+                 window.__href2 = v.href;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__password").expect("valid source"),
+            ScriptValue::String("pass".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__href2").expect("valid source"),
+            ScriptValue::String("https://:pass@example.com:8443/a/b?q=1#top".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_set_the_host_with_its_optional_port() {
+        // The host probe shapes: a value port overrides, and a value
+        // without a port keeps the current port (host.upper2).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.host = 'other.com:9000'; \
+                 window.__host = u.host; \
+                 window.__hostname = u.hostname; \
+                 window.__port = u.port;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__host").expect("valid source"),
+            ScriptValue::String("other.com:9000".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__hostname").expect("valid source"),
+            ScriptValue::String("other.com".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__port").expect("valid source"),
+            ScriptValue::String("9000".to_owned())
+        );
+        engine
+            .evaluate(&format!(
+                "var v = new URL('{SETTER_BASE}'); \
+                 v.host = 'OTHER.com'; \
+                 window.__host2 = v.host;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__host2").expect("valid source"),
+            ScriptValue::String("other.com:8443".to_owned()),
+            "a host value without a port keeps the current port"
+        );
+    }
+
+    #[test]
+    fn should_set_the_hostname_and_lowercase_it() {
+        // The hostname.upper probe shape: the host lowercases and the
+        // current port rides.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.hostname = 'OTHER.com'; \
+                 window.__hostname = u.hostname; \
+                 window.__port = u.port;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__hostname").expect("valid source"),
+            ScriptValue::String("other.com".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__port").expect("valid source"),
+            ScriptValue::String("8443".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_set_or_clear_the_port() {
+        // The port.num / port.empty probe shapes.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.port = '9000'; \
+                 window.__port = u.port; \
+                 window.__href = u.href;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__port").expect("valid source"),
+            ScriptValue::String("9000".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__href").expect("valid source"),
+            ScriptValue::String("https://example.com:9000/a/b?q=1#top".to_owned())
+        );
+        engine
+            .evaluate(&format!(
+                "var v = new URL('{SETTER_BASE}'); \
+                 v.port = ''; \
+                 window.__port2 = v.port; \
+                 window.__href2 = v.href;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__port2").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+        assert_eq!(
+            engine.evaluate("window.__href2").expect("valid source"),
+            ScriptValue::String("https://example.com/a/b?q=1#top".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_ignore_an_invalid_port_value() {
+        // The port.bad2 / port.over65535 probe shapes: a non-numeric or
+        // out-of-range port is a silent no-op (the url is unchanged). The
+        // signed `'+12'` rides the realm's strict plain-decimal gate (a
+        // port is digits only — no sign), so it is a no-op too even though
+        // `u16::from_str` would accept the leading plus.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for value in ["'abc'", "'99999'", "'-1'", "'+12'"] {
+            let source =
+                format!("var u = new URL('{SETTER_BASE}'); u.port = {value}; window.__p = u.port;");
+            engine.evaluate(&source).expect("valid source");
+            assert_eq!(
+                engine.evaluate("window.__p").expect("valid source"),
+                ScriptValue::String("8443".to_owned()),
+                "u.port = {value} must be a no-op"
+            );
+        }
+    }
+
+    #[test]
+    fn should_set_the_pathname_with_a_leading_slash_and_dot_resolution() {
+        // The pathname probe shapes: an absolute value rides, a relative
+        // value gains a leading slash, dot segments resolve, and the
+        // empty value normalizes to `/`. The query and fragment ride.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let cases = [
+            ("'/x/y'", "/x/y", "https://example.com:8443/x/y?q=1#top"),
+            ("'rel'", "/rel", "https://example.com:8443/rel?q=1#top"),
+            ("'../x'", "/x", "https://example.com:8443/x?q=1#top"),
+            ("'./x'", "/x", "https://example.com:8443/x?q=1#top"),
+            ("''", "/", "https://example.com:8443/?q=1#top"),
+        ];
+        for (value, expected_pathname, expected_href) in cases {
+            let source = format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.pathname = {value}; \
+                 window.__pathname = u.pathname; \
+                 window.__href = u.href;"
+            );
+            engine.evaluate(&source).expect("valid source");
+            assert_eq!(
+                engine.evaluate("window.__pathname").expect("valid source"),
+                ScriptValue::String(expected_pathname.to_owned()),
+                "u.pathname = {value}"
+            );
+            assert_eq!(
+                engine.evaluate("window.__href").expect("valid source"),
+                ScriptValue::String(expected_href.to_owned()),
+                "u.pathname = {value} href"
+            );
+        }
+    }
+
+    #[test]
+    fn should_set_or_clear_the_search() {
+        // The search probe shapes: the leading `?` is optional, the empty
+        // value clears the query, and the fragment rides.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let cases = [
+            ("'x=2'", "?x=2", "https://example.com:8443/a/b?x=2#top"),
+            ("'?x=2'", "?x=2", "https://example.com:8443/a/b?x=2#top"),
+            ("''", "", "https://example.com:8443/a/b#top"),
+        ];
+        for (value, expected_search, expected_href) in cases {
+            let source = format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.search = {value}; \
+                 window.__search = u.search; \
+                 window.__href = u.href;"
+            );
+            engine.evaluate(&source).expect("valid source");
+            assert_eq!(
+                engine.evaluate("window.__search").expect("valid source"),
+                ScriptValue::String(expected_search.to_owned()),
+                "u.search = {value}"
+            );
+            assert_eq!(
+                engine.evaluate("window.__href").expect("valid source"),
+                ScriptValue::String(expected_href.to_owned()),
+                "u.search = {value} href"
+            );
+        }
+    }
+
+    #[test]
+    fn should_set_or_clear_the_hash() {
+        // The hash probe shapes: the leading `#` is optional, the empty
+        // value clears the fragment, and the query rides.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let cases = [
+            ("'#z'", "#z", "https://example.com:8443/a/b?q=1#z"),
+            ("'z'", "#z", "https://example.com:8443/a/b?q=1#z"),
+            ("''", "", "https://example.com:8443/a/b?q=1"),
+        ];
+        for (value, expected_hash, expected_href) in cases {
+            let source = format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.hash = {value}; \
+                 window.__hash = u.hash; \
+                 window.__href = u.href;"
+            );
+            engine.evaluate(&source).expect("valid source");
+            assert_eq!(
+                engine.evaluate("window.__hash").expect("valid source"),
+                ScriptValue::String(expected_hash.to_owned()),
+                "u.hash = {value}"
+            );
+            assert_eq!(
+                engine.evaluate("window.__href").expect("valid source"),
+                ScriptValue::String(expected_href.to_owned()),
+                "u.hash = {value} href"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_setter_receives_a_non_string() {
+        // The D90 string-gate posture: a non-string value is a
+        // TypeError (the browser's Web IDL coercion is recorded as a
+        // divergence — the probe's search.num shape).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            format!("var u = new URL('{SETTER_BASE}'); u.search = 42;"),
+            format!("var u = new URL('{SETTER_BASE}'); u.href = 42;"),
+            format!("var u = new URL('{SETTER_BASE}'); u.port = 42;"),
+            format!("var u = new URL('{SETTER_BASE}'); u.hostname = 42;"),
+        ] {
+            let error = engine
+                .evaluate(&source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_setter_runs_on_a_tampered_receiver() {
+        // The D56 tamper class on the setter path: a setter reads the
+        // hidden components before writing, so a tampered receiver fails
+        // closed rather than corrupting the state.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let source = format!(
+            "var u = new URL('{SETTER_BASE}'); \
+             u.__rowser_script_url_host = 42; \
+             u.hostname = 'other.com';"
+        );
+        let error = engine
+            .evaluate(&source)
+            .expect_err("the tampered receiver must fail closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "{source} expected a runtime error, got {error:?}"
+        );
     }
 }
