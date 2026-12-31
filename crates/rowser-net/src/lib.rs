@@ -7,7 +7,11 @@
 //! the **socket connector v0** (leg 59, D67) — the real-transport
 //! [`SocketConnector`] over the D66 seam: plain TCP for `http:`, rustls
 //! TLS for `https:` (docs/decisions.md D11, Tier A). The hyper-based
-//! HTTP/2/compression/reuse layer rides the same seam in a later leg.
+//! HTTP/2/compression/reuse layer rides the same seam in a later leg. A
+//! fourth workstream joined at leg 88 (D96): the **WebSocket frame codec**
+//! ([`websocket`]) — the pure RFC 6455 §5.2 frame layer of the plan §1
+//! JS-APIs floor's WebSocket item; the handshake + live connection
+//! transport ride later legs on the D66/D67 seams.
 //!
 //! # Crate layout
 //!
@@ -38,6 +42,11 @@
 //! - [`socket`]: the socket connector — [`SocketConnector`], the real
 //!   TCP/TLS transport over the seam (D67), plus [`bundled_roots`], the
 //!   production trust-anchor set (the roots-source decision, D69).
+//! - [`websocket`]: the WebSocket wire codec (leg 88, D96) — the RFC 6455
+//!   §5.2 frame layer of the plan §1 JS-APIs floor's WebSocket item:
+//!   [`decode_frame`]/[`encode_frame`] (the masked/unmasked frame codec),
+//!   [`build_close_payload`]/[`parse_close_payload`] (the close-status
+//!   surface). The handshake + live connection transport ride later legs.
 //!
 //! The transport landed at leg 58 (D66) as a **pure, offline core**: the
 //! v0 [`Connector`] is synchronous and connector-independent, so the codec,
@@ -53,8 +62,8 @@
 //! and the `Expires` parser covers the RFC 1123 subset. See
 //! docs/decisions.md D65 (policy core), D66 (transport),
 //! D67 (socket connector), D81 (cross-origin policy), D82 (CSP
-//! directive machinery), and D85 (SameSite enforcement) for the full
-//! recorded-refinement lists.
+//! directive machinery), D85 (SameSite enforcement), and D96 (WebSocket
+//! frame codec) for the full recorded-refinement lists.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 3).
 
@@ -66,6 +75,7 @@ mod message;
 mod policy;
 mod socket;
 mod url;
+mod websocket;
 
 pub use client::{Client, Connector};
 pub use cookies::{
@@ -80,3 +90,7 @@ pub use policy::{
 };
 pub use socket::{SocketConnector, bundled_roots};
 pub use url::{Url, UrlError};
+pub use websocket::{
+    WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame,
+    parse_close_payload,
+};
