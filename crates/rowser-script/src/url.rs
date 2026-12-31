@@ -75,6 +75,30 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
     .length(2)
     .constructor(true)
     .build();
+    // The `URL.canParse`/`URL.parse` static predicates (D122): own
+    // properties of the URL constructor (the browser's placement), not
+    // constructors, `this`-agnostic. The builder's default posture is a
+    // non-constructor, so `new URL.canParse(…)` throws.
+    let can_parse = FunctionObjectBuilder::new(
+        context.realm(),
+        boa_engine::NativeFunction::from_fn_ptr(can_parse_shim),
+    )
+    .name("canParse")
+    .length(1)
+    .build();
+    let parse = FunctionObjectBuilder::new(
+        context.realm(),
+        boa_engine::NativeFunction::from_fn_ptr(parse_shim),
+    )
+    .name("parse")
+    .length(1)
+    .build();
+    constructor
+        .set(JsString::from("canParse"), can_parse, true, context)
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    constructor
+        .set(JsString::from("parse"), parse, true, context)
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
     context
         .global_object()
         .set(JsString::from("URL"), constructor, true, context)
@@ -117,6 +141,62 @@ fn url_constructor(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let url = parsed?;
     let instance = build_url_instance(&url, context)?;
     Ok(instance.into())
+}
+
+/// The `URL.canParse(url[, base])` static (D122): `true` when `url`
+/// (resolved against `base` when present) parses through the D65 parser,
+/// `false` otherwise. `this` is agnostic (the D121 producer precedent);
+/// not a constructor. A non-string argument is a `TypeError` (the D90
+/// string-gate shape — the browser coerces via Web IDL, recorded).
+fn can_parse_shim(_this: &JsValue, args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    let parsed = parse_url_static_args(args, "canParse")?;
+    Ok(JsValue::from(parsed.is_some()))
+}
+
+/// The `URL.parse(url[, base])` static (D122): a URL instance when `url`
+/// (resolved against `base` when present) parses, `null` otherwise. The
+/// argument gates and `this` posture match [`can_parse_shim`].
+fn parse_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    match parse_url_static_args(args, "parse")? {
+        Some(parsed) => Ok(build_url_instance(&parsed, context)?.into()),
+        None => Ok(JsValue::null()),
+    }
+}
+
+/// Gates the url/base arguments and parses for the static predicates
+/// (D122). A type error (a non-string url, a missing url, or a present
+/// non-string base) propagates as a `TypeError` (the D90 string-gate
+/// shape — the browser coerces via Web IDL, recorded); a value error (an
+/// unparseable url or base string) returns `Ok(None)` so the caller
+/// yields `false`/`null` — a bad base is a value error here, unlike the
+/// constructor's throw. `method` names the static in the messages.
+fn parse_url_static_args(args: &[JsValue], method: &str) -> JsResult<Option<Url>> {
+    let url_value = args.get_or_undefined(0).clone();
+    if !url_value.is_string() {
+        return Err(type_error(format!(
+            "Failed to execute '{method}' on 'URL': the url must be a string"
+        )));
+    }
+    let url = url_value
+        .as_string()
+        .map(|text| text.to_std_string_lossy())
+        .unwrap_or_default();
+    match args.get_or_undefined(1).clone() {
+        base if base.is_undefined() => Ok(Url::parse(&url).ok()),
+        base if base.is_string() => {
+            let base = base
+                .as_string()
+                .map(|text| text.to_std_string_lossy())
+                .unwrap_or_default();
+            match Url::parse(&base) {
+                Ok(base_url) => Ok(base_url.resolve(&url).ok()),
+                Err(_) => Ok(None),
+            }
+        }
+        _ => Err(type_error(format!(
+            "Failed to execute '{method}' on 'URL': the base must be a string"
+        ))),
+    }
 }
 
 /// Builds one URL instance over `url` (D93): the parsed components as
@@ -824,6 +904,255 @@ mod tests {
             "var u = new URL('http://a.com/'); \
              u.__rowser_script_url_scheme = ''; \
              u.protocol;",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_expose_the_url_statics_as_own_constructor_properties() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__canParseType = typeof URL.canParse; \
+                 window.__parseType = typeof URL.parse; \
+                 window.__canParseLength = URL.canParse.length; \
+                 window.__parseLength = URL.parse.length; \
+                 window.__canParseOwn = Object.prototype.hasOwnProperty.call(URL, 'canParse'); \
+                 window.__parseOwn = Object.prototype.hasOwnProperty.call(URL, 'parse'); \
+                 window.__canParseName = URL.canParse.name; \
+                 window.__parseName = URL.parse.name;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine
+                .evaluate("window.__canParseType")
+                .expect("valid source"),
+            ScriptValue::String("function".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__parseType").expect("valid source"),
+            ScriptValue::String("function".to_owned())
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__canParseLength")
+                .expect("valid source"),
+            ScriptValue::Number(1.0)
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__parseLength")
+                .expect("valid source"),
+            ScriptValue::Number(1.0)
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__canParseOwn")
+                .expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the statics are own properties of the URL constructor (the browser's placement)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__parseOwn").expect("valid source"),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__canParseName")
+                .expect("valid source"),
+            ScriptValue::String("canParse".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__parseName").expect("valid source"),
+            ScriptValue::String("parse".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_report_can_parse_as_a_boolean_for_valid_and_invalid_urls() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__abs = URL.canParse('https://example.com'); \
+                 window.__bare = URL.canParse('not a url'); \
+                 window.__empty = URL.canParse(''); \
+                 window.__rel = URL.canParse('/path'); \
+                 window.__malformed = URL.canParse('http://');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__abs").expect("valid source"),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            engine.evaluate("window.__bare").expect("valid source"),
+            ScriptValue::Boolean(false)
+        );
+        assert_eq!(
+            engine.evaluate("window.__empty").expect("valid source"),
+            ScriptValue::Boolean(false),
+            "an empty string is a value error -> false, not a throw (the predicate shape)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__rel").expect("valid source"),
+            ScriptValue::Boolean(false),
+            "a relative reference without a base does not parse"
+        );
+        assert_eq!(
+            engine.evaluate("window.__malformed").expect("valid source"),
+            ScriptValue::Boolean(false)
+        );
+    }
+
+    #[test]
+    fn should_return_a_url_instance_or_null_from_parse() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var u = URL.parse('https://example.com:8443/a?q=1#t'); \
+                 window.__href = u.href; \
+                 window.__null_bare = URL.parse('not a url'); \
+                 window.__null_empty = URL.parse(''); \
+                 window.__null_rel = URL.parse('/path');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__href").expect("valid source"),
+            ScriptValue::String("https://example.com:8443/a?q=1#t".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__null_bare").expect("valid source"),
+            ScriptValue::Null
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__null_empty")
+                .expect("valid source"),
+            ScriptValue::Null
+        );
+        assert_eq!(
+            engine.evaluate("window.__null_rel").expect("valid source"),
+            ScriptValue::Null
+        );
+    }
+
+    #[test]
+    fn should_resolve_the_url_against_the_base_in_the_statics() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__can_rel = URL.canParse('/path', 'https://example.com'); \
+                 var u = URL.parse('/path', 'https://example.com'); \
+                 window.__rel_href = u.href; \
+                 var v = URL.parse('rel', 'https://example.com/base/page'); \
+                 window.__relpath_href = v.href; \
+                 window.__can_abs = URL.canParse('https://other.com', 'https://example.com'); \
+                 var w = URL.parse('https://other.com', 'https://example.com'); \
+                 window.__abs_href = w.href; \
+                 window.__can_badbase = URL.canParse('/path', 'not a url'); \
+                 window.__null_badbase = URL.parse('/path', 'not a url');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__can_rel").expect("valid source"),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            engine.evaluate("window.__rel_href").expect("valid source"),
+            ScriptValue::String("https://example.com/path".to_owned())
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__relpath_href")
+                .expect("valid source"),
+            ScriptValue::String("https://example.com/base/rel".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__can_abs").expect("valid source"),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            engine.evaluate("window.__abs_href").expect("valid source"),
+            ScriptValue::String("https://other.com/".to_owned()),
+            "an absolute url ignores the base"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__can_badbase")
+                .expect("valid source"),
+            ScriptValue::Boolean(false),
+            "an unparseable base is a value error -> false (the predicate shape)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__null_badbase")
+                .expect("valid source"),
+            ScriptValue::Null
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_non_string_argument_in_the_statics() {
+        // The D90 string-gate shape rides the statics: a non-string url, a
+        // missing url, or a present non-string base is a TypeError (the
+        // browser coerces via Web IDL — recorded divergence).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "URL.canParse(42);",
+            "URL.canParse(null);",
+            "URL.canParse();",
+            "URL.parse(42);",
+            "URL.parse(null);",
+            "URL.parse();",
+            "URL.canParse('http://a.com/', 42);",
+            "URL.parse('http://a.com/', 42);",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_be_this_agnostic_and_not_constructors() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__can_null = URL.canParse.call(null, 'https://example.com'); \
+                 window.__can_undef = URL.canParse.call(undefined, 'https://example.com'); \
+                 var u = URL.parse.call(null, 'https://example.com'); \
+                 window.__parse_href = u.href;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__can_null").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "this is agnostic (the D121 producer precedent)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__can_undef").expect("valid source"),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__parse_href")
+                .expect("valid source"),
+            ScriptValue::String("https://example.com/".to_owned())
+        );
+        for source in [
+            "new URL.canParse('https://example.com');",
+            "new URL.parse('https://example.com');",
         ] {
             let error = engine
                 .evaluate(source)
