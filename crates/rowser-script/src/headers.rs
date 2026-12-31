@@ -690,6 +690,162 @@ mod tests {
     }
 
     #[test]
+    fn should_ride_the_iterable_init_shapes_as_pairs() {
+        // The D126 close (the D125 recorded iterable-init candidate):
+        // the browser rides a `Map`/`Set`/custom-iterator/generator/
+        // entries-iterator init as pairs (the probe-measured H1/H2/H4/
+        // H5/H19 shapes) — the realm's record path read them empty.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let shapes: [(&str, &str); 5] = [
+            ("new Headers(new Map([['a', '1'], ['b', '2']]))", "a=1,b=2"),
+            ("new Headers(new Set([['c', '3']]))", "c=3"),
+            (
+                "new Headers({ [Symbol.iterator]() { const items = [['d', '4']]; let i = 0; \
+                 return { next() { return i < items.length ? { value: items[i++], done: false } \
+                     : { value: undefined, done: true }; } }; } })",
+                "d=4",
+            ),
+            ("new Headers((function* () { yield ['e', '5']; })())", "e=5"),
+            ("new Headers(new Map([['f', '6']]).entries())", "f=6"),
+        ];
+        for (source, expected) in shapes {
+            engine
+                .evaluate(&format!(
+                    "var h = {source}; var out = []; \
+                     h.forEach(function (value, name) {{ out.push(name + '=' + value); }}); \
+                     window.__list = out.join(',');"
+                ))
+                .unwrap_or_else(|error| panic!("{source} must ride the iterable shape: {error}"));
+            assert_eq!(
+                engine.evaluate("window.__list").expect("valid source"),
+                ScriptValue::String(expected.to_owned()),
+                "{source} rides the iterable init as pairs (the D126 shape)"
+            );
+        }
+    }
+
+    #[test]
+    fn should_ride_an_empty_iterable_init_as_no_pairs() {
+        // The empty-iteration shapes (the probe-measured H11/H20):
+        // an empty `Map` and an empty generator ride as zero pairs —
+        // no throw.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in ["new Headers(new Map())", "new Headers((function* () {})())"] {
+            engine
+                .evaluate(&format!(
+                    "var h = {source}; var out = []; \
+                     h.forEach(function (value, name) {{ out.push(name + '=' + value); }}); \
+                     window.__list = out.join(',');"
+                ))
+                .unwrap_or_else(|error| {
+                    panic!("{source} must construct without throwing: {error}")
+                });
+            assert_eq!(
+                engine.evaluate("window.__list").expect("valid source"),
+                ScriptValue::String(String::new()),
+                "{source} rides the empty iterable as zero pairs"
+            );
+        }
+    }
+
+    #[test]
+    fn should_prefer_the_iterable_form_over_the_record_form() {
+        // The probe-measured precedence (the H9 shape): an object
+        // carrying both own string keys and a callable `@@iterator`
+        // rides the iterator's pairs — the record keys are ignored.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var o = { a: '1' }; \
+                 o[Symbol.iterator] = function* () { yield ['b', '2']; }; \
+                 var h = new Headers(o); \
+                 var out = []; \
+                 h.forEach(function (value, name) { out.push(name + '=' + value); }); \
+                 window.__list = out.join(',');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__list").expect("valid source"),
+            ScriptValue::String("b=2".to_owned()),
+            "the iterable form wins over the record form (the D126 shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_iterator_property_is_not_callable() {
+        // The probe-measured H16 shape: a present but non-callable
+        // `@@iterator` is a `TypeError` — the record path does not ride.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("var o = { a: '1' }; o[Symbol.iterator] = 42; new Headers(o);")
+            .expect_err("a non-callable @@iterator must fail closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_the_malformed_iterable_entry_shapes() {
+        // The D89 pair gate extends to iterable entries (the
+        // probe-measured H3/H6/H8/H14/H15/H17 shapes — the browser
+        // throws on a string entry, a non-array entry, a length-mismatch
+        // entry, and a non-string member): the realm's strict gate is
+        // the aligned parity shape.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "new Headers(new Set(['a', 'b']))",
+            "new Headers((function* () { yield 'xy'; })())",
+            "new Headers((function* () { yield { 0: 'a', 1: 'b', length: 2 }; })())",
+            "new Headers((function* () { yield ['a', 'b', 'c']; })())",
+            "new Headers(new Map([['a', 42]]))",
+            "new Headers(new Map([['bad name', 'x']]))",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_closed_when_an_iterable_init_never_ends() {
+        // The D58 walk-cap posture extends to init iteration: an
+        // infinite generator fails closed at the step cap instead of
+        // hanging the realm.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("new Headers((function* () { while (true) yield ['a', 'b']; })());")
+            .expect_err("an infinite iterable init must fail closed at the cap");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_headers_instance_form_first_for_an_iterable_instance() {
+        // The regression pin: a `Headers` instance is itself iterable
+        // (the entries shape), but the instance form rides first — the
+        // hidden list rides re-gated at the boundary (the D91 shape).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var h = new Headers(new Headers([['m', 'n']])); \
+                 window.__get = h.get('m');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__get").expect("valid source"),
+            ScriptValue::String("n".to_owned()),
+            "the Headers instance form rides first (the D91 shape)"
+        );
+    }
+
+    #[test]
     fn should_set_replace_all_matching_names_case_insensitively() {
         let mut engine = JsEngine::new().expect("the engine builds");
         engine

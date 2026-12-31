@@ -21,7 +21,7 @@
 //! crate's API. The recorded v0 refinements live in D75.
 
 use boa_engine::{
-    Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    Context, JsArgs, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction,
     object::{
         FunctionObjectBuilder, ObjectInitializer,
         builtins::{JsArray, JsPromise},
@@ -29,7 +29,7 @@ use boa_engine::{
     property::{Attribute, PropertyKey},
 };
 
-use crate::dom::type_error;
+use crate::dom::{MAX_WALK_STEPS, type_error};
 use crate::engine::{JsEngine, ScriptError, classify};
 
 /// Maps a vendored-engine failure onto the seam taxonomy (the D56/D73
@@ -569,6 +569,16 @@ pub(crate) fn read_header_pairs(
         }
         return Ok(pairs);
     }
+    // The iterable form (D126): a callable @@iterator rides as pairs —
+    // the Map/Set/generator/iterator inits (the probe-measured browser
+    // shape; the iterator form wins over the record form — the H9/U8
+    // precedence).
+    if let Some(pairs) = read_iterable_pairs(&object, context, who)? {
+        for (name, value) in &pairs {
+            check_header_pair(name, value, who)?;
+        }
+        return Ok(pairs);
+    }
     // The record shape: own keys (the snapshot attribute walk's shape —
     // string keys, index keys as decimal, symbols skipped), string
     // values only.
@@ -622,19 +632,98 @@ pub(crate) fn read_pair_array(
     let mut pairs = Vec::new();
     for index in 0..length {
         let item = array.at(index as i64, context)?;
-        let item_object = item
-            .as_object()
-            .ok_or_else(|| type_error("the header pair must be an array"))?;
-        let item_array = JsArray::from_object(item_object)
-            .map_err(|_| type_error("the header pair must be an array"))?;
-        if item_array.length(context)? != 2 {
-            return Err(type_error("the header pair must hold exactly two strings"));
-        }
-        let name = pair_string(&item_array, 0, context)?;
-        let value = pair_string(&item_array, 1, context)?;
-        pairs.push((name, value));
+        pairs.push(pair_from_value(item, context)?);
     }
     Ok(pairs)
+}
+
+/// One pair member as typed pairs — the D89 gate: the member must be an
+/// array of exactly two strings (the D56 fail-closed class). Crate-
+/// visible: the iterable-init reader (D126) gates each yielded entry
+/// through it.
+pub(crate) fn pair_from_value(item: JsValue, context: &mut Context) -> JsResult<(String, String)> {
+    let item_object = item
+        .as_object()
+        .ok_or_else(|| type_error("the header pair must be an array"))?;
+    let item_array = JsArray::from_object(item_object)
+        .map_err(|_| type_error("the header pair must be an array"))?;
+    if item_array.length(context)? != 2 {
+        return Err(type_error("the header pair must hold exactly two strings"));
+    }
+    let name = pair_string(&item_array, 0, context)?;
+    let value = pair_string(&item_array, 1, context)?;
+    Ok((name, value))
+}
+
+/// The iterable-init reader (D126 — the probe-measured browser shape):
+/// an object carrying a callable `@@iterator` rides as a pair sequence —
+/// the `Map`/`Set`/generator/iterator inits the browser converts as
+/// pairs (the WHATWG sequence form of `HeadersInit`/
+/// `URLSearchParamsInit`); the record path stays the fallback for plain
+/// objects, and the iterator form wins over it (the probe-measured
+/// precedence — the H9/U8 shapes). Returns `None` when the object
+/// carries no `@@iterator` (the record path rides); a present but
+/// non-callable `@@iterator` is a `TypeError` (the browser's
+/// "@@iterator must be a callable" shape — the H16 probe). Every entry
+/// rides the D89 pair gate (an array of exactly two strings — the
+/// browser's string/non-array/length-mismatch entry shapes fail closed
+/// in kind — the H3/H6/H8/H14/H15/H17 probes). The iteration is bounded
+/// at `MAX_WALK_STEPS` (the D58 walk-cap posture — an infinite
+/// generator fails closed instead of hanging the realm). Recorded
+/// divergences: the browser's non-string member coercion (the
+/// H7/H12/H13/H18 ToString shapes — the realm's strict gate stands,
+/// the D90/D124 posture) and the browser's iterable non-array entries
+/// (the F6/F7 Set/generator entry shapes — the D89 pair-gate subset
+/// fails closed here).
+pub(crate) fn read_iterable_pairs(
+    object: &JsObject,
+    context: &mut Context,
+    who: &str,
+) -> JsResult<Option<Vec<(String, String)>>> {
+    let iterator_value = object.get(JsSymbol::iterator(), context)?;
+    if iterator_value.is_undefined() {
+        return Ok(None);
+    }
+    if !iterator_value.is_callable() {
+        return Err(type_error(format!("{who}: @@iterator must be a callable")));
+    }
+    let iterator_fn = iterator_value
+        .as_callable()
+        .ok_or_else(|| type_error(format!("{who}: @@iterator must be a callable")))?;
+    let iterator = iterator_fn.call(&JsValue::from(object.clone()), &[], context)?;
+    let iterator_object = iterator
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who}: the iterator step must produce an object")))?;
+    let next_value = iterator_object.get(JsString::from("next"), context)?;
+    if !next_value.is_callable() {
+        return Err(type_error(format!(
+            "{who}: the iterator's next must be callable"
+        )));
+    }
+    let next_fn = next_value
+        .as_callable()
+        .ok_or_else(|| type_error(format!("{who}: the iterator's next must be callable")))?;
+    let mut pairs = Vec::new();
+    let mut finished = false;
+    for _ in 0..MAX_WALK_STEPS {
+        let step = next_fn.call(&iterator, &[], context)?;
+        let step_object = step.as_object().ok_or_else(|| {
+            type_error(format!("{who}: the iterator step must produce an object"))
+        })?;
+        let done = step_object.get(JsString::from("done"), context)?;
+        if done.to_boolean() {
+            finished = true;
+            break;
+        }
+        let entry = step_object.get(JsString::from("value"), context)?;
+        pairs.push(pair_from_value(entry, context)?);
+    }
+    if !finished {
+        return Err(type_error(format!(
+            "{who}: the iterable init did not finish within the step cap"
+        )));
+    }
+    Ok(Some(pairs))
 }
 
 /// One pair member as an owned string. Fail-closed on a non-string
@@ -1405,6 +1494,35 @@ mod tests {
                 vec![("X-Token".to_owned(), "abc".to_owned())]
             )],
             "the Headers instance's pairs ride the queue"
+        );
+    }
+
+    #[test]
+    fn should_carry_headers_from_an_iterable_init_shape() {
+        // The D126 close (the D125 recorded iterable-init candidate):
+        // the init's `headers` rides a `Map`/iterator init as pairs —
+        // the probe-measured F1/F3 shapes (the browser sends them on
+        // the wire; the realm's record path read them empty).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api', { headers: new Map([['X-Map', '1']]) }); \
+                 fetch('http://example.com/api', { headers: (function* () { yield ['X-Gen', '2']; })() });",
+            )
+            .expect("valid source");
+        assert_eq!(
+            pending_headers(&mut engine),
+            vec![
+                (
+                    "http://example.com/api".to_owned(),
+                    vec![("X-Map".to_owned(), "1".to_owned())]
+                ),
+                (
+                    "http://example.com/api".to_owned(),
+                    vec![("X-Gen".to_owned(), "2".to_owned())]
+                ),
+            ],
+            "the iterable init's pairs ride the queue (the D126 shape)"
         );
     }
 

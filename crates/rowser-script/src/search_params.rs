@@ -39,7 +39,7 @@ use boa_engine::{
 
 use crate::dom::type_error;
 use crate::engine::ScriptError;
-use crate::fetch::{build_pair_array, read_pair_array};
+use crate::fetch::{build_pair_array, read_iterable_pairs, read_pair_array};
 
 /// The hidden marker property on a URLSearchParams instance — the
 /// receiver gate for every method (a foreign receiver is a `TypeError`,
@@ -151,6 +151,14 @@ fn read_init_pairs(init: JsValue, context: &mut Context) -> JsResult<Vec<(String
     // The array-of-pairs form.
     if let Ok(array) = JsArray::from_object(object.clone()) {
         return read_pair_array(&array, context);
+    }
+    // The iterable form (D126): a callable @@iterator rides as pairs —
+    // the Map/Set/generator inits (the probe-measured browser shape;
+    // the iterator form wins over the record form — the U8 precedence).
+    if let Some(pairs) =
+        read_iterable_pairs(&object, context, "Failed to construct 'URLSearchParams'")?
+    {
+        return Ok(pairs);
     }
     // The record shape: own keys (the D89 record walk's key handling),
     // string values only.
@@ -864,7 +872,7 @@ fn serialize_urlencoded(pairs: &[(String, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::engine::{JsEngine, ScriptValue};
+    use crate::engine::{JsEngine, ScriptError, ScriptValue};
 
     // ---- percent-coding unit tests (the pure functions) ----
 
@@ -1044,6 +1052,89 @@ mod tests {
         assert_eq!(
             engine.evaluate("window.__size").expect("valid source"),
             ScriptValue::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn should_ride_the_iterable_init_shapes_as_pairs() {
+        // The D126 close (the D125 recorded iterable-init candidate):
+        // the browser rides a `Map`/`Set`/generator init as pairs (the
+        // probe-measured U1/U2/U4 shapes) — the realm's record path
+        // read them empty.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let shapes: [(&str, &str); 3] = [
+            (
+                "new URLSearchParams(new Map([['a', '1'], ['b', '2']]))",
+                "a=1&b=2",
+            ),
+            ("new URLSearchParams(new Set([['c', '3']]))", "c=3"),
+            (
+                "new URLSearchParams((function* () { yield ['e', '5']; })())",
+                "e=5",
+            ),
+        ];
+        for (source, expected) in shapes {
+            engine
+                .evaluate(&format!(
+                    "var sp = {source}; window.__list = String(sp); window.__size = sp.size;"
+                ))
+                .unwrap_or_else(|error| panic!("{source} must ride the iterable shape: {error}"));
+            assert_eq!(
+                engine.evaluate("window.__list").expect("valid source"),
+                ScriptValue::String(expected.to_owned()),
+                "{source} rides the iterable init as pairs (the D126 shape)"
+            );
+        }
+    }
+
+    #[test]
+    fn should_prefer_the_iterable_form_over_the_record_form() {
+        // The probe-measured precedence (the U8 shape): an object
+        // carrying both own string keys and a callable `@@iterator`
+        // rides the iterator's pairs — the record keys are ignored.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var o = { x: '9' }; \
+                 o[Symbol.iterator] = function* () { yield ['g', '7']; }; \
+                 window.__list = String(new URLSearchParams(o));",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__list").expect("valid source"),
+            ScriptValue::String("g=7".to_owned()),
+            "the iterable form wins over the record form (the D126 shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_string_entry_from_an_iterable_init() {
+        // The probe-measured U3 shape: a string entry is not a
+        // sequence — the realm's pair gate fails closed (the browser
+        // throws the same class).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("new URLSearchParams(new Set(['d', '4']))")
+            .expect_err("a string entry must fail closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_flat_sequence_init() {
+        // The semantic pin (the D61/D81 noted class): a flat sequence
+        // init is not a pair list — the realm's array gate fails closed
+        // (the probe-measured U5 shape — the browser throws the same
+        // class); the iterable branch must not make it ride.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("new URLSearchParams(['f', '6', 'g', '7'])")
+            .expect_err("a flat sequence init must fail closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
         );
     }
 
