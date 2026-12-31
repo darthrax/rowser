@@ -5157,6 +5157,139 @@ mod tests {
     }
 
     #[test]
+    fn should_fail_closed_on_the_multi_node_mixed_append_shapes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var fresh = function () { \
+                       var p = document.createElement('div'); \
+                       var el = document.createElement('i'); \
+                       p.appendChild(el); \
+                       var n1 = document.createElement('b'); \
+                       var n2 = document.createElement('u'); \
+                       return [p, el, n1, n2]; \
+                     }; \
+                     var tags = function (list) { \
+                       var out = []; \
+                       for (var i = 0; i < list.length; i++) out.push(list[i].tagName || '#text'); \
+                       return out.join(','); \
+                     }; \
+                     var shape = function (fn) { \
+                       var t = fresh(); \
+                       var p = t[0], el = t[1], n1 = t[2], n2 = t[3]; \
+                       var res; \
+                       try { fn(el, n1, n2); res = 'OK'; } catch (e) { res = 'THROW'; } \
+                       var link = function (n) { return n.parentNode ? (n.parentNode.tagName || '#text') : 'null'; }; \
+                       return res + ':' + tags(p.childNodes) + ':' + (el.parentNode ? 'P' : 'null') + ':' + link(n1) + ':' + link(n2); \
+                     }; \
+                     [ \
+                       shape(function (el, n1, n2) { el.append(n1, el, n2); }), \
+                       shape(function (el, n1, n2) { el.append(el, n1, n2); }), \
+                       shape(function (el, n1, n2) { el.append(n1, n2, el); }), \
+                       shape(function (el, n1, n2) { el.prepend(n1, el, n2); }), \
+                       shape(function (el, n1, n2) { el.prepend(el, n1, n2); }), \
+                       shape(function (el, n1, n2) { el.prepend(n1, n2, el); }), \
+                       shape(function (el) { el.append(el, el); }), \
+                       shape(function (el) { el.append(el, el, el); }), \
+                       shape(function (el) { el.prepend(el, el, el); }), \
+                       shape(function (el, n1, n2) { el.append(el, n1, n2, el); }) \
+                     ].join(' ')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String(
+                "THROW:I:P:null:null THROW:I:P:null:null THROW:I:P:null:null \
+                 THROW:I:P:null:null THROW:I:P:null:null THROW:I:P:null:null \
+                 THROW:I:P:null:null THROW:I:P:null:null THROW:I:P:null:null \
+                 THROW:I:P:null:null".to_owned()
+            ),
+            "the multi-node mixed self+node append/prepend shapes fail closed \
+             with the tree unchanged (the leg-121 M1-M6/M17/X1/X2/C8 probe \
+             shapes: the browser also throws — DOMException 'The new child \
+             element contains the parent' — but the variadic path detaches \
+             the receiver from its parent first whenever the call carries \
+             2+ arguments (cycle-2 C1-C4/C8 + cycle-3 X1/X2: the receiver's \
+             parent null, the receiver's kids empty, the non-self nodes \
+             detached; the single-argument pure-self shapes C11/C12/X3 throw \
+             with the tree unchanged — the realm aligns there, the existing \
+             self/ancestor test covers). The realm's cycle guard rejects \
+             self before any mutation; the partial-mutation divergence \
+             records against the fail-closed posture (the D127/D128 \
+             precedent — recorded, not modeled)."
+        );
+    }
+
+    #[test]
+    fn should_ride_the_realm_shape_on_the_multi_node_mixed_shapes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var fresh = function () { \
+                       var p = document.createElement('div'); \
+                       var el = document.createElement('i'); \
+                       p.appendChild(el); \
+                       var n1 = document.createElement('b'); \
+                       var n2 = document.createElement('u'); \
+                       return [p, el, n1, n2]; \
+                     }; \
+                     var tags = function (list) { \
+                       var out = []; \
+                       for (var i = 0; i < list.length; i++) out.push(list[i].tagName || '#text'); \
+                       return out.join(','); \
+                     }; \
+                     var shape = function (fn) { \
+                       var t = fresh(); \
+                       var p = t[0], el = t[1], n1 = t[2], n2 = t[3]; \
+                       var res; \
+                       try { fn(el, n1, n2); res = 'OK'; } catch (e) { res = 'THROW'; } \
+                       return res + ':' + tags(p.childNodes) + ':' + (el.parentNode ? 'P' : 'null'); \
+                     }; \
+                     [ \
+                       shape(function (el, n1, n2) { el.before(n1, el, n2); }), \
+                       shape(function (el, n1, n2) { el.before(el, n1, n2); }), \
+                       shape(function (el, n1, n2) { el.before(n1, n2, el); }), \
+                       shape(function (el, n1, n2) { el.after(n1, el, n2); }), \
+                       shape(function (el, n1, n2) { el.after(el, n1, n2); }), \
+                       shape(function (el, n1, n2) { el.after(n1, n2, el); }), \
+                       shape(function (el, n1, n2) { el.replaceWith(n1, el, n2); }), \
+                       shape(function (el, n1, n2) { el.replaceWith(el, n1, n2); }), \
+                       shape(function (el, n1, n2) { el.replaceWith(n1, n2, el); }), \
+                       shape(function (el, n1) { el.before(el, el, n1); }), \
+                       shape(function (el) { el.replaceWith(el, el); }), \
+                       shape(function (el) { el.before(el, el, el); }), \
+                       shape(function (el) { el.replaceWith(el, el, el); }), \
+                       shape(function (el, n1, n2) { el.before(n1, el, el, n2); }), \
+                       shape(function (el, n1, n2) { el.after(n2, el, el, n1); }), \
+                       shape(function (el, n1, n2) { el.before(el, n1, n2, el); }), \
+                       shape(function (el, n1, n2) { el.replaceWith(el, n1, n2, el); }), \
+                       shape(function (el, n1) { el.before(el, 'x', n1); }) \
+                     ].join(' ')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String(
+                "OK:B,U,I:P OK:B,U,I:P OK:B,U,I:P OK:I,B,U:P OK:I,B,U:P \
+                 OK:I,B,U:P OK:B,U:null OK:B,U:null OK:B,U:null OK:B,I:P \
+                 OK:I:P OK:I:P OK:I:P OK:B,U,I:P OK:I,U,B:P OK:B,U,I:P \
+                 OK:B,U:null OK:#text,B,I:P".to_owned()
+            ),
+            "the multi-node mixed self+node before/after/replaceWith shapes \
+             ride the realm's filter-self + whole-run-insert shape (the D109 \
+             conservative posture; the leg-121 M7-M16/M18/X5/X6/C5/C6/C9/ \
+             C10/N5 probe shapes). The browser (measured, cycles 1-3): self \
+             is skipped and each non-self node lands after el iff it follows \
+             the last self in argument order, else before el — the \
+             before/after distinction vanishes — and replaceWith mixed \
+             keeps the element in the tree; the every-self shapes are \
+             conservative no-ops in both (X5/X6 — the D109 B12-B14 anchors \
+             extended). The realm aligns on M9/M11/M18/X5/X6/C9 and \
+             diverges on M7/M8/M10/M12/M13/M14/M15/M16/C5/C6/C10/N5; the \
+             divergences record against the standing posture (the \
+             D127/D128 precedent — recorded, not modeled)."
+        );
+    }
+
+    #[test]
     fn should_fail_closed_when_the_family_receives_the_document() {
         let mut engine = JsEngine::new().expect("the engine builds");
         assert_eq!(
