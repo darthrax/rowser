@@ -135,6 +135,7 @@ fn build_url_instance(url: &Url, context: &mut Context) -> JsResult<JsObject> {
     let search_get = getter(context, "search", search_shim);
     let hash_get = getter(context, "hash", hash_shim);
     let origin_get = getter(context, "origin", origin_shim);
+    let search_params_get = getter(context, "searchParams", search_params_shim);
     let to_string = FunctionObjectBuilder::new(
         context.realm(),
         boa_engine::NativeFunction::from_fn_ptr(to_string_shim),
@@ -249,8 +250,58 @@ fn build_url_instance(url: &Url, context: &mut Context) -> JsResult<JsObject> {
             None,
             Attribute::all(),
         )
+        .accessor(
+            JsString::from("searchParams"),
+            Some(search_params_get),
+            None,
+            Attribute::all(),
+        )
         .property(JsString::from("toString"), to_string, Attribute::all());
     Ok(initializer.build())
+}
+
+/// The `url.searchParams` getter (D101): the URL's query component as a
+/// bound [`URLSearchParams`](crate::search_params) — the query string
+/// parses through the urlencoded parser and the instance carries the
+/// owning URL for the live write-back (the browser's shape — a mutation
+/// updates `url.search`/`url.href`). The receiver gate rides the query
+/// read (a foreign/tampered receiver fails closed, the D56 class).
+fn search_params_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let instance = this
+        .as_object()
+        .ok_or_else(|| type_error("URL.searchParams read without a URL instance"))?;
+    let query = read_component_optional_string(&instance, QUERY_PROPERTY, "search", context)?;
+    let search_params =
+        crate::search_params::build_bound_instance(query.as_deref(), instance.clone(), context)?;
+    Ok(search_params.into())
+}
+
+/// Writes the re-serialized query back onto an owning URL object's
+/// hidden query property (the D101 live write-back — `None` clears the
+/// query so the serialization drops the `?`, `Some` sets it). Crate-
+/// visible: the [`URLSearchParams`](crate::search_params) mutation
+/// methods ride it through the owner back reference.
+pub(crate) fn write_back_query(
+    owner: &JsObject,
+    query: Option<&str>,
+    context: &mut Context,
+) -> JsResult<()> {
+    let value = match query {
+        None => JsValue::null(),
+        Some(query) => JsValue::from(JsString::from(query)),
+    };
+    owner
+        .set(JsString::from(QUERY_PROPERTY), value, true, context)
+        .map(|_| ())
+        .map_err(|error| {
+            type_error(format!(
+                "URL.searchParams: the owning URL is malformed ({error})"
+            ))
+        })
 }
 
 /// One getter function (the `classList` length-getter shape — a safe

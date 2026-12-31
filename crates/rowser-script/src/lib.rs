@@ -49,6 +49,7 @@ mod hydration;
 mod location;
 mod query;
 mod scripts;
+mod search_params;
 mod snapshot;
 mod storage;
 mod timers;
