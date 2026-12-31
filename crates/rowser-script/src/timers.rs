@@ -12,7 +12,9 @@
 //! drain between callbacks (the event-loop order). A repeating timer
 //! (`setInterval`, leg 84/D92) re-arms its deadline (deadline + interval)
 //! instead of being consumed, so the same tick drives the repetition with
-//! no shell change. The `queueMicrotask` global (leg 109, D117) enqueues
+//! no shell change. Extra arguments beyond the delay ride the callback
+//! (leg 111, D119 — the string form ignores them; the source compiles as a
+//! classic script). The `queueMicrotask` global (leg 109, D117) enqueues
 //! its callback onto the same microtask FIFO the promise jobs ride — the
 //! probe-measured browser interleave shape — with no new drain point. Every
 //! failure stays fail-closed on the
@@ -23,7 +25,7 @@ use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
     Source,
     job::{Job, PromiseJob},
-    object::ObjectInitializer,
+    object::{ObjectInitializer, builtins::JsArray},
     property::{Attribute, PropertyKey},
 };
 
@@ -149,6 +151,10 @@ impl JsEngine {
     /// non-compiling source fails the pass closed as a syntax error (the
     /// browser reports and continues; the v0 seam fails closed, recorded).
     ///
+    /// A callable entry's extra arguments (leg 111, D119 — the arguments
+    /// beyond the delay) ride the callback; a string-form entry ignores them
+    /// (the source compiles as a classic script — no argument surface).
+    ///
     /// # Examples
     ///
     /// ```
@@ -169,6 +175,15 @@ impl JsEngine {
     /// assert_eq!(
     ///     engine.evaluate("done").expect("valid source"),
     ///     rowser_script::ScriptValue::Number(1.0)
+    /// );
+    /// engine
+    ///     .evaluate("var got = ''; setTimeout(function (a, b) { got = a + b; }, 10, 'x', 'y');")
+    ///     .expect("valid source");
+    /// engine.set_clock(160).expect("the clock advances");
+    /// assert_eq!(engine.run_due_timers().expect("the extra-args timer fires"), 1);
+    /// assert_eq!(
+    ///     engine.evaluate("got").expect("valid source"),
+    ///     rowser_script::ScriptValue::String("xy".to_owned())
     /// );
     /// ```
     pub fn run_due_timers(&mut self) -> Result<u32, ScriptError> {
@@ -248,7 +263,12 @@ impl JsEngine {
                         )
                     })
                     .map_err(seam_error)?;
-                callable.call(&this, &[], context).map_err(seam_error)?;
+                // The extra arguments ride the entry (leg 111, D119 — the
+                // probe-measured browser shape): the callback receives them.
+                let args_list = read_entry_args(entry.as_ref(), context).map_err(seam_error)?;
+                callable
+                    .call(&this, &args_list, context)
+                    .map_err(seam_error)?;
             }
             // The event-loop order: microtasks drain between timer callbacks.
             context.run_jobs().map_err(seam_error)?;
@@ -348,16 +368,44 @@ fn read_entries(
     Ok(read)
 }
 
+/// Reads the entry's `args` property as the callback's argument list (leg 111,
+/// D119). An absent/undefined `args` (the common no-extra-args case) or a
+/// tampered non-array reads as no arguments — the fail-toward-inert posture of
+/// the auxiliary entry fields (`repeat`/`interval`). The property read itself
+/// is fail-closed (the D56 seam-error class).
+fn read_entry_args(entry: Option<&JsObject>, context: &mut Context) -> JsResult<Vec<JsValue>> {
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    let value = entry.get(JsString::from("args"), context)?;
+    let Some(obj) = value.as_object() else {
+        return Ok(Vec::new());
+    };
+    if !obj.is_array() {
+        return Ok(Vec::new());
+    }
+    let array = JsArray::from_object(obj.clone())?;
+    let length = array.length(context)?;
+    let mut out = Vec::new();
+    for index in 0..length {
+        out.push(array.at(index as i64, context)?);
+    }
+    Ok(out)
+}
+
 /// The `setTimeout(callback, delay)` global (D56): schedules `callback` to
 /// run when the virtual clock reaches `clock + delay`, and returns the timer
 /// id. The callback must be callable **or a string source** (the browser
 /// string form — leg 110/D118, probe-settled: the source rides the entry and
 /// [`JsEngine::run_due_timers`] compiles it as a classic script at firing
 /// time); the delay coerces by ToNumber and clamps negatives/NaN/infinities
-/// to zero (the browser clamp). Fail-closed: a non-callable, non-string
-/// callback or a malformed store is a native `TypeError` (the browser's
-/// silent acceptance of `42`/`null`/`undefined` at enqueue is a recorded
-/// refinement).
+/// to zero (the browser clamp). Any arguments beyond the delay ride the
+/// callback (leg 111, D119 — the probe-measured browser shape:
+/// `setTimeout(fn, 0, 'a', 'b')` delivers `'a', 'b'` to `fn`); the string form
+/// ignores them (the source compiles as a classic script). Fail-closed: a
+/// non-callable, non-string callback or a malformed store is a native
+/// `TypeError` (the browser's silent acceptance of `42`/`null`/`undefined` at
+/// enqueue is a recorded refinement).
 fn set_timeout_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let callback = args.get_or_undefined(0).clone();
     // The browser string form (leg 110, D118): a string handler is accepted
@@ -382,9 +430,15 @@ fn set_timeout_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
     let clock = read_clock(&store, context)?;
     let due = clock.saturating_add(delay);
 
+    // The extra arguments beyond the delay ride the entry (leg 111, D119 —
+    // the probe-measured browser shape): the firing path passes them to the
+    // callback. No extra arguments ride as an empty array.
+    let extra_args = JsArray::from_iter(args.iter().skip(2).cloned(), context);
+
     let entry = ObjectInitializer::new(context)
         .property(JsString::from("callback"), callback, Attribute::all())
         .property(JsString::from("due"), due, Attribute::all())
+        .property(JsString::from("args"), extra_args, Attribute::all())
         .build();
     let id = next_id;
     let incremented = id.checked_add(1).ok_or_else(|| {
@@ -409,8 +463,9 @@ fn set_timeout_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
 /// source** (the browser string form — leg 110/D118), the delay coerces by
 /// ToNumber and clamps negatives/NaN/infinities to zero. A zero interval
 /// re-fires every pass (the recorded busy-tab behaviour — no nested-timer
-/// clamping, D74). Fail-closed: a non-callable, non-string callback or a
-/// malformed store is a native `TypeError`.
+/// clamping, D74). Any arguments beyond the delay ride every firing (leg 111,
+/// D119 — the entry carries them). Fail-closed: a non-callable, non-string
+/// callback or a malformed store is a native `TypeError`.
 fn set_interval_shim(
     _this: &JsValue,
     args: &[JsValue],
@@ -437,9 +492,15 @@ fn set_interval_shim(
     let clock = read_clock(&store, context)?;
     let due = clock.saturating_add(delay);
 
+    // The extra arguments beyond the delay ride the entry (leg 111, D119 —
+    // the probe-measured browser shape): every firing passes them to the
+    // callback. No extra arguments ride as an empty array.
+    let extra_args = JsArray::from_iter(args.iter().skip(2).cloned(), context);
+
     let entry = ObjectInitializer::new(context)
         .property(JsString::from("callback"), callback, Attribute::all())
         .property(JsString::from("due"), due, Attribute::all())
+        .property(JsString::from("args"), extra_args, Attribute::all())
         .property(JsString::from("repeat"), true, Attribute::all())
         .property(JsString::from("interval"), delay, Attribute::all())
         .build();
@@ -1478,6 +1539,229 @@ mod tests {
                 ScriptValue::Undefined
             ),
             "the cleared source never ran"
+        );
+    }
+
+    // --- The extra-argument plumbing (leg 111, D119) ---------------------------
+    //
+    // The probe-measured browser shape (one headless chromium CLI cycle):
+    // extra arguments beyond the delay ride the callback (values, order,
+    // count, object identity by reference, an explicit undefined); `setInterval`
+    // rides them on every firing; the string form accepts them at enqueue and
+    // ignores them (the source compiles as a classic script — no argument
+    // surface); `this` stays the global object. The realm's enqueue carries
+    // `args[2..]` onto the entry and the firing path passes them to the
+    // callable. A tampered non-array `args` reads as no arguments (the
+    // fail-toward-inert posture of the auxiliary entry fields).
+
+    #[test]
+    fn should_pass_extra_arguments_to_the_timer_callback_when_set_timeout_is_called_with_them() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var got = ''; \
+                 setTimeout(function () { \
+                     got = arguments.length + ':' + String(arguments[0]) + ',' + String(arguments[1]); \
+                 }, 0, 'a', 'b');",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the timer fires"
+        );
+        assert_eq!(
+            engine.evaluate("got").expect("valid source"),
+            ScriptValue::String("2:a,b".to_owned()),
+            "the extra arguments ride the callback (count, values, order — the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_pass_no_arguments_to_the_timer_callback_when_set_timeout_is_called_without_them() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var n = -1; setTimeout(function () { n = arguments.length; }, 0);")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the timer fires"
+        );
+        assert_eq!(
+            engine.evaluate("n").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "a timer without extra arguments delivers zero arguments"
+        );
+    }
+
+    #[test]
+    fn should_pass_an_explicit_undefined_argument_when_set_timeout_is_called_with_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var got = ''; \
+                 setTimeout(function () { \
+                     got = arguments.length + ':' + String(arguments[0]); \
+                 }, 0, undefined);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the timer fires"
+        );
+        assert_eq!(
+            engine.evaluate("got").expect("valid source"),
+            ScriptValue::String("1:undefined".to_owned()),
+            "an explicit undefined rides as an argument (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_pass_object_arguments_by_reference_when_set_timeout_is_called_with_an_object() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var dObj = { v: 1 }; var same = false; \
+                 setTimeout(function () { same = (arguments[0] === dObj); }, 0, dObj);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the timer fires"
+        );
+        assert_eq!(
+            engine.evaluate("same").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the object argument rides by reference (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_pass_mixed_type_arguments_unchanged_when_set_timeout_is_called_with_them() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var got = ''; \
+                 setTimeout(function () { \
+                     got = arguments.length + ':' + String(arguments[0]) + ',' + String(arguments[1]) \
+                         + ',' + String(arguments[2]) + ',' + String(arguments[3]); \
+                 }, 0, 42, 's', null, true);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the timer fires"
+        );
+        assert_eq!(
+            engine.evaluate("got").expect("valid source"),
+            ScriptValue::String("4:42,s,null,true".to_owned()),
+            "the mixed-type arguments ride unchanged (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_pass_extra_arguments_on_every_firing_when_set_interval_is_called_with_them() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var count = 0; var last = ''; \
+                 setInterval(function () { \
+                     count += 1; \
+                     last = arguments.length + ':' + String(arguments[0]) + ',' + String(arguments[1]); \
+                 }, 10, 'x', 'y');",
+            )
+            .expect("valid source evaluates");
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the first firing"),
+            1,
+            "the interval fires at its first deadline"
+        );
+        assert_eq!(
+            engine.evaluate("last").expect("valid source"),
+            ScriptValue::String("2:x,y".to_owned()),
+            "the extra arguments ride the first firing"
+        );
+        engine.set_clock(20).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the second firing"),
+            1,
+            "the re-armed interval fires again"
+        );
+        assert_eq!(
+            engine.evaluate("count").expect("valid source"),
+            ScriptValue::Number(2.0),
+            "the callback ran twice"
+        );
+        assert_eq!(
+            engine.evaluate("last").expect("valid source"),
+            ScriptValue::String("2:x,y".to_owned()),
+            "the extra arguments ride every firing (the entry carries them)"
+        );
+    }
+
+    #[test]
+    fn should_ignore_extra_arguments_when_the_handler_is_a_string_source() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("setTimeout(\"window.__g = 'ran';\", 0, 'ignored', 'args');")
+            .expect("the enqueue accepts the source with extra arguments");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer fires"),
+            1,
+            "the string-form timer fires despite the extra arguments"
+        );
+        assert_eq!(
+            engine.evaluate("window.__g").expect("valid source"),
+            ScriptValue::String("ran".to_owned()),
+            "the source ran — the extra arguments are ignored (the probe-measured browser shape: the source compiles as a classic script, no argument surface)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_global_object_as_this_when_extra_arguments_ride_the_callback() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var isGlobal = false; \
+                 setTimeout(function () { isGlobal = (this === globalThis); }, 0, 'x');",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the timer fires"
+        );
+        assert_eq!(
+            engine.evaluate("isGlobal").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the callback's `this` is still the global object (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_pass_no_arguments_when_the_entry_args_is_tampered_to_a_non_array() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var n = -1; \
+                 setTimeout(function () { n = arguments.length; }, 0); \
+                 __rowser_script_timer_store.entries[1].args = { length: 2, 0: 'x', 1: 'y' };",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("the timer is due"),
+            1,
+            "the timer fires despite the tampered args"
+        );
+        assert_eq!(
+            engine.evaluate("n").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "the tampered array-like (non-Array) args read as no arguments — the realm requires a real JsArray, no duck-typing (the fail-toward-inert posture of the auxiliary entry fields)"
         );
     }
 }
