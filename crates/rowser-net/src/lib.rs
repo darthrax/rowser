@@ -70,8 +70,8 @@
 //! docs/decisions.md D65 (policy core), D66 (transport),
 //! D67 (socket connector), D81 (cross-origin policy), D82 (CSP
 //! directive machinery), D85 (SameSite enforcement), D96 (WebSocket
-//! frame codec), and D97 (WebSocket handshake) for the full
-//! recorded-refinement lists.
+//! frame codec), D97 (WebSocket handshake), and D98 (WebSocket connection
+//! state machine) for the full recorded-refinement lists.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 3).
 
@@ -84,6 +84,7 @@ mod policy;
 mod socket;
 mod url;
 mod websocket;
+mod ws_connection;
 mod ws_handshake;
 
 pub use client::{Client, Connector};
@@ -102,6 +103,10 @@ pub use url::{Url, UrlError};
 pub use websocket::{
     WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame,
     parse_close_payload,
+};
+pub use ws_connection::{
+    MAX_MESSAGE_SIZE, WsConnection, WsConnectionError, WsConnectionState, WsEvent, WsMessage,
+    WsOutgoing,
 };
 pub use ws_handshake::{
     WsHandshakeError, build_handshake_request, validate_handshake_response, ws_accept_key,

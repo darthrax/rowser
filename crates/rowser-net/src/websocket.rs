@@ -4,8 +4,11 @@
 //! clocks, and no connector — the same posture as the [`crate::http1`] wire
 //! codec and the D65 policy core. The handshake (the `Sec-WebSocket-Key` /
 //! `Sec-WebSocket-Accept` exchange over the HTTP/1.1 upgrade) landed at leg
-//! 89 (D97 — [`crate::ws_handshake`]); the live connection transport rides
-//! later legs on the D66/D67 seams.
+//! 89 (D97 — [`crate::ws_handshake`]); the connection state machine
+//! (fragment reassembly, the ping/pong auto-reply, the close handshake, the
+//! masking-direction gate — the [`WsFrame::masked`] bit is its seam) landed
+//! at leg 90 (D98 — [`crate::ws_connection`]); the live connection transport
+//! rides later legs on the D66/D67 seams.
 
 /// A WebSocket frame opcode (RFC 6455 §5.2 §11.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +62,11 @@ pub struct WsFrame {
     pub opcode: WsOpcode,
     /// The (unmasked) payload bytes.
     pub payload: Vec<u8>,
+    /// Whether the wire frame carried the mask bit (RFC 6455 §5.3). The
+    /// codec decodes masked payloads transparently; the direction gate
+    /// (server→client frames MUST NOT be masked — RFC 6455 §5.1) rides the
+    /// connection layer, which reads this bit (D98).
+    pub masked: bool,
 }
 
 /// Why a WebSocket frame could not be decoded or encoded (fail-closed).
@@ -116,8 +124,9 @@ impl std::error::Error for WsError {}
 /// Returns the frame and the number of bytes consumed from `buf`. A buffer
 /// that ends mid-frame is [`WsError::Incomplete`] (the caller reads more
 /// bytes and retries) — never a short read. Masked and unmasked payloads
-/// both decode (the direction rule — clients mask, servers do not — is the
-/// connection leg's enforcement, recorded).
+/// both decode; the direction rule (clients mask, servers do not — RFC
+/// 6455 §5.1) is enforced by the connection layer, which reads the
+/// [`WsFrame::masked`] bit (D98 — [`crate::ws_connection`]).
 ///
 /// ```
 /// use rowser_net::{WsOpcode, decode_frame};
@@ -199,7 +208,11 @@ pub fn decode_frame(buf: &[u8]) -> Result<(WsFrame, usize), WsError> {
         }
     }
     // Text frames carry UTF-8 (RFC 6455 §5.6 — invalid UTF-8 fails closed).
-    if opcode == WsOpcode::Text {
+    // The per-frame gate rides complete (fin) text frames only: a fragmented
+    // message's non-final text frame is a message prefix that may end
+    // mid-character, and the reassembled-message gate rides the connection
+    // layer (D98).
+    if opcode == WsOpcode::Text && fin {
         std::str::from_utf8(&payload).map_err(|_| WsError::InvalidUtf8Text)?;
     }
     Ok((
@@ -207,6 +220,7 @@ pub fn decode_frame(buf: &[u8]) -> Result<(WsFrame, usize), WsError> {
             fin,
             opcode,
             payload,
+            masked,
         },
         pos + length as usize,
     ))
@@ -316,6 +330,7 @@ mod tests {
                 fin: true,
                 opcode: WsOpcode::Text,
                 payload: b"Hello".to_vec(),
+                masked: true,
             }
         );
         assert_eq!(consumed, MASKED_HELLO.len());
@@ -468,6 +483,7 @@ mod tests {
                 fin: true,
                 opcode: WsOpcode::Text,
                 payload: b"Hello".to_vec(),
+                masked: false,
             }
         );
         assert_eq!(consumed, encoded.len());
@@ -540,5 +556,29 @@ mod tests {
             parse_close_payload(&[0x03, 0xe8, 0xff]),
             Err(WsError::MalformedClosePayload(_))
         ));
+    }
+
+    #[test]
+    fn should_record_the_mask_bit_on_a_decoded_frame() {
+        // The D96 MASKED_HELLO vector arrives masked; the unmasked vector does
+        // not — the connection layer's direction gate (D98) reads this bit.
+        let (masked, _) = decode_frame(&MASKED_HELLO).unwrap();
+        assert!(masked.masked);
+        let (unmasked, _) = decode_frame(&[0x81, 0x05, b'H', b'e', b'l', b'l', b'o']).unwrap();
+        assert!(!unmasked.masked);
+    }
+
+    #[test]
+    fn should_not_utf8_gate_a_non_final_text_frame() {
+        // A fragmented message's first frame is a message prefix — it may end
+        // mid-character (0xC3 is the lead byte of a two-byte sequence). The
+        // per-frame UTF-8 gate rides complete (fin) text frames only; the
+        // reassembled-message gate rides the connection layer (D98).
+        let bytes = [0x01, 0x01, 0xc3]; // fin=0, Text opcode, payload [0xC3]
+        let (frame, consumed) = decode_frame(&bytes).unwrap();
+        assert_eq!(frame.opcode, WsOpcode::Text);
+        assert!(!frame.fin);
+        assert_eq!(frame.payload, vec![0xc3]);
+        assert_eq!(consumed, bytes.len());
     }
 }
