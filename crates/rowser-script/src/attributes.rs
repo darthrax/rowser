@@ -4,7 +4,10 @@
 //! `getNamedItem`/`removeNamedItem` ASCII-lowercase the given name before
 //! the state read (the D120 rule; `setNamedItem` stores under the Attr's
 //! construction-lowercased name — the Attr nodes build from the stored
-//! keys).
+//! keys). Since D121 the document surface carries the `createAttribute`
+//! producer (the `crate::dom` shim) — it builds detached Attr nodes (no
+//! owner; the value rides its own snapshot) that `setNamedItem` applies
+//! and attaches to the receiver (the probe-measured browser shape).
 //!
 //! `element.getAttributeNames()` reads the static name list in realm key
 //! order (the D83 recorded iteration posture); `element.attributes` reads
@@ -14,8 +17,11 @@
 //! `getNamedItem`, `setNamedItem`, `removeNamedItem` all resolve through
 //! the state at call time (the probe-measured browser liveness). The
 //! `Attr` node v0 shape carries `nodeType` 2 + `name`/`value`/
-//! `textContent`/`ownerElement`/`parentNode`; `value`/`textContent`
-//! write back to the attribute state (the probe-measured reflection).
+//! `textContent`/`ownerElement`/`parentNode`; the attached shape's
+//! `value`/`textContent` write back to the attribute state (the
+//! probe-measured reflection) and the detached shape's value rides its
+//! own snapshot (no owner state — the `document.createAttribute`
+//! producer, D121).
 //!
 //! The surfaces are element-only (the D108 posture): text nodes and the
 //! document carry neither `attributes` nor `getAttributeNames`. The
@@ -57,6 +63,14 @@ const ATTR_MARKER: &str = "__rowser_script_attr";
 
 /// The Attr node's hidden back-reference to its element.
 const ATTR_ELEMENT_PROPERTY: &str = "__rowser_script_attr_element";
+
+/// The Attr node's hidden detached flag: the `document.createAttribute`
+/// producer builds Attrs without an owner (the D121 slice — the
+/// probe-measured browser shape: `ownerElement`/`parentNode` read null
+/// until the Attr is applied through `setNamedItem`, which attaches it).
+/// A tampered non-boolean flag reads as not-detached (the D56 class —
+/// the attached path then fails closed on the missing back-reference).
+const ATTR_DETACHED_PROPERTY: &str = "__rowser_script_attr_detached";
 
 /// The Attr node's hidden name (the attribute key it was read under).
 const ATTR_NAME_PROPERTY: &str = "__rowser_script_attr_name";
@@ -219,16 +233,20 @@ fn attr_value_text(
         .unwrap_or_default())
 }
 
-/// Builds one `Attr` node v0: the hidden marker, element back-reference,
-/// and name, with `nodeType` 2 and the `name`/`value`/`textContent`/
-/// `ownerElement`/`parentNode` accessors. `value`/`textContent` read the
-/// attribute state live and write back through it (the probe-measured
-/// reflection); the shape reads fail closed on a tampered value.
-fn build_attr_node(
+/// Builds one `Attr` node: the hidden marker, the owner back-reference
+/// (the attached shape) or the detached flag (the
+/// `document.createAttribute` producer — the D121 slice), and the name,
+/// with `nodeType` 2 and the `name`/`value`/`textContent`/
+/// `ownerElement`/`parentNode` accessors. The attached shape's
+/// `value`/`textContent` read the attribute state live and write back
+/// through it (the probe-measured reflection); the detached shape's
+/// value rides its own snapshot (no owner state). The shape reads fail
+/// closed on a tampered value.
+fn build_attr_node_with(
     context: &mut Context,
-    element: JsObject,
     name: JsString,
     value: String,
+    element: Option<JsObject>,
 ) -> JsResult<JsObject> {
     let name_get = native_function(context, "name", attr_name_get_shim);
     let value_get = native_function(context, "value", attr_value_get_shim);
@@ -238,17 +256,28 @@ fn build_attr_node(
     let owner_element_get = native_function(context, "ownerElement", attr_owner_element_get_shim);
     let parent_node_get = native_function(context, "parentNode", attr_parent_node_get_shim);
     let mut initializer = ObjectInitializer::new(context);
+    initializer.property(
+        JsString::from(ATTR_MARKER),
+        JsValue::from(true),
+        Attribute::all(),
+    );
+    match &element {
+        Some(element) => {
+            initializer.property(
+                JsString::from(ATTR_ELEMENT_PROPERTY),
+                element.clone(),
+                Attribute::all(),
+            );
+        }
+        None => {
+            initializer.property(
+                JsString::from(ATTR_DETACHED_PROPERTY),
+                JsValue::from(true),
+                Attribute::all(),
+            );
+        }
+    }
     initializer
-        .property(
-            JsString::from(ATTR_MARKER),
-            JsValue::from(true),
-            Attribute::all(),
-        )
-        .property(
-            JsString::from(ATTR_ELEMENT_PROPERTY),
-            element.clone(),
-            Attribute::all(),
-        )
         .property(
             JsString::from(ATTR_NAME_PROPERTY),
             name.clone(),
@@ -295,23 +324,59 @@ fn build_attr_node(
     Ok(node)
 }
 
-/// Resolves the Attr node a `value`/`textContent` accessor was invoked
-/// on: the hidden marker + element back-reference + name are the
-/// identity; a foreign or malformed receiver fails closed (the D56/D76
-/// receiver-marker discipline).
-fn require_attr_node(
-    this: &JsValue,
+/// Builds one attached `Attr` node (the map-read shape — the element
+/// back-reference rides).
+fn build_attr_node(
+    context: &mut Context,
+    element: JsObject,
+    name: JsString,
+    value: String,
+) -> JsResult<JsObject> {
+    build_attr_node_with(context, name, value, Some(element))
+}
+
+/// Builds one detached `Attr` node (the `document.createAttribute`
+/// producer — the D121 slice): no element back-reference, the detached
+/// flag rides, and the value reads/writes its own snapshot (the
+/// probe-measured browser shape — `ownerElement`/`parentNode` read null
+/// until the Attr is applied through `setNamedItem`, which attaches it).
+pub(crate) fn build_detached_attr_node(
+    context: &mut Context,
+    name: JsString,
+    value: String,
+) -> JsResult<JsObject> {
+    build_attr_node_with(context, name, value, None)
+}
+
+/// Resolves an Attr-shaped object's identity: the hidden marker gates the
+/// shape; then either the detached flag (the `document.createAttribute`
+/// producer — no owner, the value rides its own snapshot) or the element
+/// back-reference (the map-read shape — the back-reference must be
+/// element-shaped DOM state). A foreign or malformed receiver fails closed
+/// (the D56/D76 receiver-marker discipline); a tampered non-boolean
+/// detached flag reads as not-detached (the D56 class — the attached path
+/// then fails closed on the missing back-reference).
+fn attr_identity(
+    object: &JsObject,
     who: &str,
     context: &mut Context,
-) -> JsResult<(JsObject, JsString)> {
-    let object = this
-        .as_object()
-        .ok_or_else(|| type_error(format!("{who} called without an attribute")))?;
+) -> JsResult<(Option<JsObject>, JsString)> {
     let marker = object.get(JsString::from(ATTR_MARKER), context)?;
     if marker.is_undefined() || !marker.as_boolean().unwrap_or(false) {
         return Err(type_error(format!(
             "{who} was called on an object that is not an attribute"
         )));
+    }
+    let name_value = object.get(JsString::from(ATTR_NAME_PROPERTY), context)?;
+    let name = name_value
+        .as_string()
+        .ok_or_else(|| type_error(format!("{who} carries a malformed attribute name")))?;
+    let detached = object
+        .get(JsString::from(ATTR_DETACHED_PROPERTY), context)?
+        .as_boolean()
+        .unwrap_or(false);
+    if detached {
+        return Ok((None, name));
     }
     let element_value = object.get(JsString::from(ATTR_ELEMENT_PROPERTY), context)?;
     let element = element_value
@@ -321,11 +386,23 @@ fn require_attr_node(
     if state_kind(&state, context)? != KIND_ELEMENT {
         return Err(type_error(format!("{who} expects an element's attribute")));
     }
-    let name_value = object.get(JsString::from(ATTR_NAME_PROPERTY), context)?;
-    let name = name_value
-        .as_string()
-        .ok_or_else(|| type_error(format!("{who} carries a malformed attribute name")))?;
-    Ok((element, name))
+    Ok((Some(element), name))
+}
+
+/// Resolves the Attr node a `value`/`textContent` accessor was invoked
+/// on: the hidden marker + the owner back-reference (or the detached
+/// flag) + the name are the identity; a foreign or malformed receiver
+/// fails closed (the D56/D76 receiver-marker discipline — rides
+/// [`attr_identity`]).
+fn require_attr_node(
+    this: &JsValue,
+    who: &str,
+    context: &mut Context,
+) -> JsResult<(Option<JsObject>, JsString)> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} called without an attribute")))?;
+    attr_identity(&object, who, context)
 }
 
 /// The `attr.name` getter: the attribute key (stable — the probe-measured
@@ -341,36 +418,56 @@ fn attr_name_get_shim(
 
 /// The `attr.value` getter: the attribute state's current value (live —
 /// the attr is a view of the attribute), falling back to the build-time
-/// snapshot when the name is absent (the removed-Attr shape); a tampered
-/// present value fails closed (the D56 tamper class).
+/// snapshot when the name is absent (the removed-Attr shape) or on the
+/// detached shape (no owner state — D121); a tampered present value fails
+/// closed (the D56 tamper class).
 fn attr_value_get_shim(
     this: &JsValue,
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let (element, name) = require_attr_node(this, "value", context)?;
-    let state = node_state(&element, context)?;
-    let attrs = state_attrs(&state, context)?;
-    let value = attrs.get(name.clone(), context)?;
-    if value.is_undefined() {
-        let snapshot = this
-            .as_object()
-            .and_then(|object| {
-                object
-                    .get(JsString::from(ATTR_VALUE_SNAPSHOT_PROPERTY), context)
-                    .ok()
-            })
-            .and_then(|value| value.as_string())
-            .ok_or_else(|| type_error("the attribute carries a malformed value snapshot"))?;
-        return Ok(JsValue::from(snapshot));
+    match element {
+        None => Ok(JsValue::from(JsString::from(read_attr_snapshot_text(
+            this, context,
+        )?))),
+        Some(element) => {
+            let state = node_state(&element, context)?;
+            let attrs = state_attrs(&state, context)?;
+            let value = attrs.get(name.clone(), context)?;
+            if value.is_undefined() {
+                return Ok(JsValue::from(JsString::from(read_attr_snapshot_text(
+                    this, context,
+                )?)));
+            }
+            let text = attr_value_text(&state, &name, context)?;
+            Ok(JsValue::from(JsString::from(text)))
+        }
     }
-    let text = attr_value_text(&state, &name, context)?;
-    Ok(JsValue::from(JsString::from(text)))
+}
+
+/// Reads the Attr's own value snapshot: the detached shape's value (the
+/// `document.createAttribute` producer — the value rides the node, there
+/// is no owner state to read) and the removed-Attr fallback of the
+/// attached shape. Fail-closed on a tampered non-string.
+fn read_attr_snapshot_text(this: &JsValue, context: &mut Context) -> JsResult<String> {
+    let snapshot = this
+        .as_object()
+        .and_then(|object| {
+            object
+                .get(JsString::from(ATTR_VALUE_SNAPSHOT_PROPERTY), context)
+                .ok()
+        })
+        .and_then(|value| value.as_string())
+        .ok_or_else(|| type_error("the attribute carries a malformed value snapshot"))?;
+    Ok(snapshot.to_std_string_lossy())
 }
 
 /// The `attr.value` setter: writes the value back to the attribute state
-/// under the attr's name (the probe-measured reflection). Fail-closed on
-/// a non-string (the D58/D90 posture — the browser coercion recorded).
+/// under the attr's name (the probe-measured reflection); the detached
+/// shape (D121) has no owner to write back to — the snapshot is the
+/// value. Fail-closed on a non-string (the D58/D90 posture — the browser
+/// coercion recorded).
 fn attr_value_set_shim(
     this: &JsValue,
     args: &[JsValue],
@@ -378,14 +475,16 @@ fn attr_value_set_shim(
 ) -> JsResult<JsValue> {
     let (element, name) = require_attr_node(this, "value", context)?;
     let text = require_string(args.get_or_undefined(0), "value")?;
-    let state = node_state(&element, context)?;
-    let attrs = state_attrs(&state, context)?;
-    attrs.set(
-        name.clone(),
-        JsValue::from(JsString::from(text.clone())),
-        true,
-        context,
-    )?;
+    if let Some(element) = element {
+        let state = node_state(&element, context)?;
+        let attrs = state_attrs(&state, context)?;
+        attrs.set(
+            name.clone(),
+            JsValue::from(JsString::from(text.clone())),
+            true,
+            context,
+        )?;
+    }
     if let Some(object) = this.as_object() {
         object.set(
             JsString::from(ATTR_VALUE_SNAPSHOT_PROPERTY),
@@ -418,14 +517,18 @@ fn attr_text_content_set_shim(
 }
 
 /// The `attr.ownerElement` getter: the element the attribute belongs to
-/// (the probe-measured browser shape).
+/// (the probe-measured browser shape); `null` on the detached shape (the
+/// `document.createAttribute` producer — D121).
 fn attr_owner_element_get_shim(
     this: &JsValue,
     _args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let (element, _name) = require_attr_node(this, "ownerElement", context)?;
-    Ok(JsValue::from(element))
+    Ok(match element {
+        Some(element) => JsValue::from(element),
+        None => JsValue::null(),
+    })
 }
 
 /// The `attr.parentNode` getter: `null` (the probe-measured browser
@@ -524,7 +627,11 @@ fn map_remove_named_item_shim(
 /// the element's attribute state and returns the previous Attr node or
 /// `null` (the probe-measured browser shape). The argument must be
 /// Attr-shaped; a non-Attr fails closed (the D56 receiver discipline —
-/// the browser's TypeError shape recorded).
+/// the browser's TypeError shape recorded). The detached shape (D121 —
+/// the `document.createAttribute` producer) rides its own current value
+/// (the snapshot) and is attached to the receiver on application (the
+/// probe-measured browser shape — `ownerElement` rides; the value
+/// write-back follows the attached shape).
 fn map_set_named_item_shim(
     this: &JsValue,
     args: &[JsValue],
@@ -535,14 +642,7 @@ fn map_set_named_item_shim(
     let object = arg
         .as_object()
         .ok_or_else(|| type_error("setNamedItem expects an attribute"))?;
-    let marker = object.get(JsString::from(ATTR_MARKER), context)?;
-    if marker.is_undefined() || !marker.as_boolean().unwrap_or(false) {
-        return Err(type_error("setNamedItem expects an attribute"));
-    }
-    let name_value = object.get(JsString::from(ATTR_NAME_PROPERTY), context)?;
-    let name = name_value
-        .as_string()
-        .ok_or_else(|| type_error("the attribute carries a malformed name"))?;
+    let (owner, name) = attr_identity(&object, "setNamedItem", context)?;
     let state = node_state(&element, context)?;
     let attrs = state_attrs(&state, context)?;
     // The previous value at the name (if any) rides back as an Attr node.
@@ -551,21 +651,41 @@ fn map_set_named_item_shim(
         JsValue::null()
     } else {
         let text = attr_value_text(&state, &name, context)?;
-        JsValue::from(build_attr_node(context, element, name.clone(), text)?)
+        JsValue::from(build_attr_node(
+            context,
+            element.clone(),
+            name.clone(),
+            text,
+        )?)
     };
-    // The applied value is the Attr's own current value, read through
-    // its owner's state (the probe shape: setNamedItem applies the Attr's
-    // value, not the receiving element's).
-    let owner = object
-        .get(JsString::from(ATTR_ELEMENT_PROPERTY), context)?
-        .as_object()
-        .ok_or_else(|| type_error("the attribute carries a malformed element"))?;
-    let owner_state = node_state(&owner, context)?;
-    if state_kind(&owner_state, context)? != KIND_ELEMENT {
-        return Err(type_error("setNamedItem expects an element's attribute"));
-    }
-    let applied = attr_value_text(&owner_state, &name, context)?;
+    // The applied value: the detached Attr rides its own current value
+    // (the snapshot — the producer shape); the attached Attr rides its
+    // owner's state (the D110 shape — the cross-element divergence class).
+    let applied = match &owner {
+        None => read_attr_snapshot_text(&JsValue::from(object.clone()), context)?,
+        Some(owner) => {
+            let owner_state = node_state(owner, context)?;
+            attr_value_text(&owner_state, &name, context)?
+        }
+    };
     attrs.set(name, JsValue::from(JsString::from(applied)), true, context)?;
+    // The probe-measured shape: applying a detached Attr attaches it to
+    // the receiver — `ownerElement` rides and the value write-back
+    // follows the attached shape.
+    if owner.is_none() {
+        object.set(
+            JsString::from(ATTR_ELEMENT_PROPERTY),
+            JsValue::from(element),
+            true,
+            context,
+        )?;
+        object.set(
+            JsString::from(ATTR_DETACHED_PROPERTY),
+            JsValue::from(false),
+            true,
+            context,
+        )?;
+    }
     Ok(previous_node)
 }
 
@@ -850,5 +970,160 @@ mod tests {
              getNamedItem finds it, and setNamedItem re-applies the Attr's stored name (the \
              probe-measured shape)"
         );
+    }
+
+    #[test]
+    fn should_read_and_write_the_detached_attribute_value_without_an_owner() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var c = document.createAttribute('m'); \
+                     c.value = 'x'; \
+                     var r1 = c.value + ',' + c.textContent; \
+                     c.textContent = 'y'; \
+                     r1 + ',' + c.value + ',' + c.name + ',' + (c.ownerElement === null) + ',' \
+                         + (c.parentNode === null) + ',' + c.nodeType"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("x,x,y,m,true,true,2".to_owned()),
+            "the detached Attr reads and writes its own value (no owner write-back)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_detached_value_setter_receives_a_non_string() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var c = document.createAttribute('m'); \
+                 c.value = 42;",
+            )
+            .expect_err("a non-string value fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_apply_the_created_attribute_and_attach_it_when_set_named_item_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var a = document.createAttribute('data-x'); \
+                     a.value = 'v1'; \
+                     var prev = el.attributes.setNamedItem(a); \
+                     (prev === null) + ',' + el.getAttribute('data-x') + ',' \
+                         + (a.ownerElement === el) + ',' + a.value"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,v1,true,v1".to_owned()),
+            "setNamedItem applies the detached Attr's value and attaches it to the receiver \
+             (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_write_back_through_the_attached_attr_and_return_the_previous_on_reapply() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var a = document.createAttribute('data-x'); \
+                     a.value = 'v1'; \
+                     el.attributes.setNamedItem(a); \
+                     a.value = 'v2'; \
+                     var state = el.getAttribute('data-x'); \
+                     var prev = el.attributes.setNamedItem(a); \
+                     state + ',' + el.getAttribute('data-x') + ',' \
+                         + (prev === null ? 'null' : prev.name + ':' + prev.value)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("v2,v2,data-x:v2".to_owned()),
+            "the attached Attr writes back through its owner; the re-apply returns the \
+             previous Attr (the probe's D shape)"
+        );
+    }
+
+    #[test]
+    fn should_return_the_previous_attr_when_a_created_attribute_replaces_an_existing_name() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var a = document.createAttribute('data-x'); \
+                     a.value = 'v1'; \
+                     el.attributes.setNamedItem(a); \
+                     var b = document.createAttribute('data-x'); \
+                     b.value = 'fresh'; \
+                     var prev = el.attributes.setNamedItem(b); \
+                     (prev === null ? 'null' : prev.name + ':' + prev.value) + ',' \
+                         + el.getAttribute('data-x') + ',' + (b.ownerElement === el)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("data-x:fresh,fresh,true".to_owned()),
+            "the replace shape returns the previous Attr and applies the created value (the \
+             probe's E shape); the realm's Attr is a live view of the name, so the previous \
+             Attr reads the current value — the browser's replaced-value read recorded as a \
+             divergence"
+        );
+    }
+
+    #[test]
+    fn should_apply_the_same_created_attribute_to_a_second_element_over_the_owner_value_shape() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el1 = document.createElement('div'); \
+                     var el2 = document.createElement('p'); \
+                     var a = document.createAttribute('d'); \
+                     a.value = 'v1'; \
+                     el1.attributes.setNamedItem(a); \
+                     el2.attributes.setNamedItem(a); \
+                     el1.getAttribute('d') + ',' + el2.getAttribute('d') + ',' \
+                         + (a.ownerElement === el1)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("v1,v1,true".to_owned()),
+            "the second application rides the owner-value shape (the D110/D120 cross-element \
+             divergence class — the attr stays with its first receiver)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_tampered_detached_or_attached_attribute() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let sources = [
+            // The detached flag rides a non-boolean: the attached path needs
+            // the back-reference, which a created attr lacks — fail closed.
+            "var c = document.createAttribute('m'); \
+             c.__rowser_script_attr_detached = 42; \
+             c.value;",
+            // The marker removed: not an attribute.
+            "var c = document.createAttribute('m'); \
+             c.__rowser_script_attr = undefined; \
+             c.value;",
+            // An attached attr's back-reference tampered away.
+            "var el = document.createElement('div'); \
+             el.setAttribute('x', 'y'); \
+             var a = el.attributes.getNamedItem('x'); \
+             a.__rowser_script_attr_element = 42; \
+             a.value;",
+        ];
+        for source in sources {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
     }
 }

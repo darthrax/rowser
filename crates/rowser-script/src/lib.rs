@@ -61,7 +61,10 @@
 //! item closes, D117), then the HTML attribute-name rule (the
 //! attribute-name comparison is ASCII case-insensitive — every write
 //! stores the name lowercased and every lookup lowercases the given name;
-//! the D58 recorded item closes, D120). The engine type never leaks past
+//! the D58 recorded item closes, D120), then the `createAttribute`
+//! producer (the detached `Attr` node — the D110/D120 recorded gap
+//! closes; the name rides the D120 rule and `setNamedItem` applies and
+//! attaches it, D121). The engine type never leaks past
 //! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).

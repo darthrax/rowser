@@ -81,6 +81,15 @@
 //! `Ö`: ASCII only). The parsed names ride the parser's lowercased
 //! contract — one lowercase model across the hydration and script
 //! surfaces.
+//!
+//! Since D121 the document surface carries the `createAttribute`
+//! producer — it builds one detached `Attr` node (the D110/D120
+//! recorded gap closes): the name rides the D120 attribute-name rule
+//! (ASCII-lowercased at construction — the probe-measured browser
+//! shape), the returned Attr carries no owner (`ownerElement`/
+//! `parentNode` read null; the value rides its own snapshot), and
+//! applying it rides `attributes.setNamedItem`, which attaches it to
+//! the receiver (the probe-measured browser shape).
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -872,6 +881,7 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .build();
     let create_element = native_function(context, "createElement", create_element_shim);
     let create_text_node = native_function(context, "createTextNode", create_text_node_shim);
+    let create_attribute = native_function(context, "createAttribute", create_attribute_shim);
     let get_element_by_id = native_function(context, "getElementById", get_element_by_id_shim);
     let query_selector =
         native_function(context, "querySelector", crate::query::query_selector_shim);
@@ -915,6 +925,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from("createTextNode"),
             create_text_node,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("createAttribute"),
+            create_attribute,
             Attribute::all(),
         )
         .property(
@@ -1715,6 +1730,33 @@ fn create_text_node_shim(
 ) -> JsResult<JsValue> {
     let text = require_string(args.get_or_undefined(0), "createTextNode")?;
     Ok(JsValue::from(build_text_node(context, text)?))
+}
+
+/// The `document.createAttribute(name)` method: builds one detached
+/// `Attr` node (the D110/D120 recorded gap — the D121 slice). The name
+/// must be a non-empty string (fail-closed — the `createElement` gate
+/// shape; the browser's `InvalidCharacterError` taxonomy is a recorded
+/// refinement) and rides the D120 attribute-name rule (ASCII-lowercased
+/// at construction — the probe-measured browser shape). The returned
+/// Attr is detached (`ownerElement`/`parentNode` read null; the value
+/// rides its own snapshot); applying it rides `attributes.setNamedItem`
+/// (the D110 map surface), which attaches it to the receiver (the
+/// probe-measured browser shape).
+fn create_attribute_shim(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let name = require_string(args.get_or_undefined(0), "createAttribute")?;
+    if name.is_empty() {
+        return Err(type_error("createAttribute expects a non-empty name"));
+    }
+    let key = attribute_name_key(&name);
+    Ok(JsValue::from(crate::attributes::build_detached_attr_node(
+        context,
+        key,
+        String::new(),
+    )?))
 }
 
 /// The `document.getElementById(id)` method: the iterative pre-order search
@@ -2752,6 +2794,77 @@ mod tests {
         assert!(
             matches!(error, ScriptError::Runtime(_)),
             "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_create_a_detached_attribute_node_with_the_lowercased_name() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var a = document.createAttribute('data-X'); \
+                     a.name + ',' + JSON.stringify(a.value) + ',' + a.nodeType + ',' \
+                         + (a.ownerElement === null) + ',' + (a.parentNode === null) + ',' \
+                         + JSON.stringify(a.textContent) + ',' \
+                         + Object.prototype.toString.call(a)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("data-x,\"\",2,true,true,\"\",[object Object]".to_owned()),
+            "createAttribute builds a detached Attr node under the lowercased name (the \
+             probe-measured browser shape — the realm keeps plain objects, the D58/D91 \
+             posture; the browser's [object Attr] recorded)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_create_attribute_receives_a_non_string_or_an_empty_name() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let sources = [
+            "document.createAttribute(42);",
+            "document.createAttribute();",
+            "document.createAttribute('');",
+        ];
+        for source in sources {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+            assert!(
+                message(&error).contains("createAttribute"),
+                "{source} the failure names the binding, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_lower_case_the_created_attribute_name_ascii_only() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("document.createAttribute('foÖO').name")
+                .expect("valid source evaluates"),
+            ScriptValue::String("foÖo".to_owned()),
+            "the construction site lowercases ASCII-only (the D120 rule — the Ö rides)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_document_creation_family_this_insensitive() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var f = document.createAttribute; \
+                     f('zz').name"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("zz".to_owned()),
+            "the creator ignores its receiver (the createElement family posture — the \
+             browser's Illegal invocation recorded as a divergence)"
         );
     }
 
