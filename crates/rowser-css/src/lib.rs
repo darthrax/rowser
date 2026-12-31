@@ -6,8 +6,9 @@
 //! [`Stylesheet`] of qualified rules, a selector model (type/class/id/
 //! universal, descendant/child combinators, comma lists) with specificity,
 //! top-down matching over [`rowser_dom`] trees, cascade resolution
-//! (specificity, then source order), and [`stylesheet_from_document`]
-//! extracting `<style>` elements from a parsed DOM.
+//! (importance, then specificity, then source order — the `!important`
+//! flag lands at leg 79, D87), and [`stylesheet_from_document`] extracting
+//! `<style>` elements from a parsed DOM.
 //!
 //! Like [`rowser_dom::parse`], parsing is **infallible**: malformed input
 //! recovers deterministically (stray braces ignored, unterminated blocks

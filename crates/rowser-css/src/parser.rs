@@ -28,8 +28,13 @@ pub struct Rule {
 pub struct Declaration {
     /// The property name, ASCII-lowercased.
     pub name: String,
-    /// The raw value, trimmed; kept verbatim otherwise.
+    /// The raw value, trimmed; a trailing `!important` keyword is stripped
+    /// (leg 79, D87). Kept verbatim otherwise.
     pub value: String,
+    /// Whether the declaration carried the `!important` flag (leg 79,
+    /// D87). An important declaration wins over normal ones regardless of
+    /// specificity (the CSS Cascade ordering).
+    pub important: bool,
 }
 
 /// Parses CSS text into a [`Stylesheet`].
@@ -224,10 +229,42 @@ fn parse_declaration(segment: &str) -> Option<Declaration> {
     {
         return None;
     }
+    // Strip a trailing `!important` keyword (leg 79, D87). A value that is
+    // empty once the keyword is stripped (`color: !important`) carries no
+    // actual value, so the declaration is invalid.
+    let (value, important) = strip_important_keyword(value);
+    if value.is_empty() {
+        return None;
+    }
     Some(Declaration {
         name: name.to_ascii_lowercase(),
-        value: value.to_owned(),
+        value,
+        important,
     })
+}
+
+/// Strips a trailing `!important` keyword (case-insensitive) from a trimmed
+/// declaration value (leg 79, D87). Returns the remaining value
+/// (right-trimmed) and whether the keyword was present. The keyword is
+/// recognized only at the value's end — a quoted `!important` is value
+/// text (its closing quote is the last character), so it never matches.
+fn strip_important_keyword(value: &str) -> (String, bool) {
+    const KEYWORD: &str = "!important";
+    if value.len() < KEYWORD.len() {
+        return (value.to_owned(), false);
+    }
+    let cut = value.len() - KEYWORD.len();
+    // The keyword is ASCII, so a value ending in it cuts at a char
+    // boundary; a non-boundary cut means the tail is not the keyword.
+    if !value.is_char_boundary(cut) {
+        return (value.to_owned(), false);
+    }
+    let (head, tail) = value.split_at(cut);
+    if tail.eq_ignore_ascii_case(KEYWORD) {
+        (head.trim_end().to_owned(), true)
+    } else {
+        (value.to_owned(), false)
+    }
 }
 
 /// Skips an at-rule: `@keyword`, its prelude, then either a balanced
@@ -325,6 +362,16 @@ mod tests {
         Declaration {
             name: name.to_owned(),
             value: value.to_owned(),
+            important: false,
+        }
+    }
+
+    /// A declaration carrying the `!important` flag (leg 79, D87).
+    fn decl_imp(name: &str, value: &str) -> Declaration {
+        Declaration {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            important: true,
         }
     }
 
@@ -457,6 +504,61 @@ mod tests {
     fn should_parse_declaration_without_trailing_semicolon() {
         let sheet = parse("p { color: red }");
         assert_eq!(sheet.rules[0].declarations, vec![decl("color", "red")]);
+    }
+
+    // --- The `!important` flag (leg 79, D87) ---------------------------------
+
+    #[test]
+    fn should_detect_an_important_declaration() {
+        let sheet = parse("p { color: red !important }");
+        assert_eq!(
+            sheet.rules[0].declarations,
+            vec![decl_imp("color", "red")],
+            "the flag is detected and the value keeps its content, minus the keyword"
+        );
+    }
+
+    #[test]
+    fn should_detect_the_important_keyword_case_insensitively() {
+        for css in [
+            "p { color: red !IMPORTANT }",
+            "p { color: red !Important }",
+            "p { color: red !important }",
+            "p { color: red !important}",
+        ] {
+            let sheet = parse(css);
+            assert_eq!(
+                sheet.rules[0].declarations,
+                vec![decl_imp("color", "red")],
+                "{css}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_treat_a_declaration_without_the_keyword_as_normal() {
+        let sheet = parse("p { color: red }");
+        assert_eq!(sheet.rules[0].declarations, vec![decl("color", "red")]);
+        assert!(!sheet.rules[0].declarations[0].important);
+    }
+
+    #[test]
+    fn should_drop_a_declaration_that_carries_only_the_keyword() {
+        // `color: !important` has no value once the keyword is stripped —
+        // the declaration is invalid; a sibling still parses.
+        let sheet = parse("p { color: !important; margin: 0 }");
+        assert_eq!(sheet.rules[0].declarations, vec![decl("margin", "0")]);
+    }
+
+    #[test]
+    fn should_keep_an_important_keyword_inside_a_string_as_value_text() {
+        // The keyword is only the keyword at the value's end, outside a
+        // string; a quoted `!important` is value text.
+        let sheet = parse("p { content: \"foo !important\" }");
+        assert_eq!(
+            sheet.rules[0].declarations,
+            vec![decl("content", "\"foo !important\"")]
+        );
     }
 
     #[test]

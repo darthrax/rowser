@@ -3,9 +3,11 @@
 //!
 //! v0 cascade model: a rule applies to an element when any of its
 //! selectors matches; the rule's specificity is the maximum over its
-//! matching selectors. Rules are ordered by `(specificity, source index)`
-//! ascending (weakest → strongest); within that order the *last*
-//! declaration for a property wins.
+//! matching selectors. Declarations are ordered `(importance, specificity,
+//! source index)` ascending (weakest → strongest): a `!important`
+//! declaration outranks every normal one regardless of specificity (leg 79,
+//! D87), then higher specificity, then later source order; within that
+//! order the *last* declaration for a property wins.
 
 use rowser_dom::Element;
 
@@ -14,13 +16,22 @@ use crate::parser::{Declaration, Rule, Stylesheet};
 use crate::selector::Selector;
 
 /// Returns the declarations of every rule matching the element, in cascade
-/// order: specificity ascending, then source order (weakest → strongest).
+/// order (weakest → strongest): `!important` declarations sort after normal
+/// ones (leg 79, D87 — importance beats specificity), then specificity
+/// ascending, then source order (rule index, then position within the rule).
 #[must_use]
 pub fn matched_declarations<'a>(
     element: &Element,
     ancestors: &[&Element],
     stylesheet: &'a Stylesheet,
 ) -> Vec<&'a Declaration> {
+    // Two passes (leg 79, D87): order the matched rules by specificity then
+    // source order and flatten to declarations (the original cascade order,
+    // which keeps each rule's declarations in source order), then **stably**
+    // lift the `!important` declarations after the normal ones. The stable
+    // sort preserves the specificity/source order within each importance
+    // tier, so the final order is (importance, specificity, rule index,
+    // declaration position) without a per-declaration composite key.
     let mut matched: Vec<((u32, u32, u32), usize, &Rule)> = Vec::new();
     for (index, rule) in stylesheet.rules.iter().enumerate() {
         if let Some(specificity) = matched_specificity(rule, element, ancestors) {
@@ -28,10 +39,12 @@ pub fn matched_declarations<'a>(
         }
     }
     matched.sort_by_key(|(specificity, index, _)| (*specificity, *index));
-    matched
+    let mut declarations: Vec<&Declaration> = matched
         .into_iter()
         .flat_map(|(_, _, rule)| rule.declarations.iter())
-        .collect()
+        .collect();
+    declarations.sort_by_key(|declaration| declaration.important);
+    declarations
 }
 
 /// Resolves the cascade into one declaration per property: for each
@@ -49,7 +62,10 @@ pub fn resolved_declarations(
             .iter_mut()
             .position(|existing| existing.name == declaration.name)
         {
-            Some(position) => resolved[position].value = declaration.value.clone(),
+            Some(position) => {
+                resolved[position].value = declaration.value.clone();
+                resolved[position].important = declaration.important;
+            }
             None => resolved.push(declaration.clone()),
         }
     }
@@ -165,5 +181,51 @@ mod tests {
         let element = fixture();
         let ancestors: Vec<&Element> = Vec::new();
         assert!(matched_declarations(&element, &ancestors, &sheet).is_empty());
+    }
+
+    // --- The `!important` ordering (leg 79, D87) ------------------------------
+
+    #[test]
+    fn should_let_an_important_declaration_win_over_a_more_specific_normal_one() {
+        // .x (0,1,0) outranks p (0,0,1), but `red` is `!important` and
+        // `blue` is normal — importance beats specificity.
+        let sheet = parse("p { color: red !important } .x { color: blue }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let resolved = resolved_declarations(&element, &ancestors, &sheet);
+        assert_eq!(resolved_names(&resolved), vec![("color", "red")]);
+    }
+
+    #[test]
+    fn should_order_important_declarations_by_specificity() {
+        // Both `!important`; .x (0,1,0) outranks p (0,0,1) among them.
+        let sheet = parse("p { color: red !important } .x { color: blue !important }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let resolved = resolved_declarations(&element, &ancestors, &sheet);
+        assert_eq!(resolved_names(&resolved), vec![("color", "blue")]);
+    }
+
+    #[test]
+    fn should_let_the_later_important_declaration_win_on_a_specificity_tie() {
+        let sheet = parse("p { color: red !important } p { color: blue !important }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let resolved = resolved_declarations(&element, &ancestors, &sheet);
+        assert_eq!(resolved_names(&resolved), vec![("color", "blue")]);
+    }
+
+    #[test]
+    fn should_resolve_an_important_property_and_normal_ones_together() {
+        // The important `color` wins; the normal `margin` resolves on its
+        // own (property order = first appearance in cascade order).
+        let sheet = parse("p { margin: 0; color: red !important } .x { color: blue }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let resolved = resolved_declarations(&element, &ancestors, &sheet);
+        assert_eq!(
+            resolved_names(&resolved),
+            vec![("margin", "0"), ("color", "red")]
+        );
     }
 }
