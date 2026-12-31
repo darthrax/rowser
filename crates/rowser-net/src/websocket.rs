@@ -3,8 +3,9 @@
 //! The codec is **pure**: it transforms byte slices with no sockets, no
 //! clocks, and no connector — the same posture as the [`crate::http1`] wire
 //! codec and the D65 policy core. The handshake (the `Sec-WebSocket-Key` /
-//! `Sec-WebSocket-Accept` exchange over the HTTP/1.1 upgrade) and the live
-//! connection transport ride later legs on the D66/D67 seams.
+//! `Sec-WebSocket-Accept` exchange over the HTTP/1.1 upgrade) landed at leg
+//! 89 (D97 — [`crate::ws_handshake`]); the live connection transport rides
+//! later legs on the D66/D67 seams.
 
 /// A WebSocket frame opcode (RFC 6455 §5.2 §11.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

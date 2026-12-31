@@ -10,8 +10,10 @@
 //! HTTP/2/compression/reuse layer rides the same seam in a later leg. A
 //! fourth workstream joined at leg 88 (D96): the **WebSocket frame codec**
 //! ([`websocket`]) — the pure RFC 6455 §5.2 frame layer of the plan §1
-//! JS-APIs floor's WebSocket item; the handshake + live connection
-//! transport ride later legs on the D66/D67 seams.
+//! JS-APIs floor's WebSocket item — and at leg 89 (D97): the **WebSocket
+//! opening handshake** ([`ws_handshake`]) — the pure RFC 6455 §1.3 exchange
+//! layer; the live connection transport rides later legs on the D66/D67
+//! seams.
 //!
 //! # Crate layout
 //!
@@ -46,7 +48,12 @@
 //!   §5.2 frame layer of the plan §1 JS-APIs floor's WebSocket item:
 //!   [`decode_frame`]/[`encode_frame`] (the masked/unmasked frame codec),
 //!   [`build_close_payload`]/[`parse_close_payload`] (the close-status
-//!   surface). The handshake + live connection transport ride later legs.
+//!   surface).
+//! - [`ws_handshake`]: the WebSocket opening handshake (leg 89, D97) — the
+//!   RFC 6455 §1.3 exchange layer: [`ws_accept_key`] (the SHA-1+base64
+//!   accept proof), [`build_handshake_request`] (the client request over the
+//!   D66 wire model), [`validate_handshake_response`] (the 101 upgrade
+//!   validation). The live connection transport rides later legs.
 //!
 //! The transport landed at leg 58 (D66) as a **pure, offline core**: the
 //! v0 [`Connector`] is synchronous and connector-independent, so the codec,
@@ -62,8 +69,9 @@
 //! and the `Expires` parser covers the RFC 1123 subset. See
 //! docs/decisions.md D65 (policy core), D66 (transport),
 //! D67 (socket connector), D81 (cross-origin policy), D82 (CSP
-//! directive machinery), D85 (SameSite enforcement), and D96 (WebSocket
-//! frame codec) for the full recorded-refinement lists.
+//! directive machinery), D85 (SameSite enforcement), D96 (WebSocket
+//! frame codec), and D97 (WebSocket handshake) for the full
+//! recorded-refinement lists.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 3).
 
@@ -76,6 +84,7 @@ mod policy;
 mod socket;
 mod url;
 mod websocket;
+mod ws_handshake;
 
 pub use client::{Client, Connector};
 pub use cookies::{
@@ -93,4 +102,7 @@ pub use url::{Url, UrlError};
 pub use websocket::{
     WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame,
     parse_close_payload,
+};
+pub use ws_handshake::{
+    WsHandshakeError, build_handshake_request, validate_handshake_response, ws_accept_key,
 };
