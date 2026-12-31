@@ -1,7 +1,7 @@
 //! The fetch glue v0: the `fetch` global over a hidden fetch queue and the
 //! typed drain/settle seam the windowed tick bridges to `Client::fetch`
 //! (docs/decisions.md D75, leg 67; the XHR surface rides the same queue —
-//! D76, leg 68).
+//! D76, leg 68; the request headers ride the queue too — D89, leg 81).
 //!
 //! The seam's shape follows the D56/D57/D58 hidden-store discipline: `fetch`
 //! is a non-constructible global over a hidden fetch store (nextId/entries),
@@ -20,7 +20,10 @@
 
 use boa_engine::{
     Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    object::{FunctionObjectBuilder, ObjectInitializer, builtins::JsPromise},
+    object::{
+        FunctionObjectBuilder, ObjectInitializer,
+        builtins::{JsArray, JsPromise},
+    },
     property::{Attribute, PropertyKey},
 };
 
@@ -84,6 +87,12 @@ pub struct PendingFetch {
     /// The request body bytes (empty for the default; the v0 init admits
     /// string bodies only).
     pub body: Vec<u8>,
+    /// The request header pairs in registration order (leg 81, D89): the
+    /// init's `headers` — the record or array-of-pairs shape — or empty.
+    /// The drain rides them onto the wire request in order (the D81
+    /// simplicity gate reads them; the cross-origin `Origin` header joins
+    /// after the page's headers).
+    pub headers: Vec<(String, String)>,
 }
 
 /// The outcome of one fetch attempt (D75): the host settles each queued
@@ -134,6 +143,26 @@ impl JsEngine {
     /// assert_eq!(pending.len(), 1);
     /// assert_eq!(pending[0].url, "http://example.com/api");
     /// assert_eq!(pending[0].method, "GET");
+    /// assert!(pending[0].headers.is_empty());
+    /// ```
+    ///
+    /// The init's `headers` ride the queue (leg 81, D89):
+    ///
+    /// ```
+    /// use rowser_script::JsEngine;
+    ///
+    /// let mut engine = JsEngine::new().expect("the engine builds");
+    /// engine
+    ///     .evaluate(
+    ///         "fetch('http://example.com/api', \
+    ///          { headers: { 'X-Token': 'abc' } });",
+    ///     )
+    ///     .expect("valid source");
+    /// let pending = engine.pending_fetches().expect("the scan resolves");
+    /// assert_eq!(
+    ///     pending[0].headers,
+    ///     vec![("X-Token".to_owned(), "abc".to_owned())]
+    /// );
     /// ```
     pub fn pending_fetches(&mut self) -> Result<Vec<PendingFetch>, ScriptError> {
         let context = &mut self.context;
@@ -165,11 +194,18 @@ impl JsEngine {
             ) else {
                 continue;
             };
+            // The headers field (leg 81, D89): absent is the empty shape;
+            // a malformed value skips the entry (the D56 tamper class).
+            let Some(headers) = read_entry_header_pairs(&entry, context).map_err(seam_error)?
+            else {
+                continue;
+            };
             read.push(PendingFetch {
                 id,
                 url,
                 method,
                 body: body.into_bytes(),
+                headers,
             });
         }
         // Registration order: the store's keys are numeric strings, which
@@ -309,11 +345,14 @@ impl JsEngine {
 /// gate failure is a native `TypeError` (the browser shape).
 fn fetch_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let url = require_url_string(args.get_or_undefined(0).clone(), "fetch")?;
-    let (method, body) = read_init(args.get_or_undefined(1).clone(), context)?;
+    let (method, body, headers) = read_init(args.get_or_undefined(1).clone(), context)?;
 
     let (promise, resolvers) = JsPromise::new_pending(context);
     let store = fetch_store(context)?;
     let next_id = read_next_id(&store, context)?;
+    // The headers property rides the entry (leg 81, D89) — built before
+    // the initializer chain so the context borrows stay disjoint.
+    let headers_value = build_pair_array(&headers, context)?;
     let entry = ObjectInitializer::new(context)
         .property(
             JsString::from("url"),
@@ -330,6 +369,7 @@ fn fetch_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
             JsValue::from(JsString::from(body)),
             Attribute::all(),
         )
+        .property(JsString::from("headers"), headers_value, Attribute::all())
         .property(
             JsString::from("kind"),
             JsValue::from(JsString::from("fetch")),
@@ -403,14 +443,19 @@ pub(crate) fn require_url_string(value: JsValue, who: &str) -> JsResult<String> 
     Ok(url)
 }
 
-/// The init gate (D75 v0 subset): `undefined`/`null` default to
-/// (`GET`, empty body); an object reads `method` (a valid HTTP token
-/// string, default `GET`) and `body` (a string, default empty). Every
+/// The init dict's typed read shape (D75 + the D89 headers): the method
+/// token, the body string, and the header pairs in registration order.
+type InitShape = (String, String, Vec<(String, String)>);
+
+/// The init gate (D75 v0 subset + the D89 headers): `undefined`/`null`
+/// default to (`GET`, empty body, no headers); an object reads `method`
+/// (a valid HTTP token string, default `GET`), `body` (a string, default
+/// empty), and `headers` (the D89 pair shapes, default empty). Every
 /// other shape is a `TypeError` — including a method token carrying
 /// whitespace/CRLF (the request-injection class never rides the wire).
-fn read_init(value: JsValue, context: &mut Context) -> JsResult<(String, String)> {
+fn read_init(value: JsValue, context: &mut Context) -> JsResult<InitShape> {
     if value.is_undefined() || value.is_null() {
-        return Ok(("GET".to_owned(), String::new()));
+        return Ok(("GET".to_owned(), String::new(), Vec::new()));
     }
     let object = value
         .as_object()
@@ -437,7 +482,168 @@ fn read_init(value: JsValue, context: &mut Context) -> JsResult<(String, String)
             .unwrap_or_default(),
         _ => return Err(type_error("the fetch init body must be a string")),
     };
-    Ok((method, body))
+    let headers = match object.get(JsString::from("headers"), context)? {
+        headers if headers.is_undefined() || headers.is_null() => Vec::new(),
+        headers => read_header_pairs(headers, context)?,
+    };
+    Ok((method, body, headers))
+}
+
+/// The header-name gate (leg 81, D89): a non-empty RFC 9110 token — the
+/// same tchar class as the method gate (the http1 codec's
+/// `validate_header_name` shape; a name carrying separators or control
+/// characters never rides the wire).
+pub(crate) fn is_header_name(name: &str) -> bool {
+    is_method_token(name)
+}
+
+/// The header-value gate (leg 81, D89): no control characters other than
+/// tab (the http1 codec's `validate_header_value` shape — the CR/LF
+/// injection class never rides the wire). Non-ASCII rides as UTF-8 bytes.
+pub(crate) fn is_header_value(value: &str) -> bool {
+    !value.chars().any(|c| (c as u32) < 0x20 && c != '\t')
+}
+
+/// Checks one header pair against the D89 gates. `who` names the surface
+/// in the failure message (the `require_url_string` call-site posture).
+pub(crate) fn check_header_pair(name: &str, value: &str, who: &str) -> JsResult<()> {
+    if !is_header_name(name) {
+        return Err(type_error(format!("{who}: the header name is invalid")));
+    }
+    if !is_header_value(value) {
+        return Err(type_error(format!("{who}: the header value is invalid")));
+    }
+    Ok(())
+}
+
+/// The HeadersInit reader (leg 81, D89): the v0 subset — an array of
+/// two-string pairs or a record of string keys/values (the WHATWG
+/// `HeadersInit` shapes the common web rides; the `Headers` object form
+/// and array-of-records items are recorded refinements). Every pair
+/// passes the D89 gates at the realm boundary — the injection class
+/// never reaches the wire.
+pub(crate) fn read_header_pairs(
+    value: JsValue,
+    context: &mut Context,
+) -> JsResult<Vec<(String, String)>> {
+    let object = value.as_object().ok_or_else(|| {
+        type_error("the fetch init headers must be an object or an array of pairs")
+    })?;
+    // The array shape first (the WHATWG conversion order): an array of
+    // two-string pairs.
+    if let Ok(array) = JsArray::from_object(object.clone()) {
+        let mut pairs = Vec::new();
+        for (name, value) in read_pair_array(&array, context)? {
+            check_header_pair(&name, &value, "the fetch init headers")?;
+            pairs.push((name, value));
+        }
+        return Ok(pairs);
+    }
+    // The record shape: own keys (the snapshot attribute walk's shape —
+    // string keys, index keys as decimal, symbols skipped), string
+    // values only.
+    let mut pairs = Vec::new();
+    for key in object.own_property_keys(context)? {
+        let name = match key {
+            PropertyKey::String(text) => text.to_std_string_lossy(),
+            PropertyKey::Index(index) => index.get().to_string(),
+            PropertyKey::Symbol(_) => continue,
+        };
+        let value = object.get(JsString::from(name.as_str()), context)?;
+        if !value.is_string() {
+            return Err(type_error("the fetch init headers values must be strings"));
+        }
+        let value = value
+            .as_string()
+            .map(|text| text.to_std_string_lossy())
+            .unwrap_or_default();
+        check_header_pair(&name, &value, "the fetch init headers")?;
+        pairs.push((name, value));
+    }
+    Ok(pairs)
+}
+
+/// Builds the entry's `headers` property: a `JsArray` of two-string pair
+/// arrays (the shape [`read_entry_header_pairs`] scans back). Crate-visible:
+/// the XHR `send` (D89) builds its entry's headers through the same shape.
+pub(crate) fn build_pair_array(
+    pairs: &[(String, String)],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let array = JsArray::new(context)?;
+    for (name, value) in pairs {
+        let pair = JsArray::new(context)?;
+        pair.push(JsString::from(name.as_str()), context)?;
+        pair.push(JsString::from(value.as_str()), context)?;
+        array.push(JsObject::from(pair), context)?;
+    }
+    Ok(JsValue::from(JsObject::from(array)))
+}
+
+/// Reads one pair array (the `[name, value]` list shape) into typed
+/// pairs. Fail-closed on a malformed member (the D56 class — the lists
+/// are host-written). Crate-visible: the XHR `send` (D89) reads its
+/// instance's header list through it.
+pub(crate) fn read_pair_array(
+    array: &JsArray,
+    context: &mut Context,
+) -> JsResult<Vec<(String, String)>> {
+    let length = array.length(context)?;
+    let mut pairs = Vec::new();
+    for index in 0..length {
+        let item = array.at(index as i64, context)?;
+        let item_object = item
+            .as_object()
+            .ok_or_else(|| type_error("the header pair must be an array"))?;
+        let item_array = JsArray::from_object(item_object)
+            .map_err(|_| type_error("the header pair must be an array"))?;
+        if item_array.length(context)? != 2 {
+            return Err(type_error("the header pair must hold exactly two strings"));
+        }
+        let name = pair_string(&item_array, 0, context)?;
+        let value = pair_string(&item_array, 1, context)?;
+        pairs.push((name, value));
+    }
+    Ok(pairs)
+}
+
+/// One pair member as an owned string. Fail-closed on a non-string
+/// (the D56 class).
+fn pair_string(array: &JsArray, index: i64, context: &mut Context) -> JsResult<String> {
+    let value = array.at(index, context)?;
+    if !value.is_string() {
+        return Err(type_error("the header pair must hold exactly two strings"));
+    }
+    Ok(value
+        .as_string()
+        .map(|text| text.to_std_string_lossy())
+        .unwrap_or_default())
+}
+
+/// One entry's `headers` field (leg 81, D89): `Some(pairs)` when the field
+/// is absent (the empty shape) or well-formed; `None` skips the entry —
+/// the field is present but malformed (the D56 tamper class; the scan's
+/// skip posture extends to the new field).
+fn read_entry_header_pairs(
+    entry: &JsObject,
+    context: &mut Context,
+) -> JsResult<Option<Vec<(String, String)>>> {
+    let value = entry.get(JsString::from("headers"), context)?;
+    if value.is_undefined() {
+        return Ok(Some(Vec::new()));
+    }
+    let object = match value.as_object() {
+        Some(object) => object,
+        None => return Ok(None),
+    };
+    let array = match JsArray::from_object(object) {
+        Ok(array) => array,
+        Err(_) => return Ok(None),
+    };
+    match read_pair_array(&array, context) {
+        Ok(pairs) => Ok(Some(pairs)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The HTTP token gate (RFC 9110 `tchar`): a non-empty token of token
@@ -586,7 +792,7 @@ fn string_field(object: &JsObject, name: &str, context: &mut Context) -> JsResul
 #[cfg(test)]
 mod tests {
     use crate::engine::{JsEngine, ScriptError, ScriptValue};
-    use crate::fetch::{FetchOutcome, PendingFetch};
+    use crate::fetch::{FetchOutcome, PendingFetch, STORE_PROPERTY};
 
     /// The queued pending fetches as `(url, method, body)` triples — the
     /// test shape reads the seam's typed data, not the realm store.
@@ -964,6 +1170,151 @@ mod tests {
             engine.evaluate("window.__text").expect("valid source"),
             ScriptValue::String("h\u{FFFD}i".to_owned()),
             "the invalid byte replaces with U+FFFD"
+        );
+    }
+
+    // --- Request headers (leg 81, D89) ---------------------------------------
+
+    /// The pending fetches as `(url, headers)` pairs — the test shape for
+    /// the header seam (the `pending_triples` sibling).
+    fn pending_headers(engine: &mut JsEngine) -> Vec<(String, Vec<(String, String)>)> {
+        engine
+            .pending_fetches()
+            .expect("the scan resolves")
+            .into_iter()
+            .map(|fetch: PendingFetch| (fetch.url, fetch.headers))
+            .collect()
+    }
+
+    #[test]
+    fn should_carry_headers_from_the_init_record_shape() {
+        // The record shape (the common web's `headers: {...}` form): the
+        // pairs ride in key order.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api', { headers: { \
+                 'Content-Type': 'application/json', 'X-Token': 'abc' } });",
+            )
+            .expect("valid source");
+        assert_eq!(
+            pending_headers(&mut engine),
+            vec![(
+                "http://example.com/api".to_owned(),
+                vec![
+                    ("Content-Type".to_owned(), "application/json".to_owned()),
+                    ("X-Token".to_owned(), "abc".to_owned()),
+                ]
+            )],
+            "the record shape carries the pairs in key order"
+        );
+    }
+
+    #[test]
+    fn should_carry_headers_from_the_init_array_of_pairs_shape() {
+        // The sequence shape: an array of two-string pairs rides in list
+        // order (the WHATWG HeadersInit's second form).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api', { headers: [ \
+                 ['A', '1'], ['B', '2'] ] });",
+            )
+            .expect("valid source");
+        assert_eq!(
+            pending_headers(&mut engine),
+            vec![(
+                "http://example.com/api".to_owned(),
+                vec![
+                    ("A".to_owned(), "1".to_owned()),
+                    ("B".to_owned(), "2".to_owned()),
+                ]
+            )],
+            "the array shape carries the pairs in list order"
+        );
+    }
+
+    #[test]
+    fn should_carry_no_headers_when_the_init_omits_them() {
+        // The empty shape: a plain fetch and an init without headers both
+        // carry the empty header list.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/a'); \
+                 fetch('http://example.com/b', { method: 'POST' }); \
+                 fetch('http://example.com/c', { headers: null });",
+            )
+            .expect("valid source");
+        let pairs = pending_headers(&mut engine);
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[0].1, Vec::new(), "a plain fetch carries no headers");
+        assert_eq!(
+            pairs[1].1,
+            Vec::new(),
+            "an init without a headers field carries none"
+        );
+        assert_eq!(
+            pairs[2].1,
+            Vec::new(),
+            "a null headers field carries none (the browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_malformed_init_headers() {
+        // The gate class (the D56/D75 fail-closed posture): a non-object,
+        // a non-string member, a name outside the token class, and a value
+        // carrying control characters (the CR/LF injection class) all fail
+        // closed — nothing reaches the queue.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "fetch('http://example.com/', { headers: 42 });",
+            "fetch('http://example.com/', { headers: 'X' });",
+            "fetch('http://example.com/', { headers: { 'A': 42 } });",
+            "fetch('http://example.com/', { headers: { 'A B': '1' } });",
+            // The escape sequences keep the JS source on one line; the
+            // parsed value carries the CR/LF the gate rejects.
+            "fetch('http://example.com/', { headers: { 'A\\r\\nB': '1' } });",
+            "fetch('http://example.com/', { headers: { 'A': '1\\r\\nB: 2' } });",
+            "fetch('http://example.com/', { headers: [['A']] });",
+            "fetch('http://example.com/', { headers: ['A'] });",
+            "fetch('http://example.com/', { headers: [['A', '1', '2']] });",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the gated fetches queue nothing"
+        );
+    }
+
+    #[test]
+    fn should_skip_an_entry_whose_headers_field_is_tampered() {
+        // The D56 tamper class: the entry's headers field is host-written;
+        // a tampered value skips the entry rather than failing the drain.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "fetch('http://example.com/api'); \
+                 {STORE_PROPERTY}.entries['1'].headers = 'malformed';"
+            ))
+            .expect("valid source");
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the tampered entry is skipped"
         );
     }
 }

@@ -2377,15 +2377,16 @@ fn build_script_surface(
 
 /// Builds the net request for one queued fetch (leg 67, D75; leg 73, D81
 /// moved the URL parse to the policy pass — the caller hands the parsed
-/// URL in): the method token maps onto the net stack's method model, and
-/// the string body rides the request. The realm-side request carries no
-/// headers (the init dict admits method + body only — D75); the drain
-/// adds the `Origin` header for the cross-origin shape.
+/// URL in): the method token maps onto the net stack's method model, the
+/// string body rides the request, and the init's header pairs ride in
+/// registration order (leg 81, D89 — the D81 simplicity gate reads them;
+/// the drain adds the `Origin` header after the page's headers for the
+/// cross-origin shape).
 fn build_fetch_request(fetch: &PendingFetch, url: &Url) -> Request {
     Request {
         method: fetch_method(&fetch.method),
         url: url.clone(),
-        headers: Vec::new(),
+        headers: fetch.headers.clone(),
         body: fetch.body.clone(),
     }
 }
@@ -3569,7 +3570,7 @@ mod tests {
         let facts = recorded(&captured);
         let c_request = facts
             .iter()
-            .find(|(url, _, _, _, _, _)| url == "http://nav.test/c.html")
+            .find(|(url, _, _, _, _, _, _)| url == "http://nav.test/c.html")
             .expect("the c request was recorded");
         assert_eq!(
             c_request.1.as_deref(),
@@ -3653,7 +3654,7 @@ mod tests {
         let facts = recorded(&captured);
         let c_request = facts
             .iter()
-            .find(|(url, _, _, _, _, _)| url == "http://nav.test/c.html")
+            .find(|(url, _, _, _, _, _, _)| url == "http://nav.test/c.html")
             .expect("the c request was recorded");
         assert_eq!(
             c_request.1.as_deref(),
@@ -3682,7 +3683,7 @@ mod tests {
         let facts = recorded(&captured);
         let c_request = facts
             .iter()
-            .find(|(url, _, _, _, _, _)| url == "http://nav.test/c.html")
+            .find(|(url, _, _, _, _, _, _)| url == "http://nav.test/c.html")
             .expect("the c request was recorded");
         assert_eq!(
             c_request.1.as_deref(),
@@ -4343,6 +4344,128 @@ mod tests {
         assert_eq!(requests[0].2, "POST", "the method rides");
         assert_eq!(requests[0].3, b"q=1".to_vec(), "the body rides");
         assert_eq!(requests[0].5.as_deref(), Some("http://nav.test"));
+    }
+
+    #[test]
+    fn should_ride_page_headers_on_a_same_origin_fetch() {
+        // The D89 shape: the init's headers ride the wire request in
+        // registration order (same origin — no Origin header, no
+        // simplicity gate).
+        let (mock, captured) = NavMock::new(&[("http://nav.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/api', { headers: { \
+             'X-Token': 'abc', 'Accept': 'application/json' \
+             } }).then(function (r) { window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].6,
+            vec![
+                ("X-Token".to_owned(), "abc".to_owned()),
+                ("Accept".to_owned(), "application/json".to_owned()),
+            ],
+            "the page's headers ride in registration order"
+        );
+    }
+
+    #[test]
+    fn should_ride_xhr_headers_through_the_drain() {
+        // The D89 XHR shape: setRequestHeader accumulates between open
+        // and send; the pairs ride the queued request in call order.
+        let (mock, captured) = NavMock::new(&[("http://nav.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>var x = new XMLHttpRequest(); \
+             x.open('GET', 'http://nav.test/api'); \
+             x.setRequestHeader('X-Token', 'abc'); \
+             x.setRequestHeader('Accept', 'text/plain'); \
+             x.onload = function () { window.__status = x.status; }; \
+             x.send();</script></body>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].6,
+            vec![
+                ("X-Token".to_owned(), "abc".to_owned()),
+                ("Accept".to_owned(), "text/plain".to_owned()),
+            ],
+            "the accumulated pairs ride in call order"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_cross_origin_fetch_with_a_custom_header() {
+        // The D81 gate extends to the D89 headers: a non-safelisted header
+        // makes the cross-origin request non-simple — v0 has no preflight,
+        // so it fail-closes before the wire (the recorded refinement).
+        let (mock, captured) = NavMock::new(&[("http://api.test/api", "API-OK")]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/api', { headers: { \
+             'X-Custom': '1' } }).then(function () { \
+                 window.__resolved = 1; }, function (error) { \
+                 window.__rejected = error.message; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        let message = match realm_flag(&mut app, "__rejected") {
+            rowser_script::ScriptValue::String(message) => message,
+            other => panic!("the non-simple fetch must reject, got {other:?}"),
+        };
+        assert!(
+            message.contains("preflight"),
+            "the rejection names the preflight class: {message}"
+        );
+        let requests = recorded(&captured);
+        assert!(requests.is_empty(), "the non-simple request never rode");
+    }
+
+    #[test]
+    fn should_ride_a_cross_origin_post_with_a_safelisted_content_type() {
+        // The simple-request interaction: a safelisted Content-Type keeps
+        // the cross-origin POST simple — it rides with the Origin header
+        // (after the page's headers) and the matching ACAO admits it.
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://api.test/search",
+            headered_response("R", &[("Access-Control-Allow-Origin", "http://nav.test")]),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://api.test/search', { method: 'POST', \
+             body: 'q=1', headers: { 'Content-Type': 'text/plain' \
+             } }).then(function (r) { window.__status = r.status; });</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__status"),
+            rowser_script::ScriptValue::Number(200.0)
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].6,
+            vec![
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+                ("Origin".to_owned(), "http://nav.test".to_owned()),
+            ],
+            "the page's header rides first; the drain's Origin joins after"
+        );
     }
 
     #[test]
@@ -5359,9 +5482,11 @@ mod tests {
     // --- Link navigation (leg 60, D68) ---------------------------------------
 
     /// One recorded request's facts: `(url, Cookie header, method, body,
-    /// Content-Type header, Origin header)` — leg 63 (D71) extended the
-    /// D68 pair with the request shape the form-submission tests read;
-    /// leg 73 (D81) added the Origin header the cross-origin policy rides.
+    /// Content-Type header, Origin header, all header pairs)` — leg 63
+    /// (D71) extended the D68 pair with the request shape the
+    /// form-submission tests read; leg 73 (D81) added the Origin header
+    /// the cross-origin policy rides; leg 81 (D89) added the full header
+    /// list the request-header seam rides.
     type NavRequestFacts = (
         String,
         Option<String>,
@@ -5369,6 +5494,7 @@ mod tests {
         Vec<u8>,
         Option<String>,
         Option<String>,
+        Vec<(String, String)>,
     );
 
     /// The navigation mock's shared request recorder: request facts in
@@ -5428,10 +5554,19 @@ mod tests {
             let body = request.body.clone();
             let content_type = request.header("content-type").map(str::to_string);
             let origin = request.header("origin").map(str::to_string);
+            let headers = request.headers.clone();
             self.captured
                 .lock()
                 .expect("the recorder mutex is not poisoned")
-                .push((url.clone(), cookie, method, body, content_type, origin));
+                .push((
+                    url.clone(),
+                    cookie,
+                    method,
+                    body,
+                    content_type,
+                    origin,
+                    headers,
+                ));
             self.responses.get(&url).cloned().ok_or_else(|| {
                 rowser_net::NetError::Connector(format!("no canned response for {url}"))
             })

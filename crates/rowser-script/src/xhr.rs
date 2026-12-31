@@ -1,10 +1,11 @@
 //! XHR over the same fetch queue (docs/decisions.md D76, leg 68): the
-//! `XMLHttpRequest` realm surface — `open`/`send`/`readyState`/
-//! `onload`/`onerror` — riding the D75 fetch queue as-is.
+//! `XMLHttpRequest` realm surface — `open`/`send`/`setRequestHeader`/
+//! `readyState`/`onload`/`onerror` — riding the D75 fetch queue as-is
+//! (the request headers ride the queue too — D89, leg 81).
 //!
 //! The queue and drain machinery are generic: `send` queues a typed
-//! request (url/method/body) into the hidden fetch store beside the fetch
-//! entries (one id space, one registration order), the windowed tick's
+//! request (url/method/body/headers) into the hidden fetch store beside
+//! the fetch entries (one id space, one registration order), the windowed tick's
 //! drain step bridges it to the same net-stack client, and the settle
 //! dispatches on the entry's kind — a fetch entry resolves its promise
 //! (D75), an XHR entry settles the instance: `readyState` reaches DONE
@@ -21,14 +22,15 @@
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    object::{FunctionObjectBuilder, ObjectInitializer},
+    object::{FunctionObjectBuilder, ObjectInitializer, builtins::JsArray},
     property::Attribute,
 };
 
 use crate::dom::type_error;
 use crate::engine::ScriptError;
 use crate::fetch::{
-    FetchOutcome, fetch_entries, fetch_store, is_method_token, read_next_id, require_url_string,
+    FetchOutcome, build_pair_array, check_header_pair, fetch_entries, fetch_store, is_method_token,
+    read_next_id, read_pair_array, require_url_string,
 };
 
 /// The hidden marker property on an XHR instance — the receiver gate for
@@ -60,10 +62,12 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
     Ok(())
 }
 
-/// The `XMLHttpRequest` constructor (D76): builds the instance — the
-/// initial state (UNSENT, the empty result fields), the `open`/`send`
-/// methods as own properties (the v0 shape — no prototype layer, recorded),
-/// and the hidden receiver marker + request fields. The returned object
+/// The `XMLHttpRequest` constructor (D76 + the D89 header list): builds
+/// the instance — the initial state (UNSENT, the empty result fields),
+/// the `open`/`send`/`setRequestHeader` methods as own properties (the
+/// v0 shape — no prototype layer, recorded), and the hidden receiver
+/// marker + request fields (the D89 header list rides as a hidden
+/// property — the D56 hidden-state discipline). The returned object
 /// rides as the `new` result (the vendored engine's construct path takes
 /// the returned object as the instance). A call without `new` is the
 /// browser's `TypeError` shape.
@@ -81,6 +85,14 @@ fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
         .name("send")
         .length(1)
         .build();
+    let set_header = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(set_request_header_shim),
+    )
+    .name("setRequestHeader")
+    .length(2)
+    .build();
+    let headers = JsArray::new(context)?;
     let instance = ObjectInitializer::new(context)
         .property(
             JsString::from("readyState"),
@@ -105,6 +117,11 @@ fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
         )
         .property(JsString::from("open"), open, Attribute::all())
         .property(JsString::from("send"), send, Attribute::all())
+        .property(
+            JsString::from("setRequestHeader"),
+            set_header,
+            Attribute::all(),
+        )
         .property(JsString::from(XHR_MARKER), true, Attribute::all())
         .property(
             JsString::from("__method"),
@@ -114,6 +131,11 @@ fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
         .property(
             JsString::from("__url"),
             JsValue::from(JsString::from("")),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("__headers"),
+            JsObject::from(headers),
             Attribute::all(),
         )
         .property(JsString::from("__sent"), false, Attribute::all())
@@ -184,6 +206,15 @@ fn open_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     // The reopen clears the send() flag (the record does NOT abort an
     // in-flight entry — no AbortController, the D75 recorded class).
     instance.set(JsString::from("__sent"), false, true, context)?;
+    // The reopen clears the header list too (the D89 shape — the previous
+    // attempt's headers do not ride the new request).
+    let fresh_headers = JsArray::new(context)?;
+    instance.set(
+        JsString::from("__headers"),
+        JsObject::from(fresh_headers),
+        true,
+        context,
+    )?;
     Ok(JsValue::undefined())
 }
 
@@ -228,6 +259,11 @@ fn send_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     let method = instance
         .get(JsString::from("__method"), context)?
         .to_string(context)?;
+    // The header list rides the queued request (leg 81, D89): the pairs
+    // the instance accumulated between open and send, copied at send time
+    // (the browser shape — later list mutations cannot reach the queued
+    // request; the D89 gate shape already settled at setRequestHeader).
+    let headers = read_instance_headers(&instance, context)?;
     // Queue into the shared fetch store (the D75 queue, one id space):
     // the typed request beside the kind field and the instance reference
     // the settle fires over.
@@ -237,6 +273,9 @@ fn send_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     let incremented = id.checked_add(1).ok_or_else(|| {
         JsError::from_native(JsNativeError::typ().with_message("the fetch id space is exhausted"))
     })?;
+    // The headers property rides the entry (leg 81, D89) — built before
+    // the initializer chain so the context borrows stay disjoint.
+    let headers_value = build_pair_array(&headers, context)?;
     let entry = ObjectInitializer::new(context)
         .property(JsString::from("url"), JsValue::from(url), Attribute::all())
         .property(
@@ -249,6 +288,7 @@ fn send_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
             JsValue::from(JsString::from(body)),
             Attribute::all(),
         )
+        .property(JsString::from("headers"), headers_value, Attribute::all())
         .property(
             JsString::from("kind"),
             JsValue::from(JsString::from("xhr")),
@@ -340,6 +380,87 @@ fn fire_handler(context: &mut Context, instance: &JsObject, name: &str) -> JsRes
         )?;
     }
     Ok(())
+}
+
+/// The `xhr.setRequestHeader(name, value)` method (leg 81, D89): gates
+/// the state (the instance must be OPENED and not already sent — the
+/// `InvalidStateError` shape, a plain realm `Error` in v0, the D76
+/// send-gate posture), the name (a string passing the D89 token gate),
+/// and the value (a string passing the D89 control-character gate), then
+/// appends the pair to the instance's header list. Duplicate names ride
+/// as separate pairs in v0 — the browser's comma-combining is a recorded
+/// refinement. Fail-closed: every gate failure is a native `TypeError`
+/// (the state gate is the realm `Error` shape).
+fn set_request_header_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let instance = require_xhr_instance(this, context, "XMLHttpRequest.setRequestHeader")?;
+    let ready_state = instance
+        .get(JsString::from("readyState"), context)?
+        .to_number(context)?;
+    let is_opened = ready_state == f64::from(READY_STATE_OPENED);
+    let send_flag_set = instance
+        .get(JsString::from("__sent"), context)?
+        .as_boolean()
+        == Some(true);
+    if !is_opened || send_flag_set {
+        return Err(invalid_state_error(
+            "the XMLHttpRequest cannot set a request header now — it must be opened and not already sent",
+        ));
+    }
+    let name = match args.get_or_undefined(0).clone() {
+        name if name.is_string() => name
+            .as_string()
+            .map(|text| text.to_std_string_lossy())
+            .unwrap_or_default(),
+        _ => {
+            return Err(type_error(
+                "XMLHttpRequest.setRequestHeader: the name must be a string",
+            ));
+        }
+    };
+    let value = match args.get_or_undefined(1).clone() {
+        value if value.is_string() => value
+            .as_string()
+            .map(|text| text.to_std_string_lossy())
+            .unwrap_or_default(),
+        _ => {
+            return Err(type_error(
+                "XMLHttpRequest.setRequestHeader: the value must be a string",
+            ));
+        }
+    };
+    check_header_pair(&name, &value, "XMLHttpRequest.setRequestHeader")?;
+    // Append the pair to the instance's header list (the hidden array of
+    // pair arrays — the D56 hidden-state discipline).
+    let list = header_list_of(&instance, context)?;
+    let pair = JsArray::new(context)?;
+    pair.push(JsValue::from(JsString::from(name)), context)?;
+    pair.push(JsValue::from(JsString::from(value)), context)?;
+    list.push(JsObject::from(pair), context)?;
+    Ok(JsValue::undefined())
+}
+
+/// The instance's hidden header list as a [`JsArray`]. Fail-closed on a
+/// malformed list (the D56 tamper class).
+fn header_list_of(instance: &JsObject, context: &mut Context) -> JsResult<JsArray> {
+    let value = instance.get(JsString::from("__headers"), context)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| type_error("the XMLHttpRequest header list is malformed"))?;
+    JsArray::from_object(object)
+        .map_err(|_| type_error("the XMLHttpRequest header list is malformed"))
+}
+
+/// The instance's accumulated header pairs (leg 81, D89) — the `send`
+/// ride shape. Fail-closed on a malformed list (the D56 class).
+fn read_instance_headers(
+    instance: &JsObject,
+    context: &mut Context,
+) -> JsResult<Vec<(String, String)>> {
+    read_pair_array(&header_list_of(instance, context)?, context)
 }
 
 /// The receiver gate: `this` must carry the hidden instance marker (a
@@ -781,6 +902,150 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].method, "POST");
         assert_eq!(pending[0].body, b"q=2".to_vec());
+    }
+
+    // --- Request headers (leg 81, D89) ---------------------------------------
+
+    #[test]
+    fn should_accumulate_and_ride_set_request_headers() {
+        // The header list accumulates between open and send and rides the
+        // queued request in call order (the D75 queue shape's extension).
+        // Duplicate names ride as separate pairs in v0 — the browser's
+        // comma-combining is a recorded refinement.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/api'); \
+                 x.setRequestHeader('X-Token', 'abc'); \
+                 x.setRequestHeader('Accept', 'text/plain'); \
+                 x.setRequestHeader('Accept', 'application/json'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].headers,
+            vec![
+                ("X-Token".to_owned(), "abc".to_owned()),
+                ("Accept".to_owned(), "text/plain".to_owned()),
+                ("Accept".to_owned(), "application/json".to_owned()),
+            ],
+            "the pairs ride in call order; duplicates stay separate (v0)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_set_request_headers_runs_outside_the_opened_state() {
+        // The state gate (the InvalidStateError shape — a plain realm
+        // Error in v0, the D76 send-gate posture): before open and after
+        // send the header list is closed.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.setRequestHeader('A', '1');",
+            )
+            .expect_err("setRequestHeader before open fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate(
+                "var y = new XMLHttpRequest(); \
+                 y.open('GET', 'http://example.com/a'); \
+                 y.send(); \
+                 y.setRequestHeader('A', '1');",
+            )
+            .expect_err("setRequestHeader after send fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(
+            pending.len(),
+            1,
+            "only y's send queued (the gated header calls queue nothing)"
+        );
+    }
+
+    #[test]
+    fn should_reset_the_headers_when_open_runs_again() {
+        // The reopen posture (the D76 send-flag reset's sibling): open()
+        // clears the header list — the previous attempt's headers do not
+        // ride the new request.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/a'); \
+                 x.setRequestHeader('A', '1'); \
+                 x.open('GET', 'http://example.com/b'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].headers,
+            Vec::new(),
+            "the reopen cleared the header list"
+        );
+        assert_eq!(pending[0].url, "http://example.com/b");
+    }
+
+    #[test]
+    fn should_fail_closed_on_malformed_set_request_header() {
+        // The gate class (the D89 shape — the fetch init's gates' sibling):
+        // a non-string, a name outside the token class, and a value
+        // carrying control characters all fail closed; the queue stays empty.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "var x = new XMLHttpRequest(); x.open('GET', 'http://example.com/'); x.setRequestHeader(42, '1');",
+            "var x = new XMLHttpRequest(); x.open('GET', 'http://example.com/'); x.setRequestHeader('A', 42);",
+            "var x = new XMLHttpRequest(); x.open('GET', 'http://example.com/'); x.setRequestHeader('A B', '1');",
+            // The escape sequences keep the JS source on one line; the
+            // parsed value carries the CR/LF the gate rejects.
+            "var x = new XMLHttpRequest(); x.open('GET', 'http://example.com/'); x.setRequestHeader('A\\r\\nB', '1');",
+            "var x = new XMLHttpRequest(); x.open('GET', 'http://example.com/'); x.setRequestHeader('A', '1\\r\\nB: 2');",
+            "var x = new XMLHttpRequest(); x.open('GET', 'http://example.com/'); x.setRequestHeader('', '1');",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+        assert!(
+            engine
+                .pending_fetches()
+                .expect("the scan resolves")
+                .is_empty(),
+            "the gated header calls queue nothing"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_set_request_headers_is_called_on_a_foreign_object() {
+        // The D76 receiver gate extends to the new method.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/a'); \
+                 var set = x.setRequestHeader; \
+                 set.call({}, 'A', '1');",
+            )
+            .expect_err("setRequestHeader on a foreign object fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
     }
 
     #[test]
