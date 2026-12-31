@@ -16,9 +16,11 @@
 //! - [`cookies`]: the cookie policy — `Set-Cookie` parsing and the jar
 //!   (RFC 6265-inspired subset): domain/path matching, expiry, the secure
 //!   policy, `Cookie`-header serialization, the SameSite site gate
-//!   (leg 77, D85 — [`RequestSite`] + [`same_site`]), and the profile-file
-//!   persistence (leg 72, D80 — persistent cookies ride the file across
-//!   restarts; session cookies stay memory-only).
+//!   (leg 77, D85 — [`RequestSite`] + [`same_site`]), the request-host
+//!   Domain suffix rule on both storage paths (leg 78, D86 —
+//!   [`CookieJar::insert_from_response`] + [`CookieJar::insert_script`]),
+//!   and the profile-file persistence (leg 72, D80 — persistent cookies
+//!   ride the file across restarts; session cookies stay memory-only).
 //! - [`message`]: the HTTP message model — methods, requests, responses,
 //!   and the net error taxonomy.
 //! - [`http1`]: the HTTP/1.1 wire codec — request serialization,

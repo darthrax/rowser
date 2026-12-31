@@ -90,8 +90,10 @@ impl Client {
     ///   [`NetError::TooManyRedirects`].
     /// - Cookies are attached from the jar **before every hop** (a cookie
     ///   set on hop one rides hop two) and `Set-Cookie` headers are stored
-    ///   on every response; malformed `Set-Cookie` headers are ignored
-    ///   (the browser shape).
+    ///   on every response; malformed `Set-Cookie` headers are ignored and
+    ///   cookies whose `Domain` does not suffix-match the request host are
+    ///   ignored too (the browser shape — leg 78, D86; the jar's
+    ///   [`CookieJar::insert_from_response`] carries the rule).
     /// - Hop-specific headers ([`REDIRECT_DROP_HEADERS`]) do not ride the
     ///   next hop.
     ///
@@ -160,8 +162,9 @@ impl Client {
             let raw = self.connector.exchange(&current)?;
             let (head, consumed) = parse_response_head(&raw)?;
             let body = frame_body(&head, &raw[consumed..])?;
-            // Store the response's cookies (malformed headers are ignored —
-            // the browser shape).
+            // Store the response's cookies (malformed headers are ignored
+            // and Domain-mismatched writes never land — the browser shape;
+            // the jar's rule-carrying insert rides — leg 78, D86).
             for value in head
                 .headers
                 .iter()
@@ -169,7 +172,8 @@ impl Client {
                 .map(|(_, value)| value.clone())
             {
                 if let Ok(cookie) = parse_set_cookie(&value, now_ms) {
-                    self.jar.insert(current.url.host.as_str(), cookie);
+                    self.jar
+                        .insert_from_response(current.url.host.as_str(), cookie);
                 }
             }
             let response = Response {
@@ -648,6 +652,62 @@ mod tests {
                 .header(&url("http://example.com/"), 0)
                 .as_deref(),
             Some("a=1")
+        );
+    }
+
+    // --- HTTP-path Domain validation (leg 78, D86) --------------------------
+    //
+    // The client's response-storage path rides the jar's rule-carrying
+    // insert: a `Set-Cookie` whose `Domain` does not suffix-match the
+    // request host never lands (the browser ignore shape — the same
+    // rule the script-write path carries since D84).
+
+    #[test]
+    fn should_not_store_a_set_cookie_whose_domain_does_not_suffix_match_the_request_host() {
+        let (_connector, mut client) = client_with(vec![response_bytes(
+            200,
+            &[
+                ("Content-Length", "0"),
+                ("Set-Cookie", "sid=1; Domain=other.test"),
+            ],
+            b"",
+        )]);
+        let request = Request::get(url("http://example.test/"));
+        client.fetch(&request, 0).unwrap();
+        assert_eq!(
+            client.jar().header(&url("http://other.test/"), 0),
+            None,
+            "the unrelated origin carries no cookie — the write never landed"
+        );
+        assert_eq!(
+            client.jar().header(&url("http://example.test/"), 0),
+            None,
+            "the setting host carries nothing either"
+        );
+    }
+
+    #[test]
+    fn should_store_a_set_cookie_whose_domain_suffix_matches_and_ride_the_next_request() {
+        let (connector, mut client) = client_with(vec![
+            response_bytes(
+                200,
+                &[
+                    ("Content-Length", "0"),
+                    ("Set-Cookie", "sid=1; Domain=example.test"),
+                ],
+                b"",
+            ),
+            ok_html(b"ok"),
+        ]);
+        let request = Request::get(url("http://www.example.test/"));
+        client.fetch(&request, 0).unwrap();
+        let request = Request::get(url("http://example.test/"));
+        client.fetch(&request, 0).unwrap();
+        let captured = connector.requests();
+        assert_eq!(
+            captured[1].header("cookie"),
+            Some("sid=1"),
+            "the suffix-matching domain cookie rides the next request"
         );
     }
 }

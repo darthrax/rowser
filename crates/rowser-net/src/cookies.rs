@@ -309,6 +309,28 @@ fn is_ip_like_host(host: &str) -> bool {
     host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
+/// Does the cookie's `Domain` attribute suffix-match the setting host?
+/// (leg 78, D86 — the single source of the request-host suffix rule,
+/// shared by the script-write and HTTP-path storage paths.)
+///
+/// The rule (the D84 shape): the hosts are equal, or the setting host is
+/// a **dot-boundary suffix** of the domain (`www.example.test` matches
+/// `example.test`; `evil-example.test` does not — the dash is not a dot
+/// boundary). IP-like hosts exact-match only (the D65 [`is_ip_like_host`]
+/// heuristic — a dotted-decimal quad would suffix-misfire; the guard
+/// extends the D84 script-write rule to the same posture). Comparison is
+/// ASCII case-folded (the parse normalizes hosts; the fold is
+/// defensive).
+///
+/// [`is_ip_like_host`]: is_ip_like_host
+fn domain_suffix_matches(host: &str, domain: &str) -> bool {
+    let (host, domain) = (host.to_ascii_lowercase(), domain.to_ascii_lowercase());
+    if is_ip_like_host(&host) {
+        return host == domain;
+    }
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
 /// Do `a` and `b` share a site (leg 77, D85 — the v0 host suffix rule)?
 ///
 /// The v0 site rule: the hosts are equal, or one is a **dot-boundary
@@ -448,6 +470,14 @@ impl CookieJar {
     /// attribute is host-only: it binds to `origin_host` and matches that
     /// host exactly. An existing cookie with the same (domain, path, name)
     /// is replaced, keeping its creation order (RFC 6265 §5.3).
+    ///
+    /// The generic store — callers carrying a validation rule ride the
+    /// wrappers instead: [`CookieJar::insert_from_response`] (the HTTP
+    /// path, leg 78/D86) and [`CookieJar::insert_script`] (the script
+    /// path, leg 76/D84).
+    ///
+    /// [`CookieJar::insert_from_response`]: CookieJar::insert_from_response
+    /// [`CookieJar::insert_script`]: CookieJar::insert_script
     pub fn insert(&mut self, origin_host: &str, cookie: Cookie) {
         self.revision += 1;
         let (domain, host_only, effective_path) = slot_key(&cookie, origin_host);
@@ -480,20 +510,20 @@ impl CookieJar {
     /// whose `Domain` attribute does not suffix-match the setting host is
     /// ignored (returns `false` — script cannot inject cookies into an
     /// unrelated origin; the RFC 6265bis request-host suffix rule, the v0
-    /// subset: equality or a dot-boundary parent suffix). A write that
-    /// lands replaces or appends exactly like `insert` (the revision
-    /// bumps — the D80 save gate sees it).
+    /// subset: equality or a dot-boundary parent suffix — the rule is the
+    /// shared [`domain_suffix_matches`] helper, since leg 78/D86 the same
+    /// source the HTTP-path storage path rides). A write that lands
+    /// replaces or appends exactly like `insert` (the revision bumps —
+    /// the D80 save gate sees it).
+    ///
+    /// [`domain_suffix_matches`]: domain_suffix_matches
     pub fn insert_script(&mut self, origin_host: &str, cookie: Cookie) -> bool {
         let mut cookie = cookie;
         cookie.http_only = false;
-        if let Some(domain) = &cookie.domain {
-            let origin_host = origin_host.to_ascii_lowercase();
-            let domain = domain.to_ascii_lowercase();
-            let suffix_matches =
-                origin_host == domain || origin_host.ends_with(&format!(".{domain}"));
-            if !suffix_matches {
-                return false;
-            }
+        if let Some(domain) = &cookie.domain
+            && !domain_suffix_matches(origin_host, domain)
+        {
+            return false;
         }
         let (domain, host_only, effective_path) = slot_key(&cookie, origin_host);
         let blocked = self.entries.iter().any(|entry| {
@@ -504,6 +534,29 @@ impl CookieJar {
                 && entry.cookie.http_only
         });
         if blocked {
+            return false;
+        }
+        self.insert(origin_host, cookie);
+        true
+    }
+
+    /// Stores a cookie from a response received from `origin_host` (leg
+    /// 78, D86): the rule-carrying variant of [`CookieJar::insert`] for
+    /// the HTTP path — a cookie whose `Domain` attribute does not
+    /// suffix-match the request host is ignored (returns `false` — the
+    /// cookie never lands; the RFC 6265bis §4.1.2.3 rejection shape, the
+    /// v0 subset: the same rule the script-write path carries since D84,
+    /// shared through [`domain_suffix_matches`]). A cookie without a
+    /// `Domain` attribute is host-only for the request host. A write that
+    /// lands replaces or appends exactly like `insert` (the revision
+    /// bumps — the D80 save gate sees it); an ignored write does not bump
+    /// it.
+    ///
+    /// [`domain_suffix_matches`]: domain_suffix_matches
+    pub fn insert_from_response(&mut self, origin_host: &str, cookie: Cookie) -> bool {
+        if let Some(domain) = &cookie.domain
+            && !domain_suffix_matches(origin_host, domain)
+        {
             return false;
         }
         self.insert(origin_host, cookie);
@@ -1711,5 +1764,142 @@ mod tests {
             &site(Some("example.test"), false, true),
         );
         assert_eq!(header.as_deref(), Some("blocked=1; lax=1; free=1"));
+    }
+
+    // --- HTTP-path Domain validation (leg 78, D86) --------------------------
+    //
+    // The response-storage path of the cookie jar carries the same
+    // request-host suffix rule the script-write path has carried since
+    // D84: a `Set-Cookie` whose `Domain` attribute does not suffix-match
+    // the request host is ignored (the browser shape — the cookie never
+    // lands), closing the recorded HTTP-path gap D84/D85 left standing.
+    // The rule is the single source — `insert_script` and
+    // `insert_from_response` share `domain_suffix_matches` (the D65
+    // IP-like heuristic guards both).
+
+    #[test]
+    fn should_store_a_response_cookie_without_a_domain_attribute_as_host_only() {
+        let mut jar = CookieJar::new();
+        assert!(
+            jar.insert_from_response("example.test", cookie("sid=1")),
+            "the attribute-less cookie lands host-only"
+        );
+        assert_eq!(
+            jar.header(&url("http://example.test/"), NOW_MS).as_deref(),
+            Some("sid=1"),
+            "the setting host carries it"
+        );
+        assert_eq!(
+            jar.header(&url("http://www.example.test/"), NOW_MS),
+            None,
+            "a host-only cookie never spans the subdomain"
+        );
+    }
+
+    #[test]
+    fn should_store_a_response_cookie_whose_domain_suffix_matches_the_request_host() {
+        let mut jar = CookieJar::new();
+        assert!(
+            jar.insert_from_response("www.example.test", cookie("sid=1; Domain=example.test")),
+            "the suffix-matching domain cookie lands"
+        );
+        assert_eq!(
+            jar.header(&url("http://example.test/"), NOW_MS).as_deref(),
+            Some("sid=1"),
+            "the domain cookie rides the parent host"
+        );
+        assert_eq!(
+            jar.header(&url("http://sub.example.test/"), NOW_MS)
+                .as_deref(),
+            Some("sid=1"),
+            "and the subdomain (the domain cookie spans)"
+        );
+    }
+
+    #[test]
+    fn should_store_a_response_cookie_whose_domain_equals_the_request_host() {
+        let mut jar = CookieJar::new();
+        assert!(
+            jar.insert_from_response("example.test", cookie("sid=1; Domain=example.test")),
+            "the equality shape lands (the D84 v0 subset)"
+        );
+        assert_eq!(
+            jar.header(&url("http://example.test/"), NOW_MS).as_deref(),
+            Some("sid=1")
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_response_cookie_whose_domain_does_not_suffix_match_the_request_host() {
+        let mut jar = CookieJar::new();
+        assert!(
+            !jar.insert_from_response("example.test", cookie("sid=1; Domain=other.test")),
+            "the unrelated-domain cookie is ignored"
+        );
+        assert_eq!(
+            jar.header(&url("http://other.test/"), NOW_MS),
+            None,
+            "the unrelated origin carries no cookie"
+        );
+        assert_eq!(
+            jar.header(&url("http://example.test/"), NOW_MS),
+            None,
+            "the setting host carries nothing either — the cookie never landed"
+        );
+        assert_eq!(
+            jar.revision(),
+            0,
+            "an ignored write does not bump the revision"
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_response_cookie_whose_domain_is_a_dash_boundary_impostor() {
+        // The boundary rule's whole point: `evil-example.test` is not a
+        // dot-boundary suffix of `example.test` (the D84 shape rides the
+        // HTTP path now).
+        let mut jar = CookieJar::new();
+        assert!(
+            !jar.insert_from_response("example.test", cookie("sid=1; Domain=evil-example.test")),
+            "the dash-boundary impostor is ignored"
+        );
+        assert_eq!(jar.revision(), 0);
+    }
+
+    #[test]
+    fn should_exact_match_ip_like_request_hosts() {
+        // The D65 IP-like heuristic: a dotted-decimal quad never rides the
+        // suffix rule (`2.3.4` would suffix-match `1.2.3.4`), but the
+        // equality shape lands.
+        let mut jar = CookieJar::new();
+        assert!(
+            !jar.insert_from_response("1.2.3.4", cookie("sid=1; Domain=2.3.4")),
+            "the quad misfire is blocked"
+        );
+        assert!(
+            jar.insert_from_response("1.2.3.4", cookie("sid=1; Domain=1.2.3.4")),
+            "the equality shape lands on the IP host"
+        );
+        assert_eq!(
+            jar.header(&url("http://1.2.3.4/"), NOW_MS).as_deref(),
+            Some("sid=1")
+        );
+    }
+
+    #[test]
+    fn should_not_let_a_script_write_a_domain_suffix_across_an_ip_like_origin() {
+        // The consistency refinement (leg 78): the shared suffix helper
+        // carries the IP-like guard, so the script-write path guards the
+        // same shape (the pre-guard `insert_script` would have stored the
+        // `2.3.4` suffix across the `1.2.3.4` origin).
+        let mut jar = CookieJar::new();
+        assert!(
+            !jar.insert_script("1.2.3.4", cookie("sid=1; Domain=2.3.4")),
+            "the script write fail-closes on the IP-like origin"
+        );
+        assert!(
+            jar.insert_script("1.2.3.4", cookie("sid=1")),
+            "the attribute-less script write still lands host-only"
+        );
     }
 }
