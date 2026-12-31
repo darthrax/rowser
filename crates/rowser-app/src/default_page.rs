@@ -24,7 +24,7 @@ pub(crate) const HTML: &str = r#"<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>rowse start</title>
+<title>rowser start</title>
 <style>
   body { margin: 0 }
   .site-header { background: #1a237e; color: #ffffff; padding: 16px 20px }

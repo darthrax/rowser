@@ -9,7 +9,7 @@
 //! the instance (the D56 hidden-state discipline — a marker + the id + the
 //! close-queued flag) and records the open request in the store's entries
 //! table; `send`/`close` enqueue typed commands; the host drains the
-//! queues, rides the D99 [`LiveWebSocket`](rowseur_net::LiveWebSocket)
+//! queues, rides the D99 [`LiveWebSocket`](rowser_net::LiveWebSocket)
 //! session, and delivers the lifecycle back through the seam methods
 //! (readyState transitions + the `onopen`/`onmessage`/`onclose`/`onerror`
 //! handler fires — the D76 `fire_handler` posture: the instance as `this`,
