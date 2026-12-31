@@ -5,11 +5,12 @@
 //! the tag's default `display` (a small v0 block/inline table — no UA
 //! stylesheet), then the v0 inherited properties from the parent's computed
 //! style (color, font size/weight/family), then the element's cascade-
-//! resolved declarations ([`rowser_css::resolved_declarations`], D33) via
+//! resolved declarations — the sheet's plus the `style` attribute's inline
+//! declaration list (leg 80, D88) — via
 //! [`BoxStyle::apply`]. Values are typed here (see [`crate::values`]);
 //! unsupported declarations drop leniently.
 
-use rowser_css::{Stylesheet, resolved_declarations};
+use rowser_css::{Stylesheet, parse_declaration_list, resolved_declarations_with_inline};
 use rowser_dom::Element;
 use rowser_render::Color;
 
@@ -358,7 +359,10 @@ pub fn default_display(tag: &str) -> Display {
 
 /// Computes one element's style: initial values + tag-default display +
 /// v0 inherited properties from `parent` + cascade-resolved declarations
-/// (D33/D34).
+/// (D33/D34). The element's `style` attribute joins the cascade as the
+/// inline tier (leg 80, D88): its declarations outrank every author normal
+/// declaration and lose to every author important one; inline `!important`
+/// wins over both.
 #[must_use]
 pub fn compute_style(
     element: &Element,
@@ -376,7 +380,13 @@ pub fn compute_style(
         font_family: parent.font_family.clone(),
         ..BoxStyle::default()
     };
-    for declaration in resolved_declarations(element, ancestors, sheet) {
+    // The `style` attribute's declaration list (leg 80, D88); absent or
+    // empty, the cascade is sheet-only.
+    let inline = match element.attribute("style") {
+        Some(value) => parse_declaration_list(value),
+        None => Vec::new(),
+    };
+    for declaration in resolved_declarations_with_inline(element, ancestors, sheet, &inline) {
         style.apply(&declaration.name, &declaration.value, parent);
     }
     style
@@ -786,5 +796,76 @@ mod tests {
         };
         let style = compute_style(&element, &ancestors, &sheet, &parent);
         assert_eq!(style.color, Color::new(255, 0, 0, 255));
+    }
+
+    // --- The inline `style` attribute (leg 80, D88) --------------------------
+
+    /// An element carrying a `style` attribute (the parser lowercases the
+    /// name; hand-built elements use the lowercase form).
+    fn element_with_style(name: &str, style: &str) -> Element {
+        Element {
+            name: name.to_owned(),
+            id: 0,
+            attributes: vec![rowser_dom::Attribute {
+                name: "style".to_owned(),
+                value: style.to_owned(),
+            }],
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn should_apply_an_inline_style_attribute_with_an_empty_sheet() {
+        let sheet = rowser_css::parse("");
+        let element = element_with_style("p", "color: red; margin: 2px");
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.color, Color::new(255, 0, 0, 255));
+        assert_eq!(style.margin, Sides::all(Length::Px(2.0)));
+    }
+
+    #[test]
+    fn should_let_an_inline_style_beat_a_sheet_rule() {
+        let sheet = rowser_css::parse("p { color: blue }");
+        let element = element_with_style("p", "color: red");
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.color, Color::new(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn should_let_a_sheet_important_rule_beat_an_inline_style() {
+        let sheet = rowser_css::parse("p { color: blue !important }");
+        let element = element_with_style("p", "color: red");
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.color, Color::new(0, 0, 255, 255));
+    }
+
+    #[test]
+    fn should_let_an_inline_important_style_beat_a_sheet_important_rule() {
+        let sheet = rowser_css::parse("p { color: blue !important }");
+        let element = element_with_style("p", "color: red !important");
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.color, Color::new(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn should_drop_invalid_inline_declarations_leniently() {
+        let sheet = rowser_css::parse("");
+        let element = element_with_style("p", "garbage; color: red");
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.color, Color::new(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn should_keep_sheet_only_resolution_without_a_style_attribute() {
+        let sheet = rowser_css::parse("p { color: blue }");
+        let element = element("p", None);
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.color, Color::new(0, 0, 255, 255));
     }
 }

@@ -7,7 +7,9 @@
 //! source index)` ascending (weakest → strongest): a `!important`
 //! declaration outranks every normal one regardless of specificity (leg 79,
 //! D87), then higher specificity, then later source order; within that
-//! order the *last* declaration for a property wins.
+//! order the *last* declaration for a property wins. The inline `style`
+//! attribute declarations join as their own tier between the author normal
+//! and author important tiers (leg 80, D88 — [`resolved_declarations_with_inline`]).
 
 use rowser_dom::Element;
 
@@ -56,8 +58,44 @@ pub fn resolved_declarations(
     ancestors: &[&Element],
     stylesheet: &Stylesheet,
 ) -> Vec<Declaration> {
+    resolved_declarations_with_inline(element, ancestors, stylesheet, &[])
+}
+
+/// Resolves the cascade including the element's inline `style` attribute
+/// declarations (leg 80, D88). The merged order (weakest → strongest) is
+/// sheet normal, inline normal, sheet important, inline important: an
+/// inline normal declaration outranks every author normal one regardless
+/// of specificity, an author `!important` declaration outranks an inline
+/// normal one, and an inline `!important` declaration outranks an author
+/// important one (the browser's style-attribute rules). Sheet declarations
+/// keep the (specificity, source) order within their tier; inline
+/// declarations keep source order (the style attribute carries no
+/// selectors). Properties are ordered by first appearance in the merged
+/// order; per property the last declaration wins.
+#[must_use]
+pub fn resolved_declarations_with_inline(
+    element: &Element,
+    ancestors: &[&Element],
+    stylesheet: &Stylesheet,
+    inline: &[Declaration],
+) -> Vec<Declaration> {
+    // `matched_declarations` already orders sheet declarations by
+    // (importance, specificity, source index); the stable partition splits
+    // them into the two importance tiers, preserving each tier's order.
+    let sheet = matched_declarations(element, ancestors, stylesheet);
+    let (sheet_normal, sheet_important): (Vec<_>, Vec<_>) = sheet
+        .into_iter()
+        .partition(|declaration| !declaration.important);
+    let (inline_normal, inline_important): (Vec<_>, Vec<_>) = inline
+        .iter()
+        .partition(|declaration| !declaration.important);
+    let ordered = sheet_normal
+        .into_iter()
+        .chain(inline_normal)
+        .chain(sheet_important)
+        .chain(inline_important);
     let mut resolved: Vec<Declaration> = Vec::new();
-    for declaration in matched_declarations(element, ancestors, stylesheet) {
+    for declaration in ordered {
         match resolved
             .iter_mut()
             .position(|existing| existing.name == declaration.name)
@@ -89,7 +127,7 @@ fn matched_specificity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse;
+    use crate::parser::{parse, parse_declaration_list};
 
     /// A `<p class="x">` element (type/class/id selectors match fine
     /// rootless; combinators need a tree, covered in `matching` and the
@@ -227,5 +265,94 @@ mod tests {
             resolved_names(&resolved),
             vec![("margin", "0"), ("color", "red")]
         );
+    }
+
+    // --- The inline style tier (leg 80, D88) ---------------------------------
+
+    #[test]
+    fn should_let_an_inline_normal_declaration_win_over_a_more_specific_sheet_one() {
+        // .x (0,1,0) beats p (0,0,1) among sheet declarations, but the
+        // inline `style` attribute outranks every author normal one.
+        let sheet = parse("p { color: red } .x { color: blue }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let inline = parse_declaration_list("color: green");
+        let resolved = resolved_declarations_with_inline(&element, &ancestors, &sheet, &inline);
+        assert_eq!(resolved_names(&resolved), vec![("color", "green")]);
+    }
+
+    #[test]
+    fn should_let_a_sheet_important_declaration_win_over_an_inline_normal_one() {
+        let sheet = parse("p { color: red !important }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let inline = parse_declaration_list("color: green");
+        let resolved = resolved_declarations_with_inline(&element, &ancestors, &sheet, &inline);
+        assert_eq!(resolved_names(&resolved), vec![("color", "red")]);
+    }
+
+    #[test]
+    fn should_let_an_inline_important_declaration_win_over_a_sheet_important_one() {
+        let sheet = parse("p { color: red !important }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let inline = parse_declaration_list("color: green !important");
+        let resolved = resolved_declarations_with_inline(&element, &ancestors, &sheet, &inline);
+        assert_eq!(resolved_names(&resolved), vec![("color", "green")]);
+    }
+
+    #[test]
+    fn should_merge_inline_declarations_with_sheet_declarations() {
+        // The sheet's `margin` and the inline `color` resolve together;
+        // the property order is first appearance in the merged cascade
+        // order (sheet declarations first).
+        let sheet = parse("p { margin: 0 }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let inline = parse_declaration_list("color: green");
+        let resolved = resolved_declarations_with_inline(&element, &ancestors, &sheet, &inline);
+        assert_eq!(
+            resolved_names(&resolved),
+            vec![("margin", "0"), ("color", "green")]
+        );
+    }
+
+    #[test]
+    fn should_let_a_later_inline_declaration_win_on_a_property_tie() {
+        // The style attribute carries no selectors: within its tier the
+        // source order breaks the tie.
+        let sheet = parse("p { margin: 0 }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let inline = parse_declaration_list("color: green; color: blue");
+        let resolved = resolved_declarations_with_inline(&element, &ancestors, &sheet, &inline);
+        assert_eq!(
+            resolved_names(&resolved),
+            vec![("margin", "0"), ("color", "blue")]
+        );
+    }
+
+    #[test]
+    fn should_order_inline_important_after_inline_normal_and_sheet_declarations() {
+        // The merged tier order: sheet normal, inline normal, then the
+        // important tier (sheet important before inline important).
+        let sheet = parse("p { margin: 0 }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let inline = parse_declaration_list("color: green !important; padding: 1px");
+        let resolved = resolved_declarations_with_inline(&element, &ancestors, &sheet, &inline);
+        assert_eq!(
+            resolved_names(&resolved),
+            vec![("margin", "0"), ("padding", "1px"), ("color", "green")]
+        );
+    }
+
+    #[test]
+    fn should_resolve_sheet_only_with_an_empty_inline_list() {
+        let sheet = parse("p { color: red } .x { color: blue }");
+        let element = fixture();
+        let ancestors: Vec<&Element> = Vec::new();
+        let resolved = resolved_declarations_with_inline(&element, &ancestors, &sheet, &[]);
+        assert_eq!(resolved_names(&resolved), vec![("color", "blue")]);
     }
 }

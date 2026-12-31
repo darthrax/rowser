@@ -7,8 +7,10 @@
 //! universal, descendant/child combinators, comma lists) with specificity,
 //! top-down matching over [`rowser_dom`] trees, cascade resolution
 //! (importance, then specificity, then source order — the `!important`
-//! flag lands at leg 79, D87), and [`stylesheet_from_document`] extracting
-//! `<style>` elements from a parsed DOM.
+//! flag lands at leg 79, D87; the inline `style` attribute tier lands at
+//! leg 80, D88), [`parse_declaration_list`] for inline style values, and
+//! [`stylesheet_from_document`] extracting `<style>` elements from a
+//! parsed DOM.
 //!
 //! Like [`rowser_dom::parse`], parsing is **infallible**: malformed input
 //! recovers deterministically (stray braces ignored, unterminated blocks
@@ -29,10 +31,10 @@ mod matching;
 mod parser;
 mod selector;
 
-pub use cascade::{matched_declarations, resolved_declarations};
+pub use cascade::{matched_declarations, resolved_declarations, resolved_declarations_with_inline};
 pub use document::stylesheet_from_document;
 pub use matching::{collect_matches, matches};
-pub use parser::{Declaration, Rule, Stylesheet, parse};
+pub use parser::{Declaration, Rule, Stylesheet, parse, parse_declaration_list};
 pub use selector::{
     Combinator, CompoundSelector, Selector, SelectorPart, SimpleSelector, parse_selector_list,
 };

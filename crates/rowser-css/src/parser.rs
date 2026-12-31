@@ -243,6 +243,56 @@ fn parse_declaration(segment: &str) -> Option<Declaration> {
     })
 }
 
+/// Parses an inline `style` attribute value into declarations (leg 80,
+/// D88): a `;`-separated declaration list without a selector or braces.
+/// The recovery posture matches [`parse`]: comments are skipped, stray
+/// `}` are ignored, empty statements (`;;`) skip, invalid declarations
+/// drop, and a trailing `!important` is stripped with its flag (D87).
+///
+/// # Examples
+///
+/// ```
+/// let declarations = rowser_css::parse_declaration_list("color: red; margin: 0 !important");
+/// assert_eq!(declarations.len(), 2);
+/// assert_eq!(declarations[0].name, "color");
+/// assert!(declarations[1].important);
+/// ```
+#[must_use]
+pub fn parse_declaration_list(value: &str) -> Vec<Declaration> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut cursor = Cursor::new(&chars);
+    let mut declarations = Vec::new();
+    loop {
+        cursor.skip_whitespace_and_comments();
+        match cursor.peek() {
+            None => break,
+            // Empty statement (`;;`) and stray `}`: skip and continue.
+            Some(';') | Some('}') => {
+                cursor.bump();
+                continue;
+            }
+            _ => {}
+        }
+        // The segment reader stops at the next `;`/`}` at depth 0 outside
+        // strings, or at EOF; the terminator (if any) is consumed below.
+        let segment = read_declaration_segment(&mut cursor);
+        if let Some(declaration) = parse_declaration(&segment) {
+            declarations.push(declaration);
+        }
+        cursor.skip_whitespace_and_comments();
+        match cursor.peek() {
+            Some(';') | Some('}') => {
+                cursor.bump();
+            }
+            _ => {}
+        }
+        if cursor.eof() {
+            break;
+        }
+    }
+    declarations
+}
+
 /// Strips a trailing `!important` keyword (case-insensitive) from a trimmed
 /// declaration value (leg 79, D87). Returns the remaining value
 /// (right-trimmed) and whether the keyword was present. The keyword is
@@ -581,5 +631,84 @@ mod tests {
     fn should_keep_selector_list_on_rule() {
         let sheet = parse("h1, h2, .title { color: red }");
         assert_eq!(sheet.rules[0].selectors.len(), 3);
+    }
+
+    // --- The inline style declaration list (leg 80, D88) ---------------------
+
+    #[test]
+    fn should_parse_a_simple_declaration_list() {
+        assert_eq!(
+            parse_declaration_list("color: red; margin: 0"),
+            vec![decl("color", "red"), decl("margin", "0")]
+        );
+    }
+
+    #[test]
+    fn should_parse_a_list_without_a_trailing_semicolon() {
+        assert_eq!(
+            parse_declaration_list("color: red"),
+            vec![decl("color", "red")]
+        );
+    }
+
+    #[test]
+    fn should_parse_an_empty_or_whitespace_only_list() {
+        assert!(parse_declaration_list("").is_empty());
+        assert!(parse_declaration_list("   \n\t ").is_empty());
+        assert!(parse_declaration_list("/* comment only */").is_empty());
+    }
+
+    #[test]
+    fn should_lowercase_names_and_keep_value_case_in_a_list() {
+        assert_eq!(
+            parse_declaration_list("COLOR: ReD"),
+            vec![decl("color", "ReD")]
+        );
+    }
+
+    #[test]
+    fn should_detect_important_in_a_list() {
+        assert_eq!(
+            parse_declaration_list("color: red !important; margin: 0"),
+            vec![decl_imp("color", "red"), decl("margin", "0")]
+        );
+    }
+
+    #[test]
+    fn should_drop_invalid_declarations_in_a_list() {
+        // No colon, empty name, empty statement — the D33 invalid-declaration
+        // posture; a valid sibling still parses.
+        assert_eq!(
+            parse_declaration_list("color; : red; ; color: blue"),
+            vec![decl("color", "blue")]
+        );
+    }
+
+    #[test]
+    fn should_skip_comments_in_a_list() {
+        assert_eq!(
+            parse_declaration_list("/* lead */ color: red; /* tail */ margin: 0"),
+            vec![decl("color", "red"), decl("margin", "0")]
+        );
+    }
+
+    #[test]
+    fn should_ignore_stray_braces_in_a_list() {
+        // The top-level parse posture extends: a stray `}` is ignored.
+        assert_eq!(
+            parse_declaration_list("color: red } margin: 0"),
+            vec![decl("color", "red"), decl("margin", "0")]
+        );
+    }
+
+    #[test]
+    fn should_keep_strings_and_parens_intact_in_a_list() {
+        assert_eq!(
+            parse_declaration_list("content: \"a;b\"; grid-template-columns: repeat(2, 50%)"),
+            vec![
+                decl("content", "\"a;b\""),
+                decl("grid-template-columns", "repeat(2, 50%)"),
+            ]
+        );
     }
 }
