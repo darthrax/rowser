@@ -19,7 +19,9 @@
 //! # Crate layout
 //!
 //! - [`url`]: the URL model — parse, relative-reference resolution,
-//!   serialization (WHATWG-inspired subset).
+//!   serialization (WHATWG-inspired subset; the userinfo components ride
+//!   the D123 shape — the last-`@` split + the first-`:` split + the
+//!   userinfo percent-encode set).
 //! - [`cookies`]: the cookie policy — `Set-Cookie` parsing and the jar
 //!   (RFC 6265-inspired subset): domain/path matching, expiry, the secure
 //!   policy, `Cookie`-header serialization, the SameSite site gate

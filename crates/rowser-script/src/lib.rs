@@ -64,7 +64,11 @@
 //! the D58 recorded item closes, D120), then the `createAttribute`
 //! producer (the detached `Attr` node — the D110/D120 recorded gap
 //! closes; the name rides the D120 rule and `setNamedItem` applies and
-//! attaches it, D121). The engine type never leaks past
+//! attaches it, D121), then URL userinfo (the D93 recorded
+//! refinement-list gap closes — the D65 parser's userinfo components
+//! ride the last-`@` split + the first-`:` split + the userinfo
+//! percent-encode set; the realm exposes `username`/`password` — D123).
+//! The engine type never leaks past
 //! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
