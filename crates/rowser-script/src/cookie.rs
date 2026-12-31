@@ -102,7 +102,11 @@ fn upsert_pair(mirror: &str, name: &str, value: &str) -> String {
 /// The receiver gate: `this` must be the realm's document node (the
 /// D56/D76 receiver-marker discipline — a borrowed or foreign receiver
 /// fails through the DOM kind gate).
-fn require_document(this: &JsValue, context: &mut Context, accessor: &str) -> JsResult<JsObject> {
+pub(crate) fn require_document(
+    this: &JsValue,
+    context: &mut Context,
+    accessor: &str,
+) -> JsResult<JsObject> {
     let object = this
         .as_object()
         .ok_or_else(|| type_error(format!("the {accessor} accessor expects the document node")))?;
