@@ -60,6 +60,16 @@
 //! four reads are absent on text nodes (the probe-measured browser
 //! shape — the realm keeps the D105 element-only attachment). Read-only
 //! — no mutation rides them.
+//!
+//! Since D114 the text node carries the event trio —
+//! `addEventListener`/`removeEventListener`/`dispatchEvent` (the D57/D61
+//! recorded "text nodes are in the path but not event targets" item
+//! closes): a text node is a full EventTarget riding the same shims as
+//! every element, and the generic dispatch core treats it as a full
+//! target (`this`/`target`/`currentTarget` = the text node; the
+//! propagation path walks its ancestor chain; the at-target phase reads
+//! 2). `click()` is **not** attached — Text is not an HTMLElement (the
+//! probe-measured browser shape).
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -706,6 +716,17 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
     let node_value_set = native_function(context, "nodeValue", node_value_set_shim);
     let data_get = native_function(context, "data", node_value_get_shim);
     let data_set = native_function(context, "data", node_value_set_shim);
+    // The event trio rides the same shims as every element (the D58/D61
+    // event model — a text node is a full EventTarget, the D114 closure of
+    // the D57/D61 "text nodes are not event targets" item).
+    let add_event_listener =
+        native_function(context, "addEventListener", events::add_event_listener_shim);
+    let remove_event_listener = native_function(
+        context,
+        "removeEventListener",
+        events::remove_event_listener_shim,
+    );
+    let dispatch_event = native_function(context, "dispatchEvent", events::dispatch_event_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 3u32, Attribute::all())
@@ -778,6 +799,21 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
             JsString::from("parentElement"),
             Some(parent_element_get),
             None,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("addEventListener"),
+            add_event_listener,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("removeEventListener"),
+            remove_event_listener,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("dispatchEvent"),
+            dispatch_event,
             Attribute::all(),
         );
     let node = initializer.build();
@@ -4956,6 +4992,142 @@ mod tests {
         assert!(
             matches!(error, ScriptError::Runtime(_)),
             "expected a runtime error, got {error:?}"
+        );
+    }
+
+    // --- text-node event targets (leg 106, D114 — the D57/D61 recorded item:
+    // --- "text nodes are in the path but not event targets") ---
+
+    #[test]
+    fn should_expose_the_event_trio_on_text_nodes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var t = document.createTextNode('x'); \
+                     typeof t.addEventListener + ',' + \
+                     typeof t.removeEventListener + ',' + \
+                     typeof t.dispatchEvent"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("function,function,function".to_owned()),
+            "a text node carries the same event trio as every element (the \n             probe-measured browser shape — Text inherits Node/EventTarget)"
+        );
+    }
+
+    #[test]
+    fn should_not_expose_click_on_text_nodes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("typeof document.createTextNode('x').click")
+                .expect("valid source evaluates"),
+            ScriptValue::String("undefined".to_owned()),
+            "a text node is not an HTMLElement — it carries no click() (the \n             probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_to_a_text_node_with_target_and_current_target_as_the_text_node() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('p'); \
+                     document.body.appendChild(p); \
+                     var t = document.createTextNode('x'); \
+                     p.appendChild(t); \
+                     var got = ''; \
+                     t.addEventListener('x', function (e) { \
+                         got = e.type + ',' + (this === t) + ',' + \
+                             (e.target === t) + ',' + (e.currentTarget === t) + ',' + e.eventPhase; \
+                     }); \
+                     t.dispatchEvent(new Event('x')); \
+                     got"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("x,true,true,true,2".to_owned()),
+            "a text node is a full event target — this/target/currentTarget name it \n             and the at-target phase reads 2 (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_bubble_a_text_node_event_to_ancestor_listeners() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('p'); \
+                     document.body.appendChild(p); \
+                     var t = document.createTextNode('x'); \
+                     p.appendChild(t); \
+                     var order = ''; \
+                     p.addEventListener('x', function (e) { order += 'cap:' + e.eventPhase + ','; }, true); \
+                     t.addEventListener('x', function (e) { order += 'tgt:' + e.eventPhase + ','; }); \
+                     p.addEventListener('x', function (e) { order += 'bub:' + e.eventPhase; }); \
+                     t.dispatchEvent(new Event('x', { bubbles: true })); \
+                     order"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("cap:1,tgt:2,bub:3".to_owned()),
+            "a bubbling text-node event runs the ancestor capture (1), the text-node \n             at-target (2), and the ancestor bubble (3) (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_remove_a_text_node_listener() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var t = document.createTextNode('x'); \
+                     var n = 0; \
+                     var f = function () { n += 1; }; \
+                     t.addEventListener('y', f); \
+                     t.removeEventListener('y', f); \
+                     t.dispatchEvent(new Event('y')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0".to_owned()),
+            "removeEventListener removes the text-node registration"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_on_a_detached_text_node_as_its_own_path() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var t = document.createTextNode('d'); \
+                     var n = 0; \
+                     t.addEventListener('z', function (e) { n += 1; }); \
+                     t.dispatchEvent(new Event('z')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1".to_owned()),
+            "a detached text node is its own propagation path — its listener fires (the \n             probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_fire_a_once_listener_on_a_text_node_only_on_the_first_dispatch() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var t = document.createTextNode('x'); \
+                     var n = 0; \
+                     t.addEventListener('y', function () { n += 1; }, { once: true }); \
+                     t.dispatchEvent(new Event('y')); \
+                     t.dispatchEvent(new Event('y')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1".to_owned()),
+            "the once option rides the same registration shim on a text node (the D112 shape)"
         );
     }
 }

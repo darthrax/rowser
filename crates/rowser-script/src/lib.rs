@@ -49,8 +49,12 @@
 //! (`eventPhase` tracks the running phase — 1 capturing, 2 at-target,
 //! 3 bubbling — resetting to NONE before the checkpoint; the four phase
 //! constants ride the `Event` constructor — the D61 recorded refinement
-//! closes, D113). The engine type never leaks past this crate's
-//! public API.
+//! closes, D113), then the text-node event targets
+//! (`addEventListener`/`removeEventListener`/`dispatchEvent` on text
+//! nodes — a text node is a full EventTarget riding the same shims as
+//! every element; the D57/D61 recorded "text nodes are not event
+//! targets" item closes, D114). The engine type never leaks past this
+//! crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
