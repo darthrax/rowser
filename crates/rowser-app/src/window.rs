@@ -4414,9 +4414,10 @@ mod tests {
 
     #[test]
     fn should_ride_response_headers_through_the_drain() {
-        // The D90 shape: the wire response's headers ride the settle —
-        // the fetch response's `headers` pair array and the XHR's
-        // getResponseHeader both see them (same origin — no CORS gate).
+        // The D90 ride upgraded at D91: the wire response's headers ride
+        // the settle — the fetch response's `headers` Headers surface
+        // and the XHR's getResponseHeader both see them (same origin —
+        // no CORS gate).
         let (mock, _captured) = NavMock::new_raw(&[(
             "http://nav.test/api",
             headered_response(
@@ -4426,7 +4427,7 @@ mod tests {
         )]);
         let mut app = app_navigating(
             "<body><script>fetch('http://nav.test/api').then(function (r) { \
-             window.__fetch_headers = JSON.stringify(r.headers); }); \
+             window.__fetch_header = r.headers.get('x-server'); }); \
              var x = new XMLHttpRequest(); \
              x.open('GET', 'http://nav.test/api'); \
              x.onload = function () { \
@@ -4437,12 +4438,9 @@ mod tests {
         );
         app.tick_scripts_at(0);
         assert_eq!(
-            realm_flag(&mut app, "__fetch_headers"),
-            rowser_script::ScriptValue::String(
-                r#"[["Content-Type","text/plain"],["X-Server","nav"],["Content-Length","6"]]"#
-                    .to_owned()
-            ),
-            "the response's headers ride the fetch response object (the wire's own Content-Length included — the honest shape)"
+            realm_flag(&mut app, "__fetch_header"),
+            rowser_script::ScriptValue::String("nav".to_owned()),
+            "the response's headers ride the fetch response object's Headers surface"
         );
         assert_eq!(
             realm_flag(&mut app, "__xhr_header"),

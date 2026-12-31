@@ -2,7 +2,8 @@
 //! typed drain/settle seam the windowed tick bridges to `Client::fetch`
 //! (docs/decisions.md D75, leg 67; the XHR surface rides the same queue —
 //! D76, leg 68; the request headers ride the queue too — D89, leg 81;
-//! the response's headers ride the settle — D90, leg 82).
+//! the response's headers ride the settle — D90, leg 82; the `Headers`
+//! class object rides both surfaces — D91, leg 83).
 //!
 //! The seam's shape follows the D56/D57/D58 hidden-store discipline: `fetch`
 //! is a non-constructible global over a hidden fetch store (nextId/entries),
@@ -88,11 +89,12 @@ pub struct PendingFetch {
     /// The request body bytes (empty for the default; the v0 init admits
     /// string bodies only).
     pub body: Vec<u8>,
-    /// The request header pairs in registration order (leg 81, D89): the
-    /// init's `headers` — the record or array-of-pairs shape — or empty.
-    /// The drain rides them onto the wire request in order (the D81
-    /// simplicity gate reads them; the cross-origin `Origin` header joins
-    /// after the page's headers).
+    /// The request header pairs in registration order (leg 81, D89):
+    /// the init's `headers` — the record, array-of-pairs, or
+    /// Headers-instance shape (the D91 form) — or empty. The drain
+    /// rides them onto the wire request in order (the D81 simplicity
+    /// gate reads them; the cross-origin `Origin` header joins after
+    /// the page's headers).
     pub headers: Vec<(String, String)>,
 }
 
@@ -114,8 +116,9 @@ pub enum FetchOutcome {
         /// The complete response body.
         body: Vec<u8>,
         /// The response headers in wire order (the D90 ride — the fetch
-        /// response exposes them as a pair array; the XHR settle stores
-        /// them on the instance's hidden response list).
+        /// response exposes them as a `Headers` instance (the D91 class
+        /// surface); the XHR settle stores them on the instance's hidden
+        /// response list).
         headers: Vec<(String, String)>,
     },
     /// The network-error half: the rendered failure message the promise
@@ -496,7 +499,7 @@ fn read_init(value: JsValue, context: &mut Context) -> JsResult<InitShape> {
     };
     let headers = match object.get(JsString::from("headers"), context)? {
         headers if headers.is_undefined() || headers.is_null() => Vec::new(),
-        headers => read_header_pairs(headers, context)?,
+        headers => read_header_pairs(headers, context, "the fetch init headers")?,
     };
     Ok((method, body, headers))
 }
@@ -528,26 +531,41 @@ pub(crate) fn check_header_pair(name: &str, value: &str, who: &str) -> JsResult<
     Ok(())
 }
 
-/// The HeadersInit reader (leg 81, D89): the v0 subset — an array of
-/// two-string pairs or a record of string keys/values (the WHATWG
-/// `HeadersInit` shapes the common web rides; the `Headers` object form
-/// and array-of-records items are recorded refinements). Every pair
-/// passes the D89 gates at the realm boundary — the injection class
-/// never reaches the wire.
+/// The HeadersInit reader (leg 81, D89 + the D91 Headers-instance form):
+/// the v0 subset — an array of two-string pairs or a record of string
+/// keys/values first (the WHATWG conversion order), then a `Headers`
+/// instance (the D91 closure of the D89 recorded refinement — its list
+/// rides, re-gated at the calling boundary so a tampered hidden list
+/// never rides ungated). Every pair passes the D89 gates at the realm
+/// boundary — the injection class never reaches the wire. `who` names
+/// the surface in the failure message (the `require_url_string`
+/// call-site posture).
 pub(crate) fn read_header_pairs(
     value: JsValue,
     context: &mut Context,
+    who: &str,
 ) -> JsResult<Vec<(String, String)>> {
     let object = value.as_object().ok_or_else(|| {
-        type_error("the fetch init headers must be an object or an array of pairs")
+        type_error(format!(
+            "{who}: the headers must be an object, an array of pairs, or a Headers instance"
+        ))
     })?;
     // The array shape first (the WHATWG conversion order): an array of
     // two-string pairs.
     if let Ok(array) = JsArray::from_object(object.clone()) {
         let mut pairs = Vec::new();
         for (name, value) in read_pair_array(&array, context)? {
-            check_header_pair(&name, &value, "the fetch init headers")?;
+            check_header_pair(&name, &value, who)?;
             pairs.push((name, value));
+        }
+        return Ok(pairs);
+    }
+    // The Headers-instance form (leg 83, D91): the marker check lives
+    // in the headers module — a non-Headers object rides the record
+    // path below.
+    if let Some(pairs) = crate::headers::read_headers_instance(&object, context)? {
+        for (name, value) in &pairs {
+            check_header_pair(name, value, who)?;
         }
         return Ok(pairs);
     }
@@ -563,13 +581,13 @@ pub(crate) fn read_header_pairs(
         };
         let value = object.get(JsString::from(name.as_str()), context)?;
         if !value.is_string() {
-            return Err(type_error("the fetch init headers values must be strings"));
+            return Err(type_error(format!("{who}: the values must be strings")));
         }
         let value = value
             .as_string()
             .map(|text| text.to_std_string_lossy())
             .unwrap_or_default();
-        check_header_pair(&name, &value, "the fetch init headers")?;
+        check_header_pair(&name, &value, who)?;
         pairs.push((name, value));
     }
     Ok(pairs)
@@ -687,11 +705,10 @@ pub(crate) fn is_method_token(token: &str) -> bool {
 }
 
 /// Builds the realm response object for a settled response (D75 v0 +
-/// the D90 headers): `status`, `ok` (the 200–299 range), `url`, the
-/// `headers` property (the pair-array shape the init's headers ride as
-/// an entry property — the D89 shape), and the `text()` method over the
-/// hidden body property (the lossy UTF-8 decode — encoding sniffing is
-/// recorded).
+/// the D90/D91 headers): `status`, `ok` (the 200–299 range), `url`, the
+/// `headers` property (a `Headers` instance — the D91 class surface
+/// over the D90 ride), and the `text()` method over the hidden body
+/// property (the lossy UTF-8 decode — encoding sniffing is recorded).
 fn build_response_object(
     context: &mut Context,
     status: u16,
@@ -705,9 +722,10 @@ fn build_response_object(
     )
     .name("text")
     .build();
-    // The headers property (leg 82, D90) — built before the initializer
-    // chain so the context borrows stay disjoint (the D89 shape).
-    let headers_value = build_pair_array(headers, context)?;
+    // The headers property (leg 83, D91): a `Headers` instance — built
+    // before the initializer chain so the context borrows stay disjoint
+    // (the D89/D90 discipline).
+    let headers_value: JsValue = crate::headers::build_headers_instance(headers, context)?.into();
     let response_body = String::from_utf8_lossy(body).into_owned();
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -843,14 +861,18 @@ mod tests {
 
     #[test]
     fn should_expose_response_headers_on_the_response_object() {
-        // The D90 shape: the settle's response headers ride the response
-        // object as a `headers` property — the same pair-array shape the
-        // init's headers ride as an entry property (the D89 shape).
+        // The D90 ride upgraded at D91: the settle's response headers
+        // ride the response object as a `headers` Headers instance —
+        // the case-insensitive get and the ordered forEach see them.
         let mut engine = JsEngine::new().expect("the engine builds");
         engine
             .evaluate(
                 "fetch('http://example.com/api').then(function (r) { \
-                 window.__headers = JSON.stringify(r.headers); });",
+                 window.__ct = r.headers.get('content-type'); \
+                 var out = []; \
+                 r.headers.forEach(function (value, name) { \
+                     out.push(name + '=' + value); }); \
+                 window.__list = out.join(','); });",
             )
             .expect("valid source");
         let pending = engine.pending_fetches().expect("the scan resolves");
@@ -870,22 +892,28 @@ mod tests {
             .expect("the settle resolves");
         engine.run_jobs().expect("the jobs flush");
         assert_eq!(
-            engine.evaluate("window.__headers").expect("valid source"),
-            ScriptValue::String(r#"[["Content-Type","text/plain"],["X-Server","nav"]]"#.to_owned()),
-            "the response's headers ride in settle order as a pair array"
+            engine.evaluate("window.__ct").expect("valid source"),
+            ScriptValue::String("text/plain".to_owned()),
+            "the lookup is ASCII case-insensitive (the D90 rule)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__list").expect("valid source"),
+            ScriptValue::String("Content-Type=text/plain,X-Server=nav".to_owned()),
+            "the headers ride in settle order"
         );
     }
 
     #[test]
     fn should_expose_empty_response_headers_when_the_settle_carries_none() {
-        // A settle without headers rides the empty pair array — the
-        // property is always present (the browser's Headers-object
-        // shape's empty form).
+        // A settle without headers rides an empty Headers instance —
+        // the property is always present (the browser's shape).
         let mut engine = JsEngine::new().expect("the engine builds");
         engine
             .evaluate(
                 "fetch('http://example.com/api').then(function (r) { \
-                 window.__headers = JSON.stringify(r.headers); });",
+                 window.__count = 0; \
+                 r.headers.forEach(function () { window.__count += 1; }); \
+                 window.__get = r.headers.get('x'); });",
             )
             .expect("valid source");
         let pending = engine.pending_fetches().expect("the scan resolves");
@@ -902,9 +930,14 @@ mod tests {
             .expect("the settle resolves");
         engine.run_jobs().expect("the jobs flush");
         assert_eq!(
-            engine.evaluate("window.__headers").expect("valid source"),
-            ScriptValue::String("[]".to_owned()),
-            "the empty shape rides as an empty pair array"
+            engine.evaluate("window.__count").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "the empty shape rides as an empty Headers instance"
+        );
+        assert_eq!(
+            engine.evaluate("window.__get").expect("valid source"),
+            ScriptValue::Null,
+            "a missing name reads null"
         );
     }
 
@@ -1350,6 +1383,28 @@ mod tests {
             pairs[2].1,
             Vec::new(),
             "a null headers field carries none (the browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_carry_headers_from_a_headers_instance_init() {
+        // The D91 closure of the D89 recorded refinement: the init's
+        // `headers` accepts a Headers instance — its list rides the
+        // queue, re-gated at the boundary.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var h = new Headers({ 'X-Token': 'abc' }); \
+                 fetch('http://example.com/api', { headers: h });",
+            )
+            .expect("valid source");
+        assert_eq!(
+            pending_headers(&mut engine),
+            vec![(
+                "http://example.com/api".to_owned(),
+                vec![("X-Token".to_owned(), "abc".to_owned())]
+            )],
+            "the Headers instance's pairs ride the queue"
         );
     }
 

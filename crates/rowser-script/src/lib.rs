@@ -40,6 +40,7 @@ mod dom;
 mod engine;
 mod events;
 mod fetch;
+mod headers;
 mod hydration;
 mod query;
 mod scripts;

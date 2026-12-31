@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::snapshot::RealmSnapshot;
-use crate::{dom, events, fetch, timers, xhr};
+use crate::{dom, events, fetch, headers, timers, xhr};
 
 /// A persistent JavaScript evaluation realm behind the typed seam (D55).
 ///
@@ -88,6 +88,7 @@ impl JsEngine {
         dom::install(&mut context)?;
         fetch::install(&mut context)?;
         xhr::install(&mut context)?;
+        headers::install(&mut context)?;
         Ok(Self {
             context,
             element_map: HashMap::new(),
