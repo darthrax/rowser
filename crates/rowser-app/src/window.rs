@@ -1635,6 +1635,17 @@ impl WindowApp {
             Some(&result.final_url),
             self.navigation.as_ref().map(Navigation::jar),
         );
+        // D94: the fresh realm's history binding — the final URL seeds
+        // the single entry (the realm restarts per navigation — the
+        // stack does not survive the swap; recorded).
+        if let Err(err) = script.bind_history(Some(&result.final_url)) {
+            eprintln!(
+                "rowser-app: navigation to {}, but the history binding failed ({err})",
+                result.final_url
+            );
+            self.script = outgoing;
+            return;
+        }
         // D74: the fresh realm's wall-clock origin — its virtual clock
         // restarts with the surface (the D59 page-load semantics).
         let script_epoch = Instant::now();
@@ -2360,6 +2371,11 @@ fn build_script_surface(
     // the realm's mirror; the setting host rides the return.
     let cookie_host =
         bind_page_cookies(&mut script, url, navigation.as_deref().map(Navigation::jar));
+    // D94: the history binding — the document URL seeds the realm's
+    // single history entry (the realm restarts per navigation — the
+    // D79 posture; the app-side session stack is the recorded future
+    // shape).
+    script.bind_history(url).map_err(WindowError::Script)?;
     script.hydrate(document).map_err(WindowError::Script)?;
     // D83: the baseline signature — the realm state the presented layout
     // represents (the hydrated mirror). The page-load script writes that
@@ -5681,6 +5697,66 @@ mod tests {
         let page = app.page.expect("the presented page must exist");
         assert_eq!(document_text(page.document()), "BC", "page B is presented");
         assert_eq!(app.scroll.offset(), 0.0, "navigation resets the scroll");
+    }
+
+    #[test]
+    fn should_seed_the_history_stack_from_the_document_url() {
+        // D94: the realm's history stack seeds from the document URL —
+        // a relative pushState url resolves against it (the D65 rules).
+        let mut app = app_over_with(
+            "<body></body>",
+            Some(&Url::parse("http://nav.test/a/page").expect("the test url parses")),
+            None,
+            BTreeMap::new(),
+        );
+        app.script
+            .as_mut()
+            .expect("the app owns a script surface")
+            .evaluate(
+                "history.pushState(null, '', 'next.html'); \
+                 window.__entry = \
+                     history.__rowser_script_history_stack[1].__rowser_script_history_entry_url; \
+                 window.__len = history.length;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            realm_flag(&mut app, "__entry"),
+            rowser_script::ScriptValue::String("http://nav.test/a/next.html".to_owned())
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__len"),
+            rowser_script::ScriptValue::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn should_reseed_the_history_on_a_navigation() {
+        // D94 + the D79 posture: the realm restarts per navigation — the
+        // fresh realm's history seeds from the final URL with a single
+        // entry (the app-side session stack is the recorded future shape).
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/b.html", "<b>BC</b>")]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        app.script
+            .as_mut()
+            .expect("the app owns a script surface")
+            .evaluate(
+                "window.__len = history.length; \
+                 window.__entry = \
+                     history.__rowser_script_history_stack[0].__rowser_script_history_entry_url;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            realm_flag(&mut app, "__len"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the fresh realm's history restarts with a single entry"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__entry"),
+            rowser_script::ScriptValue::String("http://nav.test/b.html".to_owned()),
+            "the final URL seeds the fresh realm's entry"
+        );
     }
 
     #[test]

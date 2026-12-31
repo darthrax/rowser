@@ -41,6 +41,7 @@ mod engine;
 mod events;
 mod fetch;
 mod headers;
+mod history;
 mod hydration;
 mod query;
 mod scripts;
