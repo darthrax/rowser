@@ -2263,17 +2263,17 @@ pub fn checks_for(id: &str) -> &'static [Check] {
                 x: 0,
                 y: 0,
                 width: 256,
-                height: 7,
+                height: 8,
                 rgb: [224, 224, 224],
-            }, // strip top padding band (#e0e0e0)
+            }, // strip top padding band (#e0e0e0; the true 8 px — D130 dust-corrected)
             Check::Pixel {
                 x: 8,
-                y: 7,
+                y: 8,
                 rgb: [0, 0, 0],
-            }, // empty-input intrinsic-box ring top-left (D45)
+            }, // empty-input intrinsic-box ring top-left (D45; D130 — the dust-corrected ring starts at the content top)
             Check::Pixel {
                 x: 80,
-                y: 7,
+                y: 8,
                 rgb: [0, 0, 0],
             }, // ring top border mid (10 em = 160 px wide)
             Check::Pixel {
@@ -2283,18 +2283,18 @@ pub fn checks_for(id: &str) -> &'static [Check] {
             }, // ring bottom-right corner
             Check::Rect {
                 x: 9,
-                y: 8,
+                y: 9,
                 width: 158,
-                height: 15,
+                height: 14,
                 rgb: [224, 224, 224],
             }, // ring interior shows the strip behind it: the box paints no fill
             Check::Rect {
                 x: 0,
-                y: 7,
+                y: 8,
                 width: 8,
-                height: 17,
+                height: 16,
                 rgb: [224, 224, 224],
-            }, // strip left of the ring
+            }, // strip left of the ring (the dust-corrected 16-row span)
             Check::Rect {
                 x: 184,
                 y: 8,

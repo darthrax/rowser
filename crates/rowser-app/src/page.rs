@@ -729,16 +729,34 @@ fn push_snapped(list: &mut DisplayList, rect: RectF, color: Color) {
     }
 }
 
+/// The strip-snap's dust tolerance, in f32 ULP (D130): the layout's float
+/// arithmetic leaves coordinates one ULP below the integers they represent
+/// (10.999999 for 11 — the leg-31 valueless-row fragments), and the
+/// per-edge floor amplifies that dust into a 1 px jump (a 17 px box at a
+/// 1 px-shifted origin, a jittered pen). An edge within [`SNAP_ULPS`] ULP
+/// of the next integer snaps to it; truly fractional edges (30.6) floor
+/// as before. Near zero the ULP scale vanishes, so a small absolute floor
+/// keeps the tolerance meaningful.
+const SNAP_ULPS: f32 = 8.0;
+const SNAP_MIN_BAND: f32 = 1e-6;
+
+/// Floors `v`, lifting values within the dust band below the next integer
+/// up to it (D130).
+fn snap_edge(v: f32) -> f32 {
+    let band = (v.abs() * f32::EPSILON * SNAP_ULPS).max(SNAP_MIN_BAND);
+    (v + band).floor()
+}
+
 /// Converts float layout geometry to the integer paint [`Rect`]: each edge
-/// floors, so the rect covers every pixel its float edges touch (no
-/// sub-pixel seams between adjacent boxes) and degenerates to `None` when
-/// it covers nothing. Float-to-int casts saturate, so pathological
-/// geometry clamps instead of wrapping.
+/// floors — dust-tolerant (D130) — so the rect covers every pixel its float
+/// edges touch (no sub-pixel seams between adjacent boxes) and degenerates
+/// to `None` when it covers nothing. Float-to-int casts saturate, so
+/// pathological geometry clamps instead of wrapping.
 fn snapped(rect: RectF) -> Option<Rect> {
-    let x = rect.x.floor();
-    let y = rect.y.floor();
-    let width = ((rect.x + rect.width).floor() - x).max(0.0);
-    let height = ((rect.y + rect.height).floor() - y).max(0.0);
+    let x = snap_edge(rect.x);
+    let y = snap_edge(rect.y);
+    let width = (snap_edge(rect.x + rect.width) - x).max(0.0);
+    let height = (snap_edge(rect.y + rect.height) - y).max(0.0);
     if width == 0.0 || height == 0.0 {
         return None;
     }
@@ -1399,6 +1417,98 @@ mod tests {
             blits.len(),
             2,
             "the two text glyphs stay, the checkbox's go"
+        );
+    }
+
+    #[test]
+    fn should_paint_uniform_control_boxes_on_a_valueless_radio_row() {
+        // The leg-31 artifact shape: a multi-box inline row of valueless
+        // radios (the HTML default "on" placeholder). The row's fragment
+        // coordinates carry f32 ULP dust around the clean pens
+        // (10.999999 / 58.999996 for 11 / 59), and the per-edge floor
+        // amplifies the dust into a 17 px box at a 1 px-shifted origin
+        // with a jittered pen delta (24/23/25/24). The dust-tolerant
+        // strip-snap (D130) keeps every box a uniform 16 px ring at the
+        // row's uniform pen.
+        let html = "<body><p>\
+            <label><input type=\"radio\" name=\"rate\"> 1</label> \
+            <label><input type=\"radio\" name=\"rate\"> 2</label> \
+            <label><input type=\"radio\" name=\"rate\"> 3</label> \
+            <label><input type=\"radio\" name=\"rate\"> 4</label> \
+            <label><input type=\"radio\" name=\"rate\"> 5</label></p></body>";
+        let list = list_of(html);
+        let strips = box_strips(&list);
+        // Each box paints four ring strips: the two width-16 strips
+        // (top, bottom) carry the box origin; the two 1 px-wide strips
+        // the sides. A dust-shifted box widens its strips (17) — the
+        // artifact's shape.
+        let wide: Vec<Rect> = strips.iter().copied().filter(|r| r.width == 16).collect();
+        assert_eq!(
+            wide.len(),
+            10,
+            "five boxes × two wide strips — every box is 16 px wide"
+        );
+        // The wide strips pair per box (top + bottom share the origin);
+        // the five origins carry a uniform pen delta.
+        let mut origins: Vec<i32> = wide.iter().map(|r| r.x).collect();
+        origins.sort_unstable();
+        origins.dedup();
+        assert_eq!(origins.len(), 5, "five distinct box origins");
+        let deltas: Vec<i32> = origins.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            deltas.windows(2).all(|d| d[0] == d[1]),
+            "the pen delta is uniform (the artifact jittered 24/23/25/24): {deltas:?}"
+        );
+    }
+
+    #[test]
+    fn should_snap_an_edge_one_ulp_below_an_integer_up_to_it() {
+        // D130: the layout's float arithmetic leaves coordinates one ULP
+        // below the integers they represent (10.999999 for 11 — the
+        // valueless-row fragments); the strip-snap treats the dust as
+        // the integer it represents instead of flooring a pixel below.
+        assert_eq!(
+            snapped(RectF {
+                x: 10.999999,
+                y: 5.0,
+                width: 16.0,
+                height: 1.0
+            }),
+            Some(Rect::new(11, 5, 16, 1)),
+            "the dusty left edge snaps up to 11; the width stays 16"
+        );
+    }
+
+    #[test]
+    fn should_snap_near_zero_negative_dust_up_to_zero() {
+        // The absolute band floor (D130): near zero the ULP scale
+        // vanishes, so a rect edge a hair below zero (the canvas-edge
+        // dust) snaps to 0 instead of flooring to -1.
+        assert_eq!(
+            snapped(RectF {
+                x: -0.0000009,
+                y: 5.0,
+                width: 16.0,
+                height: 1.0
+            }),
+            Some(Rect::new(0, 5, 16, 1)),
+            "the negative dust snaps up to 0"
+        );
+    }
+
+    #[test]
+    fn should_snap_a_truly_fractional_edge_as_before() {
+        // The dust tolerance must not eat real fractions: 30.6 floors
+        // to 30 (the valued-row pens floor cleanly today).
+        assert_eq!(
+            snapped(RectF {
+                x: 30.6,
+                y: 5.0,
+                width: 16.0,
+                height: 1.0
+            }),
+            Some(Rect::new(30, 5, 16, 1)),
+            "a truly fractional edge floors as before"
         );
     }
 
