@@ -8,7 +8,8 @@
 //! (fragment reassembly, the ping/pong auto-reply, the close handshake, the
 //! masking-direction gate — the [`WsFrame::masked`] bit is its seam) landed
 //! at leg 90 (D98 — [`crate::ws_connection`]); the live connection transport
-//! rides later legs on the D66/D67 seams.
+//! landed at leg 91 (D99 — [`crate::ws_transport`]); the realm-side
+//! `WebSocket` global rides later legs.
 
 /// A WebSocket frame opcode (RFC 6455 §5.2 §11.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

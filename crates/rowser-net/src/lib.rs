@@ -10,10 +10,11 @@
 //! HTTP/2/compression/reuse layer rides the same seam in a later leg. A
 //! fourth workstream joined at leg 88 (D96): the **WebSocket frame codec**
 //! ([`websocket`]) — the pure RFC 6455 §5.2 frame layer of the plan §1
-//! JS-APIs floor's WebSocket item — and at leg 89 (D97): the **WebSocket
-//! opening handshake** ([`ws_handshake`]) — the pure RFC 6455 §1.3 exchange
-//! layer; the live connection transport rides later legs on the D66/D67
-//! seams.
+//! JS-APIs floor's WebSocket item — and at legs 89–91 (D97–D99): the
+//! **opening handshake** ([`ws_handshake`]), the **connection state
+//! machine** ([`ws_connection`]), and the **live transport**
+//! ([`ws_transport`]) — the socket-across-ticks session over the D67
+//! connector; the realm-side `WebSocket` global rides later legs.
 //!
 //! # Crate layout
 //!
@@ -53,7 +54,16 @@
 //!   RFC 6455 §1.3 exchange layer: [`ws_accept_key`] (the SHA-1+base64
 //!   accept proof), [`build_handshake_request`] (the client request over the
 //!   D66 wire model), [`validate_handshake_response`] (the 101 upgrade
-//!   validation). The live connection transport rides later legs.
+//!   validation). The live transport rides these pieces.
+//! - [`ws_connection`]: the WebSocket connection state machine (leg 90,
+//!   D98) — the pure message-level layer: [`WsConnection`] (fragment
+//!   reassembly, the ping/pong auto-reply, the close handshake, the
+//!   masking-direction gate).
+//! - [`ws_transport`]: the live WebSocket transport (leg 91, D99) — the
+//!   socket-across-ticks session: [`LiveWebSocket`] composes the codec +
+//!   handshake + state machine over the D67 connector (`ws:` → TCP,
+//!   `wss:` → TLS), with the from-scratch client-key randomness and
+//!   per-frame mask keys.
 //!
 //! The transport landed at leg 58 (D66) as a **pure, offline core**: the
 //! v0 [`Connector`] is synchronous and connector-independent, so the codec,
@@ -86,6 +96,7 @@ mod url;
 mod websocket;
 mod ws_connection;
 mod ws_handshake;
+mod ws_transport;
 
 pub use client::{Client, Connector};
 pub use cookies::{
@@ -111,3 +122,4 @@ pub use ws_connection::{
 pub use ws_handshake::{
     WsHandshakeError, build_handshake_request, validate_handshake_response, ws_accept_key,
 };
+pub use ws_transport::{LiveWebSocket, WsTransportError};

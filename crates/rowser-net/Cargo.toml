@@ -14,6 +14,12 @@ workspace = true
 rcgen = "0.14"
 
 [dependencies]
+# OS randomness (the D99 source decision): the WebSocket client key + the
+# per-frame mask keys are RFC 6455 §5.2/§5.3 randomness — the OS CSPRNG,
+# cross-platform across the tier-1 targets. Already locked in the tree via
+# ring 0.17.14 (getrandom 0.2.17) — a direct dep on the same locked version,
+# zero new lockfile package nodes. MIT OR Apache-2.0 (D18-clean).
+getrandom = "0.2"
 # Tier-A TLS (docs/decisions.md D2/D11): rustls with the ring crypto provider
 # (the lean tree; the post-quantum aws-lc-rs migration is a recorded D67
 # refinement). Default features off: ring + std + TLS 1.2/1.3 only. Version

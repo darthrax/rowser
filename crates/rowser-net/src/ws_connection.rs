@@ -4,11 +4,12 @@
 //! frame codec landed at leg 88 (D96 — [`crate::websocket`]) and the opening
 //! handshake at leg 89 (D97 — [`crate::ws_handshake`]). Like those layers it
 //! is **pure**: byte slices in, events + frame intents out — no sockets, no
-//! clocks, no connector (the D66/D96 posture). The transport leg composes
-//! the stack: the D97 handshake pieces ride the socket, this state machine
-//! turns the post-handshake byte stream into messages, and the masking keys
-//! (fresh randomness per frame — RFC 6455 §5.3) ride the transport, which
-//! encodes the outgoing frame intents with [`crate::encode_frame`].
+//! clocks, no connector (the D66/D96 posture). The transport leg (leg 91,
+//! D99 — [`crate::ws_transport`]) composes the stack: the D97 handshake
+//! pieces ride the socket, this state machine turns the post-handshake byte
+//! stream into messages, and the masking keys (fresh randomness per frame —
+//! RFC 6455 §5.3) ride the transport, which encodes the outgoing frame
+//! intents with [`crate::encode_frame`].
 //!
 //! # The modeled semantics
 //!
@@ -223,6 +224,7 @@ impl std::error::Error for WsConnectionError {}
 /// let (frame, _) = decode_frame(&wire).unwrap();
 /// assert_eq!(frame.payload, b"Hi");
 /// ```
+#[derive(Debug)]
 pub struct WsConnection {
     state: WsConnectionState,
     read_buffer: Vec<u8>,

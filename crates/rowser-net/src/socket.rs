@@ -13,7 +13,10 @@
 //! # v0 shape (recorded refinements)
 //!
 //! - One connection per exchange: no connection reuse, no keep-alive, no
-//!   HTTP/2 (the hyper leg), no compression, no cache, no body size limits.
+//!   HTTP/2 (the hyper leg), no compression, no cache, no body size
+//!   limits. The connect+TLS half is extracted as [`SocketConnector::open_stream`]
+//!   (leg 91, D99): the live WebSocket transport rides it — the socket
+//!   stays open across pumps instead of closing with the exchange.
 //! - Trust anchors are caller-injected ([`rustls::RootCertStore`]); the
 //!   production default is [`bundled_roots`] — Mozilla's bundled root set
 //!   (the roots-source decision, docs/decisions.md D69). An explicitly
@@ -44,11 +47,12 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The maximum response-head size the connector buffers (a head beyond it
-/// fails closed; bodies have no limit in v0 — recorded).
-const HEAD_LIMIT: usize = 64 * 1024;
+/// fails closed; bodies have no limit in v0 — recorded). Crate-visible:
+/// the WebSocket handshake's head read rides the same limit (D99).
+pub(crate) const HEAD_LIMIT: usize = 64 * 1024;
 
-/// The per-syscall read buffer size.
-const READ_CHUNK: usize = 8 * 1024;
+/// The per-syscall read buffer size (the WebSocket pump rides it — D99).
+pub(crate) const READ_CHUNK: usize = 8 * 1024;
 
 /// The ring `CryptoProvider` for TLS exchanges (D11 Tier A).
 ///
@@ -79,6 +83,104 @@ pub fn bundled_roots() -> RootCertStore {
     roots
 }
 
+/// A live transport stream: plain TCP (`http:`) or rustls TLS over TCP
+/// (`https:` / `wss:`) — the D67 two-transpose shape behind one stream
+/// type. The live WebSocket transport (D99) owns one across pumps: the
+/// socket stays open for the connection's lifetime instead of closing
+/// with a single exchange.
+#[derive(Debug)]
+pub(crate) enum TransportStream {
+    /// Plain TCP (`http:` / `ws:`).
+    Plain(TcpStream),
+    /// rustls TLS over TCP (`https:` / `wss:`) — boxed (the variant-size
+    /// balance the `large_enum_variant` lint names; the stream is one per
+    /// connection, so the indirection is free).
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl TransportStream {
+    /// Set the read deadline (the D67 timeout posture). A zero duration
+    /// puts the stream in non-blocking mode — the pump shape: an empty
+    /// socket reads as `WouldBlock` instead of blocking (D99). (std rejects
+    /// a zero `set_read_timeout`, so the zero shape rides `set_nonblocking`.)
+    pub(crate) fn set_read_deadline(&mut self, timeout: Duration) -> std::io::Result<()> {
+        if timeout == Duration::ZERO {
+            return self.set_nonblocking(true);
+        }
+        self.set_read_timeout(Some(timeout))
+    }
+
+    /// Put the stream in (or out of) non-blocking mode (the zero-deadline
+    /// shape rides it — D99).
+    pub(crate) fn set_nonblocking(&mut self, nonblocking: bool) -> std::io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.set_nonblocking(nonblocking),
+            Self::Tls(tls) => tls.sock.set_nonblocking(nonblocking),
+        }
+    }
+
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.set_read_timeout(timeout),
+            Self::Tls(tls) => tls.sock.set_read_timeout(timeout),
+        }
+    }
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+/// Read until the response head completes (the D66 read plan's head half —
+/// the HTTP exchange rides it (D67) and the WebSocket handshake rides the
+/// same loop (D99)): an incomplete head keeps reading; the limit fails
+/// closed; EOF before the head completes is [`NetError::IncompleteMessage`]
+/// (the caller's parse would fail closed on the partial bytes anyway).
+pub(crate) fn read_head<S: Read>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    head_limit: usize,
+) -> Result<(ResponseHead, usize), NetError> {
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        match parse_response_head(buf) {
+            Ok((head, consumed)) => return Ok((head, consumed)),
+            // An incomplete head is not yet an error: keep reading.
+            Err(NetError::IncompleteMessage) => {}
+            Err(error) => return Err(error),
+        }
+        if buf.len() > head_limit {
+            return Err(NetError::Connector(format!(
+                "response head exceeds the {head_limit}-byte limit"
+            )));
+        }
+        if read_chunk(stream, &mut chunk, buf)? == 0 {
+            return Err(NetError::IncompleteMessage);
+        }
+    }
+}
+
 /// A [`Connector`] over real sockets: plain TCP for `http:`, rustls TLS for
 /// `https:` (D11 Tier A). One connection per exchange in v0 (no reuse —
 /// recorded).
@@ -106,11 +208,13 @@ impl SocketConnector {
         self.io_timeout = io_timeout;
         self
     }
-}
 
-impl Connector for SocketConnector {
-    fn exchange(&self, request: &Request) -> Result<Vec<u8>, NetError> {
-        let url = &request.url;
+    /// Open a transport stream for a URL (the D67 connect shape): plain TCP
+    /// for `http:`, rustls TLS for `https:`; other schemes fail closed. The
+    /// I/O deadlines ride the stream. The live WebSocket transport (D99)
+    /// rides this seam — the socket stays open across pumps instead of
+    /// closing with a single exchange.
+    pub(crate) fn open_stream(&self, url: &Url) -> Result<TransportStream, NetError> {
         let tls = match url.scheme.as_str() {
             "http" => false,
             "https" => true,
@@ -152,7 +256,7 @@ impl Connector for SocketConnector {
                 Err(error) => last_error = Some(error),
             }
         }
-        let Some(mut tcp) = tcp else {
+        let Some(tcp) = tcp else {
             let detail = last_error
                 .map(|error| error.to_string())
                 .unwrap_or_else(|| "no addresses tried".to_string());
@@ -179,11 +283,19 @@ impl Connector for SocketConnector {
                 })?;
             let conn = rustls::ClientConnection::new(config, server_name)
                 .map_err(|error| NetError::Connector(format!("TLS setup failed: {error}")))?;
-            let mut stream = rustls::StreamOwned::new(conn, tcp);
-            exchange_on(&mut stream, request)
+            Ok(TransportStream::Tls(Box::new(rustls::StreamOwned::new(
+                conn, tcp,
+            ))))
         } else {
-            exchange_on(&mut tcp, request)
+            Ok(TransportStream::Plain(tcp))
         }
+    }
+}
+
+impl Connector for SocketConnector {
+    fn exchange(&self, request: &Request) -> Result<Vec<u8>, NetError> {
+        let mut stream = self.open_stream(&request.url)?;
+        exchange_on(&mut stream, request)
     }
 }
 
@@ -201,30 +313,7 @@ fn exchange_on<S: Read + Write>(stream: &mut S, request: &Request) -> Result<Vec
         .map_err(|error| NetError::Connector(format!("request flush failed: {error}")))?;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
-    let head: ResponseHead;
-    let consumed: usize;
-    loop {
-        match parse_response_head(&buf) {
-            Ok((parsed, count)) => {
-                head = parsed;
-                consumed = count;
-                break;
-            }
-            // An incomplete head is not yet an error: keep reading.
-            Err(NetError::IncompleteMessage) => {}
-            Err(error) => return Err(error),
-        }
-        if buf.len() > HEAD_LIMIT {
-            return Err(NetError::Connector(format!(
-                "response head exceeds the {HEAD_LIMIT}-byte limit"
-            )));
-        }
-        if read_chunk(stream, &mut chunk, &mut buf)? == 0 {
-            // EOF before the head completed: hand back what was read; the
-            // client's parse fails closed (IncompleteMessage).
-            return Ok(buf);
-        }
-    }
+    let (head, consumed) = read_head(stream, &mut buf, HEAD_LIMIT)?;
     let chunked = head.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked")
     });

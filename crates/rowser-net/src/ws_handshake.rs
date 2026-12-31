@@ -7,8 +7,9 @@
 //! needs: the `Sec-WebSocket-Key` nonce gate + the request build, and the
 //! `101 Switching Protocols` response validation (status, `Upgrade`,
 //! `Connection`, and the `Sec-WebSocket-Accept` proof). The live connection
-//! transport (the socket staying open across ticks) rides later legs on the
-//! D66/D67 seams.
+//! transport (the socket staying open across ticks) landed at leg 91 (D99 —
+//! [`crate::ws_transport`]), which rides this layer's pieces over the D67
+//! connector.
 //!
 //! The SHA-1 and base64 primitives are **from-scratch** (the D97 source
 //! decision): both are small, fully specified (FIPS 180-4, RFC 4648), and
@@ -289,8 +290,10 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Standard base64 (RFC 4648 §4) with `=` padding — from-scratch.
-fn base64_encode(data: &[u8]) -> String {
+/// Standard base64 (RFC 4648 §4) with `=` padding — from-scratch. Crate-
+/// visible: the live-connection transport's client-key generation rides the
+/// one alphabet (D99).
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = u32::from(chunk[0]);
