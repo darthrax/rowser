@@ -27,6 +27,14 @@
 //! `appendChild`/`removeChild` pair — over the same hidden `kids`/`parent`
 //! state, with the D83 tick mirroring the mutations into the layout
 //! document at the next tick (the D78/D102 mutation-visibility posture).
+//!
+//! Since D107 the document carries the tree root — the `html` element
+//! over the pre-created `head` and `body` (document > html > (head, body),
+//! the browser shape) — with the `documentElement`/`head`/`title`
+//! accessors over the hidden state: the root scan fails closed on a
+//! tampered root, a removed head reads `null`, and the title reads the
+//! first `title` element in document order (the probe-measured browser
+//! shapes).
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -637,12 +645,18 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
     Ok(node)
 }
 
-/// Builds the `document` object: the pre-created body, the factory/query
-/// methods, the `cookie` accessor, the `URL` and `baseURI` accessors
-/// (the D94/D95 companions — the current document url / the api base
-/// url), and the body→document parent link.
+/// Builds the `document` object: the tree root (the `html` element over
+/// the pre-created `head` and `body` — the D107 browser shape: document >
+/// html > (head, body)), the factory/query methods, the `cookie` accessor,
+/// the `URL`/`baseURI` accessors (the D94/D95 companions — the current
+/// document url / the api base url), the D107 tree-root accessors
+/// (`documentElement`/`head`/`title`), and the root→document parent link.
 fn build_document(context: &mut Context) -> JsResult<JsObject> {
+    let html = build_element(context, "html".to_owned())?;
+    let head = build_element(context, "head".to_owned())?;
     let body = build_element(context, "BODY".to_owned())?;
+    let root_kids = JsArray::new(context)?;
+    root_kids.push(html.clone(), context)?;
     let state = ObjectInitializer::new(context)
         .property(
             JsString::from("kind"),
@@ -650,6 +664,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
             Attribute::all(),
         )
         .property(JsString::from("parent"), JsValue::null(), Attribute::all())
+        .property(
+            JsString::from("kids"),
+            JsObject::from(root_kids),
+            Attribute::all(),
+        )
         .build();
     let create_element = native_function(context, "createElement", create_element_shim);
     let create_text_node = native_function(context, "createTextNode", create_text_node_shim);
@@ -673,6 +692,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
     let cookie_set = native_function(context, "cookie", crate::cookie::cookie_set_shim);
     let url_get = native_function(context, "URL", document_url_get_shim);
     let base_uri_get = native_function(context, "baseURI", document_base_uri_get_shim);
+    let document_element_get =
+        native_function(context, "documentElement", document_element_get_shim);
+    let head_get = native_function(context, "head", document_head_get_shim);
+    let title_get = native_function(context, "title", document_title_get_shim);
+    let title_set = native_function(context, "title", document_title_set_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 9u32, Attribute::all())
@@ -729,17 +753,254 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
             Some(base_uri_get),
             None,
             Attribute::all(),
+        )
+        .accessor(
+            JsString::from("documentElement"),
+            Some(document_element_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("head"),
+            Some(head_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("title"),
+            Some(title_get),
+            Some(title_set),
+            Attribute::all(),
         );
     let document = initializer.build();
     document.set(JsString::from(DOM_STATE_PROPERTY), state, true, context)?;
-    let body_state = node_state(&body, context)?;
-    body_state.set(
+    // The tree-root links: html over the document, head and body over the
+    // root (the D107 browser shape — the body's parent moves from the
+    // document to the root element).
+    let html_state = node_state(&html, context)?;
+    let html_kids = state_kids(&html_state, context)?;
+    html_kids.push(head.clone(), context)?;
+    html_kids.push(body.clone(), context)?;
+    html_state.set(
         JsString::from("parent"),
         JsValue::from(document.clone()),
         true,
         context,
     )?;
+    let head_state = node_state(&head, context)?;
+    head_state.set(
+        JsString::from("parent"),
+        JsValue::from(html.clone()),
+        true,
+        context,
+    )?;
+    let body_state = node_state(&body, context)?;
+    body_state.set(JsString::from("parent"), JsValue::from(html), true, context)?;
     Ok(document)
+}
+
+/// The document's root element (the `html` element) — the tree-root scan
+/// the `documentElement`/`head` accessors and the hydration head mirror
+/// share. Fail-closed (the D56 class): a non-object kids entry, a
+/// non-html element entry, or an exhausted list — the realm always
+/// installs the html root, so its absence is tampering, not a legitimate
+/// null (the recorded v0 posture; the browser's first-element-child
+/// shape diverges on a tampered root).
+pub(crate) fn document_root_element(
+    document: &JsObject,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    let state = node_state(document, context)?;
+    let kids = state_kids(&state, context)?;
+    let length = kids.length(context)?;
+    for position in 0..length {
+        // JS array lengths cap at 2^32-1, so the index always fits an i64.
+        let value = kids.at(position as i64, context)?;
+        let child = value
+            .as_object()
+            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+        let child_state = node_state(&child, context)?;
+        if state_kind(&child_state, context)? == KIND_TEXT {
+            continue;
+        }
+        if state_tag(&child_state, context)? == "HTML" {
+            return Ok(child);
+        }
+        return Err(type_error("the document root is malformed"));
+    }
+    Err(type_error("the document carries no root element"))
+}
+
+/// The document's head element: the first `head` element in the root
+/// element's kids (scan semantics — text entries and non-head elements
+/// skip). `None` when absent — a legitimate removal (the probe-measured
+/// browser shape: a removed head reads null). A non-object kids entry
+/// fails closed (the D56 tamper class).
+pub(crate) fn document_head_element(
+    document: &JsObject,
+    context: &mut Context,
+) -> JsResult<Option<JsObject>> {
+    let root = document_root_element(document, context)?;
+    let state = node_state(&root, context)?;
+    let kids = state_kids(&state, context)?;
+    let length = kids.length(context)?;
+    for position in 0..length {
+        // JS array lengths cap at 2^32-1, so the index always fits an i64.
+        let value = kids.at(position as i64, context)?;
+        let child = value
+            .as_object()
+            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+        let child_state = node_state(&child, context)?;
+        if state_kind(&child_state, context)? != KIND_ELEMENT {
+            continue;
+        }
+        if state_tag(&child_state, context)? == "HEAD" {
+            return Ok(Some(child));
+        }
+    }
+    Ok(None)
+}
+
+/// The first `title` element in the document (pre-order document order —
+/// the probe-measured browser shape: the title search spans the whole
+/// document, not just the head). The iterative stack walk (the
+/// `collect_text` shape) under the shared step cap; a non-object kids
+/// entry fails closed (the D56 class — `push_children_in_reverse` gates).
+fn find_title_element(document: &JsObject, context: &mut Context) -> JsResult<Option<JsObject>> {
+    let state = node_state(document, context)?;
+    let kids = state_kids(&state, context)?;
+    let mut stack = Vec::new();
+    push_children_in_reverse(&kids, &mut stack, context)?;
+    let mut steps = 0u64;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            return Err(type_error("the DOM tree walk hit its step cap"));
+        }
+        let state = node_state(&node, context)?;
+        if state_kind(&state, context)? != KIND_ELEMENT {
+            continue;
+        }
+        if state_tag(&state, context)? == "TITLE" {
+            return Ok(Some(node));
+        }
+        let kids = state_kids(&state, context)?;
+        push_children_in_reverse(&kids, &mut stack, context)?;
+    }
+    Ok(None)
+}
+
+/// Replaces an element's children with a single text node (the
+/// `textContent` setter's element branch and the `document.title` setter
+/// share the shape). An empty text leaves the element childless.
+fn set_element_text(element: &JsObject, text: String, context: &mut Context) -> JsResult<()> {
+    let state = node_state(element, context)?;
+    let replacement = JsArray::new(context)?;
+    state.set(
+        JsString::from("kids"),
+        JsObject::from(replacement),
+        true,
+        context,
+    )?;
+    if !text.is_empty() {
+        let text_node = build_text_node(context, text)?;
+        let text_state = node_state(&text_node, context)?;
+        text_state.set(
+            JsString::from("parent"),
+            JsValue::from(element.clone()),
+            true,
+            context,
+        )?;
+        let kids = state_kids(&state, context)?;
+        kids.push(text_node, context)?;
+    }
+    Ok(())
+}
+
+/// The `document.documentElement` getter: the tree root (the `html`
+/// element — the D107 family). Getter-only (the HTML spec's readonly
+/// shape — the D93/D102/D103/D104 accessor semantics). The read fails
+/// closed on a tampered root (the D56 class — the realm always installs
+/// the root; absence is tampering, not a legitimate null).
+fn document_element_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let document = crate::cookie::require_document(this, context, "documentElement")?;
+    let root = document_root_element(&document, context)?;
+    Ok(JsValue::from(root))
+}
+
+/// The `document.head` getter: the first `head` element in the root's
+/// kids, `null` when absent (the probe-measured browser shape — a
+/// removed head reads null). Getter-only (the accessor semantics above).
+/// The root scan fails closed on a tampered root (the D56 class).
+fn document_head_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let document = crate::cookie::require_document(this, context, "head")?;
+    Ok(match document_head_element(&document, context)? {
+        Some(head) => JsValue::from(head),
+        None => JsValue::null(),
+    })
+}
+
+/// The `document.title` getter: the text of the first `title` element in
+/// the document (the probe-measured browser shape — document order, the
+/// whole document), the empty string when none exists. The walk fails
+/// closed on a tampered entry (the D56 class).
+fn document_title_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let document = crate::cookie::require_document(this, context, "title")?;
+    let mut text = String::new();
+    if let Some(title) = find_title_element(&document, context)? {
+        let state = node_state(&title, context)?;
+        let kids = state_kids(&state, context)?;
+        collect_text(&kids, &mut text, context)?;
+    }
+    Ok(JsValue::from(JsString::from(text)))
+}
+
+/// The `document.title` setter: the found title element's children are
+/// replaced with one text node; without a title element a new one is
+/// appended at the head's end (the probe-measured browser shape); without
+/// a head the setter is inert (no throw — the probe-measured shape). A
+/// non-string value fails closed (the D58/D90 posture — the browser's
+/// ToString coercion is a recorded refinement).
+fn document_title_set_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let document = crate::cookie::require_document(this, context, "title")?;
+    let value = args.get_or_undefined(0);
+    if !value.is_string() {
+        return Err(type_error("the title setter expects a string"));
+    }
+    let text = value
+        .as_string()
+        .map(|text| text.to_std_string_lossy())
+        .unwrap_or_default();
+    if let Some(title) = find_title_element(&document, context)? {
+        set_element_text(&title, text, context)?;
+        return Ok(JsValue::undefined());
+    }
+    if let Some(head) = document_head_element(&document, context)? {
+        let title = build_element(context, "title".to_owned())?;
+        let head_state = node_state(&head, context)?;
+        let kids = state_kids(&head_state, context)?;
+        kids.push(title.clone(), context)?;
+        let title_state = node_state(&title, context)?;
+        title_state.set(JsString::from("parent"), JsValue::from(head), true, context)?;
+        set_element_text(&title, text, context)?;
+    }
+    Ok(JsValue::undefined())
 }
 
 /// The `document.URL` getter: the current document url — the history
@@ -1582,25 +1843,7 @@ fn text_content_set_shim(
             state.set(JsString::from("text"), JsString::from(text), true, context)?;
         }
         KIND_ELEMENT => {
-            let replacement = JsArray::new(context)?;
-            state.set(
-                JsString::from("kids"),
-                JsObject::from(replacement),
-                true,
-                context,
-            )?;
-            if !text.is_empty() {
-                let text_node = build_text_node(context, text)?;
-                let text_state = node_state(&text_node, context)?;
-                text_state.set(
-                    JsString::from("parent"),
-                    JsValue::from(node.clone()),
-                    true,
-                    context,
-                )?;
-                let kids = state_kids(&state, context)?;
-                kids.push(text_node, context)?;
-            }
+            set_element_text(&node, text, context)?;
         }
         _ => return Err(type_error("textContent requires an element or a text node")),
     }
@@ -1847,10 +2090,13 @@ mod tests {
         );
         assert_eq!(
             engine
-                .evaluate("document.nodeType + ',' + (document.body.parentNode === document)")
+                .evaluate(
+                    "document.nodeType + ',' \
+                     + (document.body.parentNode === document.documentElement)"
+                )
                 .expect("valid source evaluates"),
             ScriptValue::String("9,true".to_owned()),
-            "the document carries nodeType 9 and is the body's parent"
+            "the document carries nodeType 9 and the body's parent is the document element"
         );
     }
 
@@ -2851,12 +3097,15 @@ mod tests {
                      p.appendChild(a); \
                      var detached = document.createElement('i'); \
                      (a.parentElement === p) + ',' + \
-                     (document.body.parentElement === null) + ',' + \
+                     (document.body.parentElement === document.documentElement) + ',' + \
+                     (document.documentElement.parentElement === null) + ',' + \
                      (detached.parentElement === null)"
                 )
                 .expect("valid source evaluates"),
-            ScriptValue::String("true,true,true".to_owned()),
-            "parentElement is the parent only when it is an element (the body's parent is the document; a detached node has none)"
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "parentElement is the parent only when it is an element (the body's \
+             parent is the root element; the root's parent is the document, which \
+             is not an element; a detached node has none)"
         );
     }
 
@@ -3335,5 +3584,197 @@ mod tests {
                 "{source} expected a runtime error, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn should_expose_the_document_element_head_and_body_tree_when_installed() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.documentElement.tagName + ',' \
+                     + (document.documentElement.parentNode === document) + ',' \
+                     + document.head.tagName + ',' \
+                     + (document.head.parentNode === document.documentElement) + ',' \
+                     + (document.body.parentNode === document.documentElement) + ',' \
+                     + (document.documentElement === document.documentElement)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("HTML,true,HEAD,true,true,true".to_owned()),
+            "the realm carries the browser tree: document > html > (head, body), with \
+             identity-stable reads"
+        );
+    }
+
+    #[test]
+    fn should_read_the_head_as_null_when_removed_and_readable_again_when_restored() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var head = document.head; \
+                     document.documentElement.removeChild(head); \
+                     var gone = (document.head === null); \
+                     document.documentElement.appendChild(head); \
+                     gone + ',' + (document.head === head)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true".to_owned()),
+            "a removed head reads null (the probe-measured browser shape) and the \
+             restored element reads back with its identity"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_document_root_is_tampered_away() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.__rowser_script_dom.kids = [];")
+            .and_then(|_| engine.evaluate("document.documentElement"))
+            .expect_err("a tampered-away root fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate(
+                "document.__rowser_script_dom.kids.push(42); \
+                 document.documentElement",
+            )
+            .expect_err("a non-object root entry fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate(
+                "var d = document.createElement('div'); \
+                 document.__rowser_script_dom.kids = [d]; \
+                 document.documentElement",
+            )
+            .expect_err("a non-html root element fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_read_the_title_from_the_first_title_element_in_document_order() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var headTitle = document.createElement('title'); \
+                     headTitle.textContent = 'T'; \
+                     document.head.appendChild(headTitle); \
+                     var bodyTitle = document.createElement('title'); \
+                     bodyTitle.textContent = 'B'; \
+                     document.body.appendChild(bodyTitle); \
+                     document.title + ',' + (document.head.lastChild === headTitle) + ',' \
+                     + (document.head.removeChild(headTitle), document.title === 'B')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("T,true,true".to_owned()),
+            "the title reads the first title element in document order — the head \
+             title wins over a body title, and after its removal the body title \
+             reads (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_read_an_empty_title_when_no_title_element_exists() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("JSON.stringify(document.title)")
+                .expect("valid source evaluates"),
+            ScriptValue::String("\"\"".to_owned()),
+            "a document without a title element reads the empty string"
+        );
+    }
+
+    #[test]
+    fn should_replace_the_title_children_when_the_title_setter_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var t = document.createElement('title'); \
+                     t.appendChild(document.createTextNode('x')); \
+                     document.head.appendChild(t); \
+                     document.title = 'new'; \
+                     document.title + ',' + t.childNodes.length + ',' \
+                     + (t.firstChild.textContent === 'new') + ',' \
+                     + (document.head.lastChild === t)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("new,1,true,true".to_owned()),
+            "the setter replaces the found title's children with one text node and \
+             keeps the element's identity and position"
+        );
+    }
+
+    #[test]
+    fn should_append_a_new_title_to_the_head_end_when_the_setter_finds_none() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.title = 'R'; \
+                     var created = document.head.lastChild; \
+                     created.tagName + ',' + created.textContent + ',' \
+                     + (document.title === 'R')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("TITLE,R,true".to_owned()),
+            "without a title element the setter appends a new one at the head's end \
+             (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_be_inert_when_the_title_setter_runs_without_a_head() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.documentElement.removeChild(document.head); \
+                     try { document.title = 'Z'; } catch (e) { window.__threw = e; } \
+                     (window.__threw === undefined) + ',' + JSON.stringify(document.title)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,\"\"".to_owned()),
+            "the setter without a head is inert — no throw, no title (the \
+             probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_title_setter_receives_a_non_string() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.title = 42;")
+            .expect_err("a non-string title fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("title"),
+            "the failure names the binding, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_tampered_entry_in_the_title_walk() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.body.__rowser_script_dom.kids.push(42); document.title")
+            .expect_err("a non-object title-walk entry fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
     }
 }

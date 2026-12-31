@@ -19,9 +19,13 @@
 //! The content convention mirrors the layout root (D34): the first `<body>`
 //! element in document order (pre-order search) supplies the hydrated
 //! content when the parsed document carries one; otherwise every top-level
-//! node lands under the realm body. Doctype and comment nodes never land
-//! (the realm has no such node kinds in v0 — recorded). Hydration replaces
-//! the body's existing content (the page-load semantics).
+//! node lands under the realm body. Since D107 the first `<head>` element
+//! (pre-order search) likewise mirrors its children into the realm head
+//! (cleared first — the page-load semantics); a source without a head
+//! leaves the realm head untouched (the D59 posture). Doctype and comment
+//! nodes never land (the realm has no such node kinds in v0 — recorded).
+//! Hydration replaces the body's and the head's existing content (the
+//! page-load semantics).
 //!
 //! Fail-closed (the D56–D58 class): a realm-operation failure is a
 //! [`ScriptError::Engine`](crate::ScriptError::Engine). The source tree is
@@ -50,8 +54,9 @@ pub(crate) fn hydrate(
     hydrate_inner(context, document).map_err(engine_error)
 }
 
-/// The hydration walk: resolve the realm body, clear it, and mirror the
-/// source content onto it (the worklist keeps every step iterative).
+/// The hydration walk: resolve the realm body, clear it, mirror the
+/// source head onto the realm head (D107) and the source content onto the
+/// body (the worklist keeps every step iterative).
 fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap<usize, JsObject>> {
     let body = realm_body(context, "hydrate into")?;
     clear_children(&body, context)?;
@@ -63,6 +68,14 @@ fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap
     // parent's children are appended in source order within one pass, so
     // the kids lists stay in document order.
     let mut work: Vec<(&[Node], JsObject)> = vec![(content, body)];
+    // D107: the head mirror — the source head's children replace the
+    // realm head's content (the page-load semantics); a source without a
+    // head leaves the realm head untouched.
+    if let Some(head_children) = find_head(document) {
+        let head = realm_head(context, "hydrate into")?;
+        clear_children(&head, context)?;
+        work.push((head_children, head));
+    }
     while let Some((nodes, parent)) = work.pop() {
         for node in nodes {
             match node {
@@ -91,11 +104,7 @@ fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap
 /// `purpose` labels the failure message (the hydration walk and the D83
 /// snapshot walk share the resolution).
 pub(crate) fn realm_body(context: &mut Context, purpose: &str) -> JsResult<JsObject> {
-    let global = context.global_object();
-    let document = global
-        .get(JsString::from("document"), context)?
-        .as_object()
-        .ok_or_else(|| type_error(format!("the realm has no document to {purpose}")))?;
+    let document = realm_document(context, purpose)?;
     let body = document
         .get(JsString::from("body"), context)?
         .as_object()
@@ -105,6 +114,42 @@ pub(crate) fn realm_body(context: &mut Context, purpose: &str) -> JsResult<JsObj
         return Err(type_error("the document body is malformed"));
     }
     Ok(body)
+}
+
+/// Resolves the realm's `document` global as a node (fail-closed on a
+/// missing or replaced document — the D56 class; the body and head
+/// resolutions share it).
+fn realm_document(context: &mut Context, purpose: &str) -> JsResult<JsObject> {
+    let global = context.global_object();
+    global
+        .get(JsString::from("document"), context)?
+        .as_object()
+        .ok_or_else(|| type_error(format!("the realm has no document to {purpose}")))
+}
+
+/// Resolves the realm's head element for the hydration mirror (D107):
+/// fail-closed on a missing document (the D56 class) and on an absent
+/// head — the mirror needs a target, where the `document.head` accessor
+/// reads null (the probe-measured browser shape).
+fn realm_head(context: &mut Context, purpose: &str) -> JsResult<JsObject> {
+    let document = realm_document(context, purpose)?;
+    crate::dom::document_head_element(&document, context)?
+        .ok_or_else(|| type_error("the realm has no head to hydrate into"))
+}
+
+/// The iterative pre-order search for the first `<head>` element's child
+/// list (the D107 head mirror — the `find_body` shape).
+fn find_head(document: &Document) -> Option<&[Node]> {
+    let mut stack: Vec<&Node> = document.children.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        if let Some(element) = node.as_element() {
+            if element.name == "head" {
+                return Some(&element.children);
+            }
+            stack.extend(element.children.iter().rev());
+        }
+    }
+    None
 }
 
 /// Drops the parent's children (the page-load replacement): each child's
@@ -217,7 +262,8 @@ mod tests {
                  + (document.getElementById('main').parentNode === document.body)"
             ),
             ScriptValue::String("DIV,Hello,true".to_owned()),
-            "the realm body carries the source body's content — the head never lands"
+            "the realm body carries the source body's content — the head's content \
+             lands in the realm head (the D107 mirror)"
         );
     }
 
@@ -432,6 +478,88 @@ mod tests {
         assert!(
             matches!(error, ScriptError::Engine(_)),
             "expected an engine failure, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_hydrate_the_head_content_into_the_realm_head_when_the_document_carries_one() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document = parse(
+            "<!DOCTYPE html><html><head><title>T</title>\
+             <meta name=\"v\" content=\"1\"></head><body><p>Hi</p></body></html>",
+        );
+        engine.hydrate(&document).expect("the page hydrates");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "document.head.children.length + ',' \
+                 + (document.head.parentNode === document.documentElement) + ',' \
+                 + document.title + ',' + document.body.textContent"
+            ),
+            ScriptValue::String("2,true,T,Hi".to_owned()),
+            "the source head's children mirror into the realm head and the title \
+             reads through them"
+        );
+    }
+
+    #[test]
+    fn should_clear_the_head_content_when_the_engine_hydrates_again() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .hydrate(&parse(
+                "<html><head><title>T1</title></head><body>a</body></html>",
+            ))
+            .expect("the first page hydrates");
+        engine
+            .hydrate(&parse(
+                "<html><head><title>T2</title></head><body>b</body></html>",
+            ))
+            .expect("the second page hydrates");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "document.title + ',' + document.head.children.length"
+            ),
+            ScriptValue::String("T2,1".to_owned()),
+            "hydration is a page load: the head content is replaced wholesale"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_realm_head_is_removed_before_hydrating_a_head_carrying_page() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .hydrate(&parse("<p>x</p>"))
+            .expect("the first page hydrates");
+        engine
+            .evaluate("document.documentElement.removeChild(document.head);")
+            .expect("valid source evaluates");
+        let error = engine
+            .hydrate(&parse(
+                "<html><head><title>T</title></head><body>b</body></html>",
+            ))
+            .expect_err("a removed realm head fails the head mirror closed");
+        assert!(
+            matches!(error, ScriptError::Engine(_)),
+            "expected an engine failure, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_leave_the_realm_head_alone_when_the_source_carries_no_head() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .hydrate(&parse("<p id=\"p\">x</p>"))
+            .expect("the page hydrates");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "(document.head !== null) + ',' + JSON.stringify(document.title) + ',' \
+                 + document.body.textContent"
+            ),
+            ScriptValue::String("true,\"\",x".to_owned()),
+            "a source without a head leaves the realm head untouched (the D59 \
+             posture for head-less sources)"
         );
     }
 }
