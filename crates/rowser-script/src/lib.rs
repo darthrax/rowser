@@ -38,8 +38,12 @@
 //! attribute-name + attribute-node surface (`getAttributeNames` + the
 //! `attributes` NamedNodeMap v0 + the `Attr` node v0 over the reflected
 //! attribute state, plus the `nodeValue`/`data` text-value reads — the
-//! D105 recorded list's remaining basic-DOM item, D110). The engine type
-//! never leaks past this crate's public API.
+//! D105 recorded list's remaining basic-DOM item, D110), then the
+//! element-aware traversal reads (`firstElementChild`/`lastElementChild`/
+//! `previousElementSibling`/`nextElementSibling` over the hidden `kids`
+//! state — the D105 list's remaining named item and its family
+//! complement, D111). The engine type never leaks past this crate's
+//! public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 

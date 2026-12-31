@@ -50,6 +50,16 @@
 //! on elements and the document — and the attribute-name surface:
 //! `getAttributeNames` + the `attributes` NamedNodeMap v0 + the `Attr`
 //! node v0 (its own module: [`crate::attributes`]).
+//!
+//! Since D111 the element surface carries the element-aware traversal
+//! reads — `firstElementChild`/`lastElementChild`/`previousElementSibling`/
+//! `nextElementSibling` (the D105 recorded list's remaining named item +
+//! its family complement) over the same hidden `kids` state: the edge
+//! reads scan from the edge toward the middle for the first element
+//! child, the sibling reads step past the non-element siblings, and the
+//! four reads are absent on text nodes (the probe-measured browser
+//! shape — the realm keeps the D105 element-only attachment). Read-only
+//! — no mutation rides them.
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -412,6 +422,17 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     let next_sibling_get = native_function(context, "nextSibling", next_sibling_get_shim);
     let previous_sibling_get =
         native_function(context, "previousSibling", previous_sibling_get_shim);
+    let first_element_child_get =
+        native_function(context, "firstElementChild", first_element_child_get_shim);
+    let last_element_child_get =
+        native_function(context, "lastElementChild", last_element_child_get_shim);
+    let previous_element_sibling_get = native_function(
+        context,
+        "previousElementSibling",
+        previous_element_sibling_get_shim,
+    );
+    let next_element_sibling_get =
+        native_function(context, "nextElementSibling", next_element_sibling_get_shim);
     let parent_element_get = native_function(context, "parentElement", parent_element_get_shim);
 
     let mut initializer = ObjectInitializer::new(context);
@@ -598,6 +619,30 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         .accessor(
             JsString::from("previousSibling"),
             Some(previous_sibling_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("firstElementChild"),
+            Some(first_element_child_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("lastElementChild"),
+            Some(last_element_child_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("previousElementSibling"),
+            Some(previous_element_sibling_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("nextElementSibling"),
+            Some(next_element_sibling_get),
             None,
             Attribute::all(),
         )
@@ -1520,6 +1565,27 @@ fn snapshot_kids(kids: &JsArray, element_only: bool, context: &mut Context) -> J
 /// the parent's kids list is a malformed tree — fail closed (the D56
 /// class); a non-object kids entry fails closed likewise.
 fn sibling_at(this: &JsValue, offset: i64, who: &str, context: &mut Context) -> JsResult<JsValue> {
+    sibling_at_step(this, offset, false, who, context)
+}
+
+/// Sibling navigation with an element filter: the node's adjacent
+/// sibling in the parent's kids list (`offset` +1 = next, −1 =
+/// previous), or `null` at the ends, when the node is detached, or
+/// when the parent carries no kids list (the `document`). When
+/// `element_only`, the walk keeps stepping in the `offset` direction
+/// past the non-element entries until it finds an element or runs off
+/// the end (the D111 element-aware sibling reads — the probe-measured
+/// browser shape skips the non-element siblings). A node whose parent
+/// link is set but that is absent from the parent's kids list is a
+/// malformed tree — fail closed (the D56 class); a non-object kids
+/// entry fails closed likewise.
+fn sibling_at_step(
+    this: &JsValue,
+    offset: i64,
+    element_only: bool,
+    who: &str,
+    context: &mut Context,
+) -> JsResult<JsValue> {
     let (node, state, _kind) = require_tree_node(this, who, context)?;
     let Some(parent) = state_parent(&state, context)? else {
         return Ok(JsValue::null());
@@ -1545,15 +1611,22 @@ fn sibling_at(this: &JsValue, offset: i64, who: &str, context: &mut Context) -> 
             "the DOM node is not in its parent's children list",
         ));
     };
-    let target = found as i64 + offset;
-    if target < 0 || target >= length as i64 {
-        return Ok(JsValue::null());
+    let mut target = found as i64 + offset;
+    while target >= 0 && target < length as i64 {
+        let value = kids.at(target, context)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+        if !element_only {
+            return Ok(JsValue::from(object));
+        }
+        let child_state = node_state(&object, context)?;
+        if state_kind(&child_state, context)? == KIND_ELEMENT {
+            return Ok(JsValue::from(object));
+        }
+        target += offset;
     }
-    let value = kids.at(target, context)?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| type_error("the DOM children list is malformed"))?;
-    Ok(JsValue::from(object))
+    Ok(JsValue::null())
 }
 
 /// The `document.createElement(tag)` method: builds one element node. The
@@ -2344,6 +2417,75 @@ fn last_child_get_shim(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     edge_child_get_shim(this, -1, "lastChild", context)
+}
+
+/// The `firstElementChild`/`lastElementChild` reader: `edge` 0 =
+/// first, −1 = last, scanning the kids list from that edge toward the
+/// middle and returning the first **element** child (the D111
+/// element-aware edge reads — the probe-measured browser shape skips
+/// the non-element children). `null` when no element child exists;
+/// a non-object entry fails closed (the D56 tamper class).
+fn edge_element_child_get_shim(
+    this: &JsValue,
+    edge: i64,
+    who: &str,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_node, state, _kind) = require_tree_node(this, who, context)?;
+    let kids = state_kids(&state, context)?;
+    let length = kids.length(context)?;
+    let mut index = if edge == 0 { 0_i64 } else { length as i64 - 1 };
+    let step = if edge == 0 { 1_i64 } else { -1_i64 };
+    while index >= 0 && index < length as i64 {
+        let value = kids.at(index, context)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+        let child_state = node_state(&object, context)?;
+        if state_kind(&child_state, context)? == KIND_ELEMENT {
+            return Ok(JsValue::from(object));
+        }
+        index += step;
+    }
+    Ok(JsValue::null())
+}
+
+/// The `firstElementChild` getter: the first element child or `null`.
+fn first_element_child_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    edge_element_child_get_shim(this, 0, "firstElementChild", context)
+}
+
+/// The `lastElementChild` getter: the last element child or `null`.
+fn last_element_child_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    edge_element_child_get_shim(this, -1, "lastElementChild", context)
+}
+
+/// The `previousElementSibling` getter: the previous element sibling
+/// or `null` (the D111 element-aware sibling read).
+fn previous_element_sibling_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_at_step(this, -1, true, "previousElementSibling", context)
+}
+
+/// The `nextElementSibling` getter: the next element sibling or
+/// `null` (the D111 element-aware sibling read).
+fn next_element_sibling_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_at_step(this, 1, true, "nextElementSibling", context)
 }
 
 /// The `hasChildNodes` getter: whether the node carries any children
@@ -3621,6 +3763,177 @@ mod tests {
             .evaluate(
                 "var get = Object.getOwnPropertyDescriptor(document.body, 'childNodes').get; \
                  get.call({});",
+            )
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_read_first_and_last_element_child_and_null_when_no_element_children() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var t1 = document.createTextNode('t1'); \
+                     var a = document.createElement('span'); \
+                     var t2 = document.createTextNode('t2'); \
+                     var b = document.createElement('b'); \
+                     p.appendChild(t1); p.appendChild(a); p.appendChild(t2); p.appendChild(b); \
+                     var to = document.createElement('i'); \
+                     to.appendChild(document.createTextNode('x')); \
+                     var em = document.createElement('u'); \
+                     (p.firstElementChild === a) + ',' + (p.lastElementChild === b) + ',' + \
+                     (to.firstElementChild === null) + ',' + (to.lastElementChild === null) + ',' + \
+                     (em.firstElementChild === null) + ',' + (em.lastElementChild === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true,true".to_owned()),
+            "firstElementChild/lastElementChild read the element children and null when \n             no element child exists (the D111 element-aware edge reads)"
+        );
+    }
+
+    #[test]
+    fn should_skip_non_element_siblings_when_reading_element_siblings() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var t1 = document.createTextNode('t1'); \
+                     var a = document.createElement('span'); \
+                     var t2 = document.createTextNode('t2'); \
+                     var b = document.createElement('b'); \
+                     p.appendChild(t1); p.appendChild(a); p.appendChild(t2); p.appendChild(b); \
+                     (a.previousElementSibling === null) + ',' + (a.nextElementSibling === b) + ',' + \
+                     (b.previousElementSibling === a) + ',' + (b.nextElementSibling === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "previousElementSibling/nextElementSibling skip the non-element siblings \n             and null at the ends (the D111 element-aware sibling reads)"
+        );
+    }
+
+    #[test]
+    fn should_return_null_element_reads_when_detached() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var d = document.createElement('s'); \
+                     (d.firstElementChild === null) + ',' + (d.lastElementChild === null) + ',' + \
+                     (d.previousElementSibling === null) + ',' + (d.nextElementSibling === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "a detached element reads null on every element-aware read"
+        );
+    }
+
+    #[test]
+    fn should_leave_the_element_reads_absent_on_text_nodes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var t = document.createTextNode('x'); \
+                     ('firstElementChild' in t) + ',' + ('lastElementChild' in t) + ',' + \
+                     ('previousElementSibling' in t) + ',' + ('nextElementSibling' in t) + ',' + \
+                     typeof t.firstElementChild + ',' + typeof t.nextElementSibling"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("false,false,false,false,undefined,undefined".to_owned()),
+            "the four element-aware reads are absent on text nodes (the probe-measured \n             browser shape — the realm keeps the D105 element-only attachment)"
+        );
+    }
+
+    #[test]
+    fn should_be_getter_only_for_the_element_reads_sloppy_ignored_and_strict_throwing() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var p = document.createElement('div'); \
+                 var a = document.createElement('span'); \
+                 p.appendChild(a); \
+                 p.firstElementChild = 'x'; \
+                 p.previousElementSibling = 'y'; \
+                 window.__kept = (p.firstElementChild === a) + ',' + (p.previousElementSibling === null);"
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__kept").expect("valid source"),
+            ScriptValue::String("true,true".to_owned()),
+            "a sloppy-mode assignment is silently ignored (the D93/D102 accessor shape)"
+        );
+        let error = engine
+            .evaluate(
+                "'use strict'; \
+                 var p = document.createElement('div'); \
+                 p.firstElementChild = 'x';",
+            )
+            .expect_err("a strict-mode assignment throws");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_element_reads_run_over_a_tampered_children_list() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // The D56 tamper class: a non-object entry in the kids list fails
+        // the element-aware reads closed instead of serving a wrong node.
+        let sources = [
+            "var p = document.createElement('div'); \
+             var a = document.createElement('span'); \
+             var t = document.createTextNode('x'); \
+             p.appendChild(a); p.appendChild(t); \
+             p.__rowser_script_dom.kids[0] = 42; \
+             p.firstElementChild;",
+            "var p = document.createElement('div'); \
+             var t = document.createTextNode('x'); \
+             p.appendChild(t); \
+             p.__rowser_script_dom.kids[0] = 'nope'; \
+             p.lastElementChild;",
+            "var p = document.createElement('div'); \
+             var a = document.createElement('span'); \
+             p.appendChild(a); \
+             p.__rowser_script_dom.kids[1] = 42; \
+             a.nextElementSibling;",
+        ];
+        for source in sources {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_borrowed_element_read_receiver() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // The accessors must exist first (a proper red — otherwise the
+        // absent-descriptor `TypeError` rides, the D103/D104 noted class).
+        assert_eq!(
+            engine
+                .evaluate(
+                    "(Object.getOwnPropertyDescriptor(document.body, 'firstElementChild') !== undefined) + ',' + \
+                     (Object.getOwnPropertyDescriptor(document.body, 'nextElementSibling') !== undefined)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true".to_owned()),
+            "the element-aware accessors are installed on elements"
+        );
+        let error = engine
+            .evaluate(
+                "var get = Object.getOwnPropertyDescriptor(document.body, 'firstElementChild').get; \
+                 get.call({});"
             )
             .expect_err("a borrowed receiver fails closed");
         assert!(
