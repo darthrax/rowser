@@ -29,7 +29,10 @@
 //! globals over the `rowser-storage` store's data shape — the in-memory
 //! mirror + the typed write-queue drain, D79), then the realm snapshot
 //! (the realm tree mirrored back into a `rowser-dom` document + the
-//! canonical signature — the realm→layout wiring, D83). The engine type
+//! canonical signature — the realm→layout wiring, D83), then the
+//! realm-side `WebSocket` global over the hidden store + the lifecycle
+//! delivery seam (the plan §1 JS-APIs floor's WebSocket item's realm
+//! surface — the D96–D99 net layers' consumer, D100). The engine type
 //! never leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
@@ -50,9 +53,11 @@ mod snapshot;
 mod storage;
 mod timers;
 mod url;
+mod websocket;
 mod xhr;
 
 pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
 pub use fetch::{FetchOutcome, PendingFetch};
 pub use snapshot::RealmSnapshot;
 pub use storage::{StorageWrite, StorageWriteKind, StorageWriteOp};
+pub use websocket::{WsOpenRequest, WsSend, WsSendRequest};

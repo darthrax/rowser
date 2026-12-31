@@ -92,13 +92,14 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use rowser_layout::TextContext;
 use rowser_net::{
-    CookieJar, CspPolicy, Method, Request, RequestSite, SocketConnector, Url, bundled_roots,
-    cors_response_check, csp_connect_check, is_mixed_content, is_simple_request, parse_set_cookie,
+    CookieJar, CspPolicy, LiveWebSocket, Method, Request, RequestSite, SocketConnector, Url,
+    WsEvent, WsMessage, bundled_roots, cors_response_check, csp_connect_check, is_mixed_content,
+    is_simple_request, parse_set_cookie,
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
     FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, StorageWriteKind,
-    StorageWriteOp,
+    StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest,
 };
 use rowser_shell::{NavError, Navigation, NavigationResult};
 use rowser_storage::Storage;
@@ -160,6 +161,22 @@ impl fmt::Display for WindowError {
 impl std::error::Error for WindowError {}
 
 /// Application state for the windowed run.
+/// One live WebSocket session (leg 92, D100): the D99 transport session
+/// together with the realm instance's store id it serves. The sessions
+/// die with the realm (the realm restarts per navigation — the D94
+/// posture).
+struct WsSession {
+    id: u32,
+    socket: LiveWebSocket,
+}
+
+/// The WebSocket pump interval (leg 92, D100): while live sessions
+/// exist, the tick re-arms at this interval — the v0 shape has no socket
+/// readiness notification (the D99 transport is caller-driven), so the
+/// loop polls the sessions at a fixed cadence (the D74 host-driven clock
+/// shape; the recorded refinement).
+const WS_PUMP_INTERVAL: Duration = Duration::from_millis(50);
+
 struct WindowApp {
     /// Instant at which the loop exits itself; `None` runs until the window
     /// closes.
@@ -255,6 +272,18 @@ struct WindowApp {
     /// gate: the jar's `revision` counts inserts; the save points write
     /// only when it moved past this value).
     cookies_saved_revision: u64,
+    /// The WebSocket connector (leg 92, D100): the D99 transport's
+    /// connector for the realm's `WebSocket` opens — the URL entry shares
+    /// one production connector with the navigation surface; the
+    /// file/default entries carry none — their opens fail as error events
+    /// (the D76 client-less posture).
+    ws_connector: Option<Arc<SocketConnector>>,
+    /// The live WebSocket sessions (leg 92, D100): the D99 transport
+    /// sessions the realm's `WebSocket` instances ride — keyed by the
+    /// realm instance's store id. The tick pumps them every pass they
+    /// live; they die with the realm (the realm restarts per navigation
+    /// — the D94 posture).
+    ws_sessions: Vec<WsSession>,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
     scroll: ScrollState,
@@ -309,11 +338,12 @@ impl WindowApp {
     }
 
     /// One windowed event-loop tick (leg 66, D74 + leg 67, D75 + leg 71,
-    /// D79 + leg 76, D84): advance the realm's virtual clock to the wall
-    /// time since the surface was built, fire the due timers, drain the
-    /// queued fetch requests, drain the queued storage writes, apply the
-    /// queued `document.cookie` writes and re-push the jar's visible
-    /// header, and drain microtasks.
+    /// D79 + leg 76, D84 + leg 92, D100): advance the realm's virtual
+    /// clock to the wall time since the surface was built, fire the due
+    /// timers, drain the queued fetch requests, drain the queued storage
+    /// writes, apply the queued `document.cookie` writes and re-push the
+    /// jar's visible header, drain the queued WebSocket opens/sends and
+    /// pump the live sessions, and drain microtasks.
     /// Report-and-continue (the D26/D73 posture): each failing step
     /// reports and the window survives — a throwing timer's pass ends at
     /// the D56 semantics (its entry is consumed; the remaining due timers
@@ -359,6 +389,11 @@ impl WindowApp {
         // drain's Set-Cookie headers land host-side; the mirror tracks
         // the jar).
         self.drain_cookies();
+        // D100: the WebSocket drain — the tick bridges the realm's queued
+        // WebSocket opens/sends onto the D99 transport and pumps the live
+        // sessions (the lifecycle comes back through the realm's delivery
+        // seam — readyState + the on* handlers).
+        self.drain_websockets();
         if let Some(script) = self.script.as_mut()
             && let Err(err) = script.run_jobs()
         {
@@ -758,6 +793,217 @@ impl WindowApp {
         self.script = Some(script);
     }
 
+    /// One windowed WebSocket drain pass (leg 92, D100): the tick bridges
+    /// the realm's queued WebSocket opens and sends onto the D99
+    /// transport — opens connect through the production connector (the
+    /// URL entry shares the navigation surface's connector; a page
+    /// without one fails its opens as error events — the D76 client-less
+    /// posture), sends ride the live sessions, and every live session
+    /// pumps (the non-blocking shape — an empty socket reads as no data,
+    /// the D99 posture). The lifecycle comes back through the realm's
+    /// delivery seam (readyState + the on* handlers). Report-and-continue
+    /// (the D26 posture): a seam failure reports and the window survives.
+    fn drain_websockets(&mut self) {
+        // The opens: parse, connect, deliver the open (the pump pass
+        // below carries the seed + the first frames).
+        let opens = {
+            let Some(script) = self.script.as_mut() else {
+                return;
+            };
+            match script.take_websocket_opens() {
+                Ok(opens) => opens,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the script tick could not read pending WebSocket opens ({err})"
+                    );
+                    return;
+                }
+            }
+        };
+        for open in opens {
+            self.open_websocket(open);
+        }
+        // The sends: ride the live sessions (an unknown id — the realm
+        // replaced the instance or the entry was tampered — skips, the
+        // D56 posture).
+        let sends = {
+            let Some(script) = self.script.as_mut() else {
+                return;
+            };
+            match script.take_websocket_sends() {
+                Ok(sends) => sends,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the script tick could not read pending WebSocket sends ({err})"
+                    );
+                    return;
+                }
+            }
+        };
+        for send in sends {
+            self.apply_websocket_send(send);
+        }
+        // The pumps: every live session drains its socket, the events
+        // come back through the delivery seam, and the dead sessions
+        // leave the list.
+        self.pump_websockets();
+    }
+
+    /// Opens one queued WebSocket (leg 92, D100): parse the url, connect
+    /// through the connector, and deliver the open; every failure
+    /// delivers the browser's failure pairing (error + close 1006 — the
+    /// D99 abnormal-closure territory).
+    fn open_websocket(&mut self, open: WsOpenRequest) {
+        let Some(connector) = self.ws_connector.as_ref() else {
+            self.fail_websocket(open.id, "the window has no WebSocket client for this page");
+            return;
+        };
+        let url = match Url::parse(&open.url) {
+            Ok(url) => url,
+            Err(err) => {
+                self.fail_websocket(open.id, &format!("the WebSocket url is invalid: {err}"));
+                return;
+            }
+        };
+        match LiveWebSocket::connect(connector, &url) {
+            Ok(socket) => {
+                self.ws_sessions.push(WsSession {
+                    id: open.id,
+                    socket,
+                });
+                self.deliver_ws(open.id, "open", |script| {
+                    script.deliver_websocket_open(open.id)
+                });
+            }
+            Err(err) => {
+                self.fail_websocket(open.id, &err.to_string());
+            }
+        }
+    }
+
+    /// Applies one queued WebSocket send (leg 92, D100): the text rides
+    /// `send_text`, the close rides `send_close` (the D98 state
+    /// machine's gates — the realm's boundary gates already passed); a
+    /// send failure delivers the failure pairing. An unknown id skips
+    /// (the realm replaced the instance or the entry was tampered — the
+    /// D56 posture).
+    fn apply_websocket_send(&mut self, send: WsSendRequest) {
+        let is_close = matches!(send.send, WsSend::Close(..));
+        let result = {
+            let Some(session) = self
+                .ws_sessions
+                .iter_mut()
+                .find(|session| session.id == send.id)
+            else {
+                return;
+            };
+            match send.send {
+                WsSend::Text(text) => session.socket.send_text(&text),
+                WsSend::Close(code, reason) => session.socket.send_close(code, &reason),
+            }
+        };
+        if let Err(err) = result {
+            self.fail_websocket(send.id, &err.to_string());
+            return;
+        }
+        // The close moved the session to Closing (the D98 state — the
+        // realm's readyState follows through the delivery seam).
+        if is_close {
+            self.deliver_ws(send.id, "closing", |script| {
+                script.deliver_websocket_closing(send.id)
+            });
+        }
+    }
+
+    /// Delivers one WebSocket failure (leg 92, D100): the browser's
+    /// pairing — `onerror` first, then `onclose` with 1006 and no clean
+    /// close (the D99 abnormal-closure territory).
+    fn fail_websocket(&mut self, id: u32, message: &str) {
+        eprintln!("rowser-app: the WebSocket {id} failed: {message}");
+        self.deliver_ws(id, "error", |script| script.deliver_websocket_error(id));
+        self.deliver_ws(id, "close", |script| {
+            script.deliver_websocket_close(id, Some(1006), "", false)
+        });
+    }
+
+    /// One delivery-seam call with the D26 report-and-continue posture.
+    fn deliver_ws(
+        &mut self,
+        id: u32,
+        what: &'static str,
+        deliver: impl FnOnce(&mut JsEngine) -> Result<(), ScriptError>,
+    ) {
+        let Some(script) = self.script.as_mut() else {
+            return;
+        };
+        if let Err(err) = deliver(script) {
+            eprintln!(
+                "rowser-app: the script tick could not deliver the WebSocket {what} to {id} ({err})"
+            );
+        }
+    }
+
+    /// Pumps every live WebSocket session (leg 92, D100): the
+    /// non-blocking drain (the D99 posture — an empty socket reads as no
+    /// data), the events come back through the delivery seam (a binary
+    /// message decodes lossily to UTF-8 — the D75 body posture), and the
+    /// dead sessions leave the list (the socket closes with the session
+    /// — the D99 no-leak posture).
+    fn pump_websockets(&mut self) {
+        let mut index = 0;
+        while index < self.ws_sessions.len() {
+            let id = self.ws_sessions[index].id;
+            let pump = {
+                let session = &mut self.ws_sessions[index];
+                session.socket.pump()
+            };
+            match pump {
+                Ok(events) => {
+                    for event in events {
+                        match event {
+                            WsEvent::Message(WsMessage::Text(text)) => {
+                                self.deliver_ws(id, "message", move |script| {
+                                    script.deliver_websocket_message(id, &text)
+                                });
+                            }
+                            WsEvent::Message(WsMessage::Binary(bytes)) => {
+                                let text = String::from_utf8_lossy(&bytes).into_owned();
+                                self.deliver_ws(id, "message", move |script| {
+                                    script.deliver_websocket_message(id, &text)
+                                });
+                            }
+                            WsEvent::Closed(close) => {
+                                // The close handshake completed — the
+                                // close was clean (the D98 posture; the
+                                // empty echo reads the 1005 pseudo-code
+                                // through the realm seam).
+                                let (code, reason) = match close {
+                                    Some((code, reason)) => (Some(code), reason),
+                                    None => (None, String::new()),
+                                };
+                                self.deliver_ws(id, "close", move |script| {
+                                    script.deliver_websocket_close(id, code, &reason, true)
+                                });
+                            }
+                        }
+                    }
+                    let closed = { self.ws_sessions[index].socket.is_closed() };
+                    if closed {
+                        self.ws_sessions.remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
+                Err(err) => {
+                    // The dead session leaves the list; the socket
+                    // closed with it (the D99 no-leak posture).
+                    self.ws_sessions.remove(index);
+                    self.fail_websocket(id, &err.to_string());
+                }
+            }
+        }
+    }
+
     /// Persists the cookie file when the jar changed (D80): the save
     /// points (link navigation, form submission, the fetch drain, the
     /// exit flush) ride it. Without a navigation surface (the
@@ -846,7 +1092,11 @@ impl WindowApp {
         });
         let fetch_wake = self.has_pending_fetches().then(Instant::now);
         let nav_wake = self.has_pending_navigation().then(Instant::now);
-        [timer_wake, fetch_wake, nav_wake, self.deadline]
+        // D100: the live WebSocket sessions re-arm the loop at the pump
+        // interval — the v0 shape has no socket readiness notification
+        // (the D99 transport is caller-driven; the recorded refinement).
+        let ws_wake = (!self.ws_sessions.is_empty()).then(|| Instant::now() + WS_PUMP_INTERVAL);
+        [timer_wake, fetch_wake, nav_wake, ws_wake, self.deadline]
             .into_iter()
             .flatten()
             .min()
@@ -1666,6 +1916,10 @@ impl WindowApp {
     /// degrade policy — the new document never partially replaces the
     /// old).
     fn apply_navigated_result(&mut self, result: NavigationResult) {
+        // D100: the realm restarts per navigation — the live WebSocket
+        // sessions die with it (the D94 posture; the recorded refinement:
+        // no cross-navigation survival).
+        self.ws_sessions.clear();
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
@@ -2579,6 +2833,7 @@ pub(crate) fn run(
         cookies_saved_revision,
         csp,
         csp_report_only,
+        ws_connector,
     ) = match url {
         Some(url) => {
             // D80: the profile cookie file loads before the first
@@ -2589,8 +2844,12 @@ pub(crate) fn run(
             let cookie_path = profile_cookies_path();
             let jar = load_profile_cookies(cookie_path.as_deref());
             let saved_revision = jar.revision();
-            let mut nav =
-                Navigation::with_jar(Arc::new(SocketConnector::new(bundled_roots())), jar);
+            // D100: one production connector rides both the navigation
+            // surface and the WebSocket drain (the D99 transport shares
+            // the D67 connect shape — one trust store, one timeout
+            // posture).
+            let connector = Arc::new(SocketConnector::new(bundled_roots()));
+            let mut nav = Navigation::with_jar(connector.clone(), jar);
             let resolved = resolve_url_page(url, &mut nav, initial_scroll)?;
             (
                 resolved.page,
@@ -2602,11 +2861,23 @@ pub(crate) fn run(
                 saved_revision,
                 resolved.csp,
                 resolved.csp_report_only,
+                Some(connector),
             )
         }
         None => {
             let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
-            (page, scroll, framebuffer, None, None, None, 0, None, None)
+            (
+                page,
+                scroll,
+                framebuffer,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+            )
         }
     };
     // D60 + D73 + D79 + D84: the page's script surface — the fresh engine,
@@ -2659,6 +2930,8 @@ pub(crate) fn run(
         cookie_host,
         cookie_path,
         cookies_saved_revision,
+        ws_connector,
+        ws_sessions: Vec::new(),
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -2720,10 +2993,14 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream as StdTcpStream};
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use rowser_net::{
+        WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame, ws_accept_key,
+    };
     use rowser_render::Color;
 
     #[test]
@@ -2830,6 +3107,8 @@ mod tests {
             cookie_host,
             cookie_path: None,
             cookies_saved_revision: 0,
+            ws_connector: None,
+            ws_sessions: Vec::new(),
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -3334,6 +3613,350 @@ mod tests {
             .expect("the windowed app owns a script surface")
             .evaluate(&format!("window.{name}"))
             .expect("valid source")
+    }
+
+    /// Builds a windowed app over `html` with a WebSocket connector (the
+    /// D100 test shape — the URL entry shares the production connector;
+    /// [`app_over`] carries none, the file/default posture).
+    fn app_websocket(html: &str) -> WindowApp {
+        let mut app = app_over(html);
+        app.ws_connector = Some(Arc::new(SocketConnector::new(bundled_roots())));
+        app
+    }
+
+    /// Spawns a localhost WebSocket server (the D99 test-server shape).
+    /// Each accepted connection: the handshake is ridden for the test
+    /// (the 101 response depends on the generated client key — the
+    /// server extracts it and answers with the D97 accept), then
+    /// `handle` drives the connection; the server thread ends when
+    /// `handle` returns `false`. Returns the bound port.
+    fn spawn_ws_server(handle: impl Fn(usize, &mut StdTcpStream) -> bool + Send + 'static) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test server bind");
+        let port = listener
+            .local_addr()
+            .expect("test server local addr")
+            .port();
+        std::thread::spawn(move || {
+            let mut index = 0;
+            while let Ok((mut stream, _peer)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set read timeout");
+                let Some(head) = read_request_head(&mut stream) else {
+                    index += 1;
+                    continue;
+                };
+                let Some(key) = extract_client_key_opt(&head) else {
+                    index += 1;
+                    continue;
+                };
+                let response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    ws_accept_key(&key)
+                );
+                if stream.write_all(response.as_bytes()).is_err()
+                    || stream.flush().is_err()
+                    || !handle(index, &mut stream)
+                {
+                    break;
+                }
+                index += 1;
+            }
+        });
+        port
+    }
+
+    /// Reads one request head (up to the blank line) from the stream.
+    fn read_request_head(stream: &mut StdTcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while stream.read(&mut byte).map(|n| n > 0).unwrap_or(false) {
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                return Some(buf);
+            }
+        }
+        None
+    }
+
+    /// The client key from a request head, or `None`.
+    fn extract_client_key_opt(request: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(request);
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("Sec-WebSocket-Key: ") {
+                return Some(value.trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// Reads one WebSocket frame from the stream (the test-server side).
+    fn read_ws_frame(stream: &mut StdTcpStream) -> Option<WsFrame> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            match decode_frame(&buf) {
+                Ok((frame, _)) => return Some(frame),
+                Err(WsError::Incomplete) => {}
+                Err(_) => return None,
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Ticks until the predicate holds or the deadline passes (the
+    /// test-side wait shape — the localhost timing needs a bounded wait,
+    /// not a sleep guess; the D99 `pump_until` sibling).
+    fn tick_until(app: &mut WindowApp, predicate: impl Fn(&mut WindowApp) -> bool) {
+        let start = Instant::now();
+        let mut elapsed = 0u64;
+        while !predicate(app) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the tick deadline passed without the predicate"
+            );
+            app.tick_scripts_at(elapsed);
+            elapsed += 10;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn should_open_a_websocket_and_deliver_a_message_through_onmessage() {
+        // The D100 chain end-to-end: the page script constructs the
+        // socket, the tick's drain connects it through the D99 transport,
+        // the server's text frame rides the pump, and `onmessage` fires
+        // with the event data.
+        let port = spawn_ws_server(|_index, stream| {
+            // Server → client: a text frame.
+            let frame = encode_frame(WsOpcode::Text, b"hi", None).unwrap();
+            stream.write_all(&frame).ok();
+            stream.flush().ok();
+            // Hold the connection until the client drops it (the D99
+            // lesson: a FIN in the same pump as the frame would race the
+            // message delivery).
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).map(|n| n > 0).unwrap_or(false) {}
+            false
+        });
+        let html = format!(
+            "<script>var ws = new WebSocket('ws://127.0.0.1:{port}/'); \
+             ws.onmessage = function (e) {{ window.__msg = e.data; \
+                                        window.__rs = ws.readyState; }};</script>"
+        );
+        let mut app = app_websocket(&html);
+        tick_until(&mut app, |app| {
+            matches!(
+                realm_flag(app, "__msg"),
+                rowser_script::ScriptValue::String(_)
+            )
+        });
+        assert_eq!(
+            realm_flag(&mut app, "__msg"),
+            rowser_script::ScriptValue::String("hi".to_owned()),
+            "the server's text frame rides the pump into `onmessage`"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__rs"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the session stays OPEN after the message"
+        );
+        assert!(
+            app.next_wake().is_some(),
+            "the live session re-arms the loop's next wake (D100)"
+        );
+    }
+
+    #[test]
+    fn should_deliver_the_open_event_and_the_ready_state() {
+        let port = spawn_ws_server(|_index, stream| {
+            // Hold the connection until the client drops it.
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).map(|n| n > 0).unwrap_or(false) {}
+            false
+        });
+        let html = format!(
+            "<script>var ws = new WebSocket('ws://127.0.0.1:{port}/'); \
+             window.__rs0 = ws.readyState; \
+             ws.onopen = function (e) {{ \
+                 window.__rs = ws.readyState; \
+                 window.__this_rs = this.readyState; \
+                 window.__type = e.type; \
+             }};</script>"
+        );
+        let mut app = app_websocket(&html);
+        tick_until(&mut app, |app| {
+            !matches!(
+                realm_flag(app, "__type"),
+                rowser_script::ScriptValue::Undefined
+            )
+        });
+        assert_eq!(
+            realm_flag(&mut app, "__rs0"),
+            rowser_script::ScriptValue::Number(0.0),
+            "the instance starts CONNECTING"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__rs"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the open delivery moves the instance to OPEN"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__this_rs"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the handler runs with the instance as `this`"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__type"),
+            rowser_script::ScriptValue::String("open".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_send_and_close_gracefully() {
+        let port = spawn_ws_server(|_index, stream| {
+            // Client → server: the masked text frame (RFC 6455 §5.3).
+            let frame = read_ws_frame(stream).expect("the client's frame");
+            assert!(frame.masked, "the client masks (RFC 6455 §5.3)");
+            assert_eq!(frame.opcode, WsOpcode::Text);
+            assert_eq!(frame.payload, b"hello");
+            // Server → client: the close — the handshake completes and
+            // `onclose` fires with the echoed status (the D98 posture).
+            let close =
+                encode_frame(WsOpcode::Close, &build_close_payload(1000, "bye"), None).unwrap();
+            stream.write_all(&close).ok();
+            stream.flush().ok();
+            // Hold until the client drops it (the echo + the FIN ride the
+            // hold — the server does not race the delivery).
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).map(|n| n > 0).unwrap_or(false) {}
+            false
+        });
+        let html = format!(
+            "<script>var ws = new WebSocket('ws://127.0.0.1:{port}/'); \
+             ws.onopen = function () {{ ws.send('hello'); ws.close(1000, 'bye'); }}; \
+             ws.onclose = function (e) {{ \
+                 window.__closed = e.code + ':' + e.reason + ':' + e.wasClean; \
+             }};</script>"
+        );
+        let mut app = app_websocket(&html);
+        tick_until(&mut app, |app| {
+            matches!(
+                realm_flag(app, "__closed"),
+                rowser_script::ScriptValue::String(_)
+            )
+        });
+        assert_eq!(
+            realm_flag(&mut app, "__closed"),
+            rowser_script::ScriptValue::String("1000:bye:true".to_owned()),
+            "the send rode the session and the close handshake completed clean"
+        );
+        assert!(
+            app.ws_sessions.is_empty(),
+            "the dead session leaves the list"
+        );
+    }
+
+    #[test]
+    fn should_kill_the_live_sessions_when_the_realm_is_replaced() {
+        // D100 + D94: the realm restarts per navigation — the live
+        // WebSocket sessions die with it (the recorded refinement: no
+        // cross-navigation survival).
+        let port = spawn_ws_server(|_index, stream| {
+            // Hold until the client drops it (the realm replacement
+            // drops the session — the read ends, the server thread ends).
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).map(|n| n > 0).unwrap_or(false) {}
+            false
+        });
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/b.html", "<b>BC</b>")]);
+        let mut app = app_navigating(
+            &format!(
+                "<script>var ws = new WebSocket('ws://127.0.0.1:{port}/');</script>\
+                 <a href=\"http://nav.test/b.html\">AB</a>"
+            ),
+            mock,
+            None,
+        );
+        app.ws_connector = Some(Arc::new(SocketConnector::new(bundled_roots())));
+        // Open the session.
+        tick_until(&mut app, |app| !app.ws_sessions.is_empty());
+        assert_eq!(app.ws_sessions.len(), 1, "the session is live");
+        // Navigate — the realm is replaced (the D68 posture).
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(
+            app.ws_sessions.is_empty(),
+            "the realm replacement kills the sessions"
+        );
+    }
+
+    #[test]
+    fn should_fail_the_connection_when_the_page_has_no_client() {
+        // The file/default posture (the D76 client-less shape): no
+        // connector — the open fails as the browser's error-then-close
+        // pairing (1006, not clean).
+        let mut app = app_over(
+            "<script>var ws = new WebSocket('ws://example.test/'); \
+             ws.onerror = function (e) { window.__err = e.type; }; \
+             ws.onclose = function (e) { \
+                 window.__code = e.code; \
+                 window.__clean = e.wasClean; \
+             };</script>",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__err"),
+            rowser_script::ScriptValue::String("error".to_owned())
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__code"),
+            rowser_script::ScriptValue::Number(1006.0),
+            "the failure pairing closes with 1006"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__clean"),
+            rowser_script::ScriptValue::Boolean(false)
+        );
+        assert!(
+            app.ws_sessions.is_empty(),
+            "a failed open leaves no session"
+        );
+    }
+
+    #[test]
+    fn should_fail_the_connection_when_the_connect_fails() {
+        // The transport failure shape (the D99 taxonomy): the connector
+        // refuses — the open fails as the error-then-close pairing.
+        let mut app = app_websocket(
+            "<script>var ws = new WebSocket('ws://127.0.0.1:1/'); \
+             ws.onerror = function () { window.__err = 1; }; \
+             ws.onclose = function (e) { window.__code = e.code; };</script>",
+        );
+        tick_until(&mut app, |app| {
+            matches!(
+                realm_flag(app, "__code"),
+                rowser_script::ScriptValue::Number(_)
+            )
+        });
+        assert_eq!(
+            realm_flag(&mut app, "__err"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the connect failure fires `onerror`"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__code"),
+            rowser_script::ScriptValue::Number(1006.0),
+            "the failure pairing closes with 1006"
+        );
+        assert!(
+            app.ws_sessions.is_empty(),
+            "the dead session leaves the list"
+        );
     }
 
     #[test]
