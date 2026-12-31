@@ -70,6 +70,17 @@
 //! propagation path walks its ancestor chain; the at-target phase reads
 //! 2). `click()` is **not** attached — Text is not an HTMLElement (the
 //! probe-measured browser shape).
+//!
+//! Since D120 the attribute surface rides the HTML attribute-name rule
+//! — the attribute-name comparison is ASCII case-insensitive: every
+//! write (`setAttribute`, the NamedNodeMap's `setNamedItem` via its
+//! construction-lowercased Attr names) stores the name ASCII-lowercased
+//! and every lookup (`getAttribute`/`hasAttribute`/`removeAttribute`/
+//! `getNamedItem`/`removeNamedItem`) lowercases the given name before
+//! the state read (the probe-measured browser shape — `foÖO` keeps its
+//! `Ö`: ASCII only). The parsed names ride the parser's lowercased
+//! contract — one lowercase model across the hydration and script
+//! surfaces.
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -321,6 +332,19 @@ pub(crate) fn require_string(value: &JsValue, who: &str) -> JsResult<String> {
         .as_string()
         .map(|text| text.to_std_string_lossy())
         .unwrap_or_default())
+}
+
+/// The HTML attribute-name rule (the D58 recorded item, D120): the
+/// attribute-name comparison is ASCII case-insensitive. Every attribute
+/// write stores the name ASCII-lowercased and every attribute lookup
+/// lowercases the given name before the state read (the probe-measured
+/// browser shape — `setAttribute('fooBAR','1')` stores `foobar` and
+/// `getAttribute('FOOBAR')` reads it; `foÖO` keeps its `Ö`: the
+/// lowercasing is ASCII-only, no full-Unicode pass). The parsed names
+/// ride the parser's lowercased contract — the same model. Non-ASCII
+/// characters ride as given on both sides.
+pub(crate) fn attribute_name_key(name: &str) -> JsString {
+    JsString::from(name.to_ascii_lowercase())
 }
 
 /// Resolves `this` as a tree node — an element or a text node — and
@@ -2192,7 +2216,7 @@ fn get_attribute_shim(
     let name = require_string(args.get_or_undefined(0), "getAttribute")?;
     let state = node_state(&element, context)?;
     let attrs = state_attrs(&state, context)?;
-    let value = attrs.get(JsString::from(name), context)?;
+    let value = attrs.get(attribute_name_key(&name), context)?;
     if value.is_undefined() {
         return Ok(JsValue::null());
     }
@@ -2218,7 +2242,7 @@ fn set_attribute_shim(
     }
     let state = node_state(&element, context)?;
     let attrs = state_attrs(&state, context)?;
-    attrs.set(JsString::from(name), value.clone(), true, context)?;
+    attrs.set(attribute_name_key(&name), value.clone(), true, context)?;
     Ok(JsValue::undefined())
 }
 
@@ -2233,7 +2257,7 @@ fn has_attribute_shim(
     let name = require_string(args.get_or_undefined(0), "hasAttribute")?;
     let state = node_state(&element, context)?;
     let attrs = state_attrs(&state, context)?;
-    let value = attrs.get(JsString::from(name), context)?;
+    let value = attrs.get(attribute_name_key(&name), context)?;
     Ok(JsValue::from(!value.is_undefined()))
 }
 
@@ -2248,7 +2272,7 @@ fn remove_attribute_shim(
     let name = require_string(args.get_or_undefined(0), "removeAttribute")?;
     let state = node_state(&element, context)?;
     let attrs = state_attrs(&state, context)?;
-    attrs.delete_property_or_throw(JsString::from(name), context)?;
+    attrs.delete_property_or_throw(attribute_name_key(&name), context)?;
     Ok(JsValue::undefined())
 }
 
@@ -2859,6 +2883,118 @@ mod tests {
         assert!(
             matches!(error, ScriptError::Runtime(_)),
             "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_lowercase_the_attribute_name_when_set_attribute_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('fooBAR', '1'); \
+                     el.getAttributeNames().join(',') + '|' + el.attributes.item(0).name + '|' \
+                         + el.getAttribute('foobar')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("foobar|foobar|1".to_owned()),
+            "the write site ASCII-lowercases the name (the D58 recorded HTML attribute-name \
+             rule — the probe-measured browser shape: setAttribute('fooBAR','1') stores \
+             foobar)"
+        );
+    }
+
+    #[test]
+    fn should_read_an_attribute_case_insensitively_when_get_attribute_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('foo', '2'); \
+                     el.getAttribute('FOO') + ',' + el.getAttribute('fOo') + ',' \
+                         + (el.getAttribute('FOOBAR') === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2,2,true".to_owned()),
+            "the read site lowercases the given name (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_find_and_remove_an_attribute_case_insensitively_when_the_rule_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('bar', '1'); \
+                     var has = el.hasAttribute('BAR'); \
+                     el.removeAttribute('BAR'); \
+                     has + ',' + el.hasAttribute('bar') + ',' \
+                         + (el.getAttribute('bar') === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,false,true".to_owned()),
+            "hasAttribute and removeAttribute ride the lowercased lookup (the probe-measured \
+             browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_keep_non_ascii_characters_in_the_attribute_name() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('foÖO', '1'); \
+                     el.attributes.item(0).name + ',' + el.getAttribute('FOÖO') + ',' \
+                         + el.getAttribute('foÖo') + ',' + (el.getAttribute('fooo') === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("foÖo,1,1,true".to_owned()),
+            "the lowercasing is ASCII-only — Ö rides as given, the ASCII O lowercases (the \
+             probe-measured browser shape: foÖO stores foÖo)"
+        );
+    }
+
+    #[test]
+    fn should_replace_the_same_lowercased_name_when_set_attribute_runs_twice() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('dup', '1'); \
+                     el.setAttribute('DUP', '2'); \
+                     el.getAttributeNames().join(',') + '|' + el.getAttribute('dup') + '|' \
+                         + el.getAttributeNames().length"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("dup|2|1".to_owned()),
+            "the lowercased name rides the same key — the second set replaces the first (the \
+             probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_class_list_surface_consistent_over_the_lowercased_class_name() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('CLASS', 'p q'); \
+                     var has = el.classList.contains('q'); \
+                     el.classList.add('r'); \
+                     el.className + '|' + el.getAttribute('class') + '|' + has"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("p q r|p q r|true".to_owned()),
+            "the classList cache and the className reflection ride the lowercased 'class' \
+             name (the probe-measured browser shape)"
         );
     }
 

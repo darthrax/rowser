@@ -58,8 +58,11 @@
 //! registration is not re-added; the D57/D61 recorded deduplication item
 //! closes, D116), then the `queueMicrotask` global (the callback rides
 //! the same microtask FIFO as the promise jobs — the D56 recorded
-//! item closes, D117). The engine type never leaks past this
-//! crate's public API.
+//! item closes, D117), then the HTML attribute-name rule (the
+//! attribute-name comparison is ASCII case-insensitive — every write
+//! stores the name lowercased and every lookup lowercases the given name;
+//! the D58 recorded item closes, D120). The engine type never leaks past
+//! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 

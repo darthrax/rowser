@@ -562,4 +562,44 @@ mod tests {
              posture for head-less sources)"
         );
     }
+
+    #[test]
+    fn should_read_the_parsed_attributes_by_their_lowercased_names() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .hydrate(&parse("<div ID=x class=p>text</div>"))
+            .expect("the page hydrates");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var d = document.body.firstChild; \
+                 d.attributes.item(0).name + '|' + d.getAttribute('id') + '|' \
+                     + d.getAttribute('class')"
+            ),
+            ScriptValue::String("id|x|p".to_owned()),
+            "the parsed names ride the parser's lowercased contract (the semantic pin — the \
+             attribute-name rule must not break the hydration path)"
+        );
+    }
+
+    #[test]
+    fn should_read_the_parser_lowercased_name_consistent_with_the_script_surface() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .hydrate(&parse("<div ID=x class=p>text</div>"))
+            .expect("the page hydrates");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var d = document.body.firstChild; \
+                 d.getAttribute('ID') + '|' + d.attributes.item(0).name + '|' \
+                     + d.getAttribute('class') + '|' \
+                     + (d.setAttribute('CLASS', 'q'), d.className)"
+            ),
+            ScriptValue::String("x|id|p|q".to_owned()),
+            "the parsed names and the script surface share one lowercase model: the case- \
+             insensitive read finds the parsed id, and the mixed-case set replaces the \
+             parsed class (the probe-measured E shape)"
+        );
+    }
 }

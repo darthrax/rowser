@@ -1,6 +1,10 @@
 //! The attribute-name + attribute-node surface (the D105 recorded
 //! refinement list's `getAttributeNames`/`attributes` item — leg 102,
-//! D110).
+//! D110). Since D120 the lookups ride the HTML attribute-name rule —
+//! `getNamedItem`/`removeNamedItem` ASCII-lowercase the given name before
+//! the state read (the D120 rule; `setNamedItem` stores under the Attr's
+//! construction-lowercased name — the Attr nodes build from the stored
+//! keys).
 //!
 //! `element.getAttributeNames()` reads the static name list in realm key
 //! order (the D83 recorded iteration posture); `element.attributes` reads
@@ -33,8 +37,8 @@ use boa_engine::{
 };
 
 use crate::dom::{
-    KIND_ELEMENT, native_function, node_state, require_element, require_string, state_attrs,
-    state_kind, type_error,
+    KIND_ELEMENT, attribute_name_key, native_function, node_state, require_element, require_string,
+    state_attrs, state_kind, type_error,
 };
 
 /// The per-element hidden property carrying its `attributes` map. The
@@ -185,7 +189,7 @@ fn require_attr_map_element(
 
 /// The attribute-state names in realm key order (non-string keys skip —
 /// the `clone_single_node` shape; the realm only ever writes string
-/// names through `setAttribute`).
+/// names through `setAttribute` — ASCII-lowercased, the D120 rule).
 fn attr_keys(state: &boa_engine::JsObject, context: &mut Context) -> JsResult<Vec<JsString>> {
     let attrs = state_attrs(state, context)?;
     let mut names = Vec::new();
@@ -479,7 +483,7 @@ fn map_get_named_item_shim(
     let name = require_string(args.get_or_undefined(0), "getNamedItem")?;
     let state = node_state(&element, context)?;
     let attrs = state_attrs(&state, context)?;
-    let name_js = JsString::from(name.clone());
+    let name_js = attribute_name_key(&name);
     let value = attrs.get(name_js.clone(), context)?;
     if value.is_undefined() {
         return Ok(JsValue::null());
@@ -503,7 +507,7 @@ fn map_remove_named_item_shim(
     let name = require_string(args.get_or_undefined(0), "removeNamedItem")?;
     let state = node_state(&element, context)?;
     let attrs = state_attrs(&state, context)?;
-    let name_js = JsString::from(name.clone());
+    let name_js = attribute_name_key(&name);
     let value = attrs.get(name_js.clone(), context)?;
     if value.is_undefined() {
         return Err(type_error(format!(
@@ -805,5 +809,46 @@ mod tests {
                 "{source} expected a runtime error, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn should_match_the_named_node_map_lookup_case_insensitively() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('zz', 'z'); \
+                     el.setAttribute('qq', 'q'); \
+                     var a = el.attributes.getNamedItem('ZZ'); \
+                     var rm = el.attributes.removeNamedItem('QQ'); \
+                     a.name + ',' + a.value + ',' + rm.name + ',' + el.hasAttribute('qq')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("zz,z,qq,false".to_owned()),
+            "getNamedItem and removeNamedItem match the stored names case-insensitively and \
+             the returned Attrs carry the stored name (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_set_named_item_round_trip_over_the_lowercased_names() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     el.setAttribute('AbC', '1'); \
+                     var attr = el.attributes.getNamedItem('ABC'); \
+                     var prev = el.attributes.setNamedItem(attr); \
+                     (prev === null) + ',' + attr.name + ',' \
+                         + el.getAttributeNames().join(',') + ',' + el.getAttribute('abc')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("false,abc,abc,1".to_owned()),
+            "the round trip rides the lowercased name: set stores abc, the case-insensitive \
+             getNamedItem finds it, and setNamedItem re-applies the Attr's stored name (the \
+             probe-measured shape)"
+        );
     }
 }
