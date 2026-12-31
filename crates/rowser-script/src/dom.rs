@@ -21,6 +21,12 @@
 //! these bindings. Hydration from a parsed HTML document (D59) and the
 //! windowed click→dispatch wiring (D60) ride atop this surface; the
 //! propagation walk (D61) reads the `parent` links these bindings maintain.
+//!
+//! Since D106 the element surface carries the mutation family —
+//! `insertBefore`/`replaceChild`/`cloneNode`/`contains` atop the
+//! `appendChild`/`removeChild` pair — over the same hidden `kids`/`parent`
+//! state, with the D83 tick mirroring the mutations into the layout
+//! document at the next tick (the D78/D102 mutation-visibility posture).
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -319,6 +325,10 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     // context mutably (the events.rs precedent).
     let append_child = native_function(context, "appendChild", append_child_shim);
     let remove_child = native_function(context, "removeChild", remove_child_shim);
+    let insert_before = native_function(context, "insertBefore", insert_before_shim);
+    let replace_child = native_function(context, "replaceChild", replace_child_shim);
+    let clone_node = native_function(context, "cloneNode", clone_node_shim);
+    let contains = native_function(context, "contains", contains_shim);
     let get_attribute = native_function(context, "getAttribute", get_attribute_shim);
     let set_attribute = native_function(context, "setAttribute", set_attribute_shim);
     let has_attribute = native_function(context, "hasAttribute", has_attribute_shim);
@@ -376,6 +386,18 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
             remove_child,
             Attribute::all(),
         )
+        .property(
+            JsString::from("insertBefore"),
+            insert_before,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("replaceChild"),
+            replace_child,
+            Attribute::all(),
+        )
+        .property(JsString::from("cloneNode"), clone_node, Attribute::all())
+        .property(JsString::from("contains"), contains, Attribute::all())
         .property(
             JsString::from("getAttribute"),
             get_attribute,
@@ -770,24 +792,12 @@ fn document_base_uri_get_shim(
 /// was found; the list is rebuilt without it (arrays have no in-place
 /// removal in the safe API — O(n), recorded).
 fn detach(parent: &JsObject, child: &JsObject, context: &mut Context) -> JsResult<bool> {
+    let Some(found) = kids_position(parent, child, context)? else {
+        return Ok(false);
+    };
     let state = node_state(parent, context)?;
     let kids = state_kids(&state, context)?;
     let length = kids.length(context)?;
-    let mut found = None;
-    for position in 0..length {
-        // JS array lengths cap at 2^32-1, so the index always fits an i64.
-        let value = kids.at(position as i64, context)?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
-        if object == *child {
-            found = Some(position);
-            break;
-        }
-    }
-    let Some(found) = found else {
-        return Ok(false);
-    };
     let mut kept = Vec::new();
     for position in 0..length {
         if position == found {
@@ -806,6 +816,208 @@ fn detach(parent: &JsObject, child: &JsObject, context: &mut Context) -> JsResul
         context,
     )?;
     Ok(true)
+}
+
+/// The index of `child` in `parent`'s children list, or `None` when
+/// absent. Every kids entry must be a node object — a non-object entry
+/// fails closed (the D56 tamper class).
+fn kids_position(
+    parent: &JsObject,
+    child: &JsObject,
+    context: &mut Context,
+) -> JsResult<Option<u64>> {
+    let state = node_state(parent, context)?;
+    let kids = state_kids(&state, context)?;
+    let length = kids.length(context)?;
+    for position in 0..length {
+        // JS array lengths cap at 2^32-1, so the index always fits an i64.
+        let value = kids.at(position as i64, context)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+        if object == *child {
+            return Ok(Some(position));
+        }
+    }
+    Ok(None)
+}
+
+/// Rebuilds `parent`'s children list with `node` inserted at `position`
+/// (the list rebuild — the `detach` shape; arrays have no in-place insert
+/// in the safe API). `position` may equal the list length (the append
+/// slot).
+fn kids_with_inserted(
+    parent: &JsObject,
+    position: u64,
+    node: &JsObject,
+    context: &mut Context,
+) -> JsResult<()> {
+    let state = node_state(parent, context)?;
+    let kids = state_kids(&state, context)?;
+    let length = kids.length(context)?;
+    let mut rebuilt = Vec::new();
+    for slot in 0..=length {
+        if slot == position {
+            rebuilt.push(JsValue::from(node.clone()));
+        }
+        if slot < length {
+            rebuilt.push(kids.at(slot as i64, context)?);
+        }
+    }
+    let replacement = JsArray::new(context)?;
+    for value in rebuilt {
+        replacement.push(value, context)?;
+    }
+    state.set(
+        JsString::from("kids"),
+        JsObject::from(replacement),
+        true,
+        context,
+    )?;
+    Ok(())
+}
+
+/// Whether `target` appears in the pre-order walk over `kids`' subtree
+/// (the iterative walk — the `collect_text` shape; the step cap rides — a
+/// tampered tree fails closed instead of hanging).
+fn kids_tree_contains(kids: &JsArray, target: &JsObject, context: &mut Context) -> JsResult<bool> {
+    let mut stack = Vec::new();
+    push_children_in_reverse(kids, &mut stack, context)?;
+    let mut steps = 0u64;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            return Err(type_error("the DOM tree walk hit its step cap"));
+        }
+        if node == *target {
+            return Ok(true);
+        }
+        let state = node_state(&node, context)?;
+        if state_kind(&state, context)? == KIND_ELEMENT {
+            let child_kids = state_kids(&state, context)?;
+            push_children_in_reverse(&child_kids, &mut stack, context)?;
+        }
+    }
+    Ok(false)
+}
+
+/// The cycle guard (the `appendChild` walk shape): `node` must not be
+/// `parent` itself or one of its ancestors — a tampered or cyclic tree
+/// fails closed instead of building a cycle (the `MAX_WALK_STEPS` cap
+/// rides the walk).
+fn reject_ancestor_cycle(
+    parent: &JsObject,
+    node: &JsObject,
+    who: &str,
+    context: &mut Context,
+) -> JsResult<()> {
+    if node == parent {
+        return Err(type_error(format!("{who} cannot move a node into itself")));
+    }
+    let mut current = Some(parent.clone());
+    let mut steps = 0u64;
+    while let Some(current_node) = current {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            return Err(type_error("the DOM parent chain is malformed"));
+        }
+        if current_node == *node {
+            return Err(type_error(format!(
+                "{who} cannot move a node into its own ancestor chain"
+            )));
+        }
+        let state = node_state(&current_node, context)?;
+        current = state_parent(&state, context)?;
+    }
+    Ok(())
+}
+
+/// Builds one clone of a single node (the shallow half): an element clone
+/// rebuilds via [`build_element`] (the single element-construction site —
+/// the D102 posture) with the attribute table copied entry-by-entry (the
+/// realm key order — the D83 posture; non-string keys cannot arise from
+/// the gated setters and are skipped); a text clone rebuilds the text.
+/// A tampered non-string attribute value fails closed (the D56 class).
+fn clone_single_node(node: &JsObject, context: &mut Context) -> JsResult<JsObject> {
+    let state = node_state(node, context)?;
+    match state_kind(&state, context)? {
+        KIND_ELEMENT => {
+            let tag = state_tag(&state, context)?;
+            let clone = build_element(context, tag)?;
+            let attrs = state_attrs(&state, context)?;
+            let clone_state = node_state(&clone, context)?;
+            let clone_attrs = state_attrs(&clone_state, context)?;
+            for key in attrs.own_property_keys(context)? {
+                let name = match key {
+                    boa_engine::property::PropertyKey::String(text) => text,
+                    _ => continue,
+                };
+                let value = attrs.get(name.clone(), context)?;
+                if !value.is_string() {
+                    return Err(type_error("the attribute value is malformed"));
+                }
+                let text = value
+                    .as_string()
+                    .map(|text| text.to_std_string_lossy())
+                    .unwrap_or_default();
+                clone_attrs.set(name, JsValue::from(JsString::from(text)), true, context)?;
+            }
+            Ok(clone)
+        }
+        KIND_TEXT => {
+            let text = state_text(&state, context)?;
+            build_text_node(context, text)
+        }
+        _ => Err(type_error("cloneNode expects an element or a text node")),
+    }
+}
+
+/// Builds the clone of `root`'s subtree: a shallow clone rebuilds the node
+/// alone; a deep clone rebuilds every descendant iteratively (the step cap
+/// rides — a tampered deep tree fails closed instead of overflowing the
+/// Rust stack). Parent links are rebuilt on the clones; the clones carry
+/// distinct identity (the D56 hidden-state discipline — a cloned element
+/// carries fresh `classList`/`style` caches, the D78/D102 identity
+/// posture; event listeners are not cloned — the D57 per-target store).
+fn clone_subtree(root: &JsObject, deep: bool, context: &mut Context) -> JsResult<JsObject> {
+    let clone = clone_single_node(root, context)?;
+    if !deep {
+        return Ok(clone);
+    }
+    let mut stack: Vec<(JsObject, JsObject)> = vec![(root.clone(), clone.clone())];
+    let mut steps = 0u64;
+    while let Some((original, clone_node)) = stack.pop() {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            return Err(type_error("the DOM tree walk hit its step cap"));
+        }
+        let state = node_state(&original, context)?;
+        if state_kind(&state, context)? != KIND_ELEMENT {
+            continue;
+        }
+        let kids = state_kids(&state, context)?;
+        let length = kids.length(context)?;
+        let clone_state = node_state(&clone_node, context)?;
+        let clone_kids = state_kids(&clone_state, context)?;
+        for position in 0..length {
+            // JS array lengths cap at 2^32-1, so the index always fits an i64.
+            let value = kids.at(position as i64, context)?;
+            let child = value
+                .as_object()
+                .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+            let child_clone = clone_single_node(&child, context)?;
+            let child_clone_state = node_state(&child_clone, context)?;
+            child_clone_state.set(
+                JsString::from("parent"),
+                JsValue::from(clone_node.clone()),
+                true,
+                context,
+            )?;
+            clone_kids.push(child_clone.clone(), context)?;
+            stack.push((child, child_clone));
+        }
+    }
+    Ok(clone)
 }
 
 /// Pushes an array's children onto a walk stack in reverse, so a
@@ -1064,6 +1276,178 @@ fn remove_child_shim(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     let child_state = node_state(&child, context)?;
     child_state.set(JsString::from("parent"), JsValue::null(), true, context)?;
     Ok(JsValue::from(child))
+}
+
+/// The `element.insertBefore(newNode, referenceNode)` method: links
+/// `newNode` before `referenceNode` and returns it. A null or undefined
+/// reference appends at the end (the browser shape — the probe-measured
+/// shape). The new node is detached from its old parent first (the move);
+/// it cannot be the element itself or one of its ancestors (the cycle
+/// guard — v0 fails closed instead of building a cycle). `referenceNode`
+/// must be a current child (fail closed otherwise — the browser's
+/// NotFoundError rides a plain `TypeError` in v0, the D76 taxonomy
+/// posture). A reference equal to the new node is a no-op returning the
+/// node (the probe-measured conservative shape).
+fn insert_before_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let parent = require_element(this, context, "insertBefore")?;
+    let new_node = args
+        .get_or_undefined(0)
+        .as_object()
+        .ok_or_else(|| type_error("insertBefore expects an element or a text node"))?;
+    require_node(&new_node, context, "insertBefore")?;
+    let reference = args.get_or_undefined(1);
+    if reference.is_null() || reference.is_undefined() {
+        reject_ancestor_cycle(&parent, &new_node, "insertBefore", context)?;
+        if let Some(old_parent) = state_parent(&node_state(&new_node, context)?, context)? {
+            detach(&old_parent, &new_node, context)?;
+        }
+        let parent_state = node_state(&parent, context)?;
+        let kids = state_kids(&parent_state, context)?;
+        kids.push(new_node.clone(), context)?;
+        let new_node_state = node_state(&new_node, context)?;
+        new_node_state.set(
+            JsString::from("parent"),
+            JsValue::from(parent),
+            true,
+            context,
+        )?;
+        return Ok(JsValue::from(new_node));
+    }
+    let reference_node = reference
+        .as_object()
+        .ok_or_else(|| type_error("insertBefore expects a node reference, null, or undefined"))?;
+    require_node(&reference_node, context, "insertBefore")?;
+    if reference_node == new_node {
+        return Ok(JsValue::from(new_node));
+    }
+    reject_ancestor_cycle(&parent, &new_node, "insertBefore", context)?;
+    if let Some(old_parent) = state_parent(&node_state(&new_node, context)?, context)? {
+        detach(&old_parent, &new_node, context)?;
+    }
+    let Some(position) = kids_position(&parent, &reference_node, context)? else {
+        return Err(type_error(
+            "insertBefore expects a reference that is one of the element's children",
+        ));
+    };
+    kids_with_inserted(&parent, position, &new_node, context)?;
+    let new_node_state = node_state(&new_node, context)?;
+    new_node_state.set(
+        JsString::from("parent"),
+        JsValue::from(parent),
+        true,
+        context,
+    )?;
+    Ok(JsValue::from(new_node))
+}
+
+/// The `element.replaceChild(newChild, oldChild)` method: replaces
+/// `oldChild` with `newChild` in place and returns `oldChild`. `newChild`
+/// is detached from its old parent first (the move — a new child inside
+/// the old child's subtree moves out, the probe-measured shape). A new
+/// child equal to the old child is a no-op returning the old child (the
+/// probe-measured shape). `oldChild` must be a current child (fail closed
+/// otherwise — the browser's NotFoundError rides a plain `TypeError` in
+/// v0). The new child cannot be the element itself or one of its
+/// ancestors (the cycle guard — v0 fails closed).
+fn replace_child_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let parent = require_element(this, context, "replaceChild")?;
+    let new_child = args
+        .get_or_undefined(0)
+        .as_object()
+        .ok_or_else(|| type_error("replaceChild expects an element or a text node"))?;
+    require_node(&new_child, context, "replaceChild")?;
+    let old_child = args
+        .get_or_undefined(1)
+        .as_object()
+        .ok_or_else(|| type_error("replaceChild expects an element or a text node"))?;
+    require_node(&old_child, context, "replaceChild")?;
+    if new_child == old_child {
+        return Ok(JsValue::from(old_child));
+    }
+    reject_ancestor_cycle(&parent, &new_child, "replaceChild", context)?;
+    if kids_position(&parent, &old_child, context)?.is_none() {
+        return Err(type_error(
+            "replaceChild expects one of the element's children",
+        ));
+    }
+    if let Some(old_parent) = state_parent(&node_state(&new_child, context)?, context)? {
+        detach(&old_parent, &new_child, context)?;
+    }
+    let Some(position) = kids_position(&parent, &old_child, context)? else {
+        return Err(type_error(
+            "replaceChild expects one of the element's children",
+        ));
+    };
+    detach(&parent, &old_child, context)?;
+    kids_with_inserted(&parent, position, &new_child, context)?;
+    let new_child_state = node_state(&new_child, context)?;
+    new_child_state.set(
+        JsString::from("parent"),
+        JsValue::from(parent),
+        true,
+        context,
+    )?;
+    let old_child_state = node_state(&old_child, context)?;
+    old_child_state.set(JsString::from("parent"), JsValue::null(), true, context)?;
+    Ok(JsValue::from(old_child))
+}
+
+/// The `element.cloneNode(deep)` method: rebuilds the element (the
+/// attribute table copied; the kids list empty for a shallow clone) or,
+/// for a deep clone, the whole subtree with distinct identity. The deep
+/// flag is boolean-only in v0 (absent/null read shallow — the browser's
+/// ToBoolean coercion is a recorded refinement); a non-boolean fails
+/// closed. The clone is detached (the browser shape).
+fn clone_node_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let element = require_element(this, context, "cloneNode")?;
+    let deep_value = args.get_or_undefined(0);
+    let deep = if deep_value.is_undefined() || deep_value.is_null() {
+        false
+    } else if deep_value.is_boolean() {
+        deep_value.as_boolean().unwrap_or(false)
+    } else {
+        return Err(type_error("cloneNode expects a boolean deep flag"));
+    };
+    Ok(JsValue::from(clone_subtree(&element, deep, context)?))
+}
+
+/// The `element.contains(other)` method: whether `other` is the element
+/// itself or one of its descendants (the inclusive shape). Null and
+/// undefined read `false` (the browser's nullable shape — the
+/// probe-measured shape); a non-node argument fails closed with a
+/// `TypeError` (the browser's shape — the probe-measured shape). A
+/// tampered kids entry fails closed through the walk (the D56 class).
+fn contains_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let element = require_element(this, context, "contains")?;
+    let other = args.get_or_undefined(0);
+    if other.is_null() || other.is_undefined() {
+        return Ok(JsValue::from(false));
+    }
+    let other_object = other
+        .as_object()
+        .ok_or_else(|| type_error("contains expects a node"))?;
+    let other_state = node_state(&other_object, context)?;
+    if state_kind(&other_state, context)? == KIND_DOCUMENT {
+        return Ok(JsValue::from(false));
+    }
+    if other_object == element {
+        return Ok(JsValue::from(true));
+    }
+    let state = node_state(&element, context)?;
+    let kids = state_kids(&state, context)?;
+    Ok(JsValue::from(kids_tree_contains(
+        &kids,
+        &other_object,
+        context,
+    )?))
 }
 
 /// The `element.getAttribute(name)` method: the attribute value or `null`
@@ -2593,5 +2977,363 @@ mod tests {
             matches!(error, ScriptError::Runtime(_)),
             "expected a runtime error, got {error:?}"
         );
+    }
+
+    #[test]
+    fn should_insert_a_child_before_a_reference_and_report_the_parent_and_identity() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // The methods must exist first (a proper red — otherwise the
+        // absent-surface `TypeError` rides, the D103/D104/D105 noted class).
+        assert_eq!(
+            engine
+                .evaluate(
+                    "typeof document.body.insertBefore === 'function' && \
+                     typeof document.body.replaceChild === 'function' && \
+                     typeof document.body.cloneNode === 'function' && \
+                     typeof document.body.contains === 'function'"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the mutation-family methods are installed on elements"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var holder = document.createElement('div'); \
+                     var a = document.createElement('a'); \
+                     var b = document.createElement('b'); \
+                     var c = document.createElement('c'); \
+                     holder.appendChild(a); \
+                     holder.appendChild(b); \
+                     var returned = holder.insertBefore(c, a); \
+                     (returned === c) + ',' + (holder.firstChild === c) + ',' + \
+                     (c.nextSibling === a) + ',' + (c.parentNode === holder)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "insertBefore places the node before the reference and links the parent"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var old = document.createElement('div'); \
+                     var moving = document.createElement('m'); \
+                     old.appendChild(moving); \
+                     var anchor = document.createElement('an'); \
+                     document.body.appendChild(anchor); \
+                     document.body.insertBefore(moving, anchor); \
+                     (old.childNodes.length === 0) + ',' + (moving.nextSibling === anchor) + \
+                     ',' + (moving.parentNode === document.body)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true".to_owned()),
+            "insertBefore moves a node already in the tree"
+        );
+    }
+
+    #[test]
+    fn should_append_when_the_insert_before_reference_is_null_or_undefined() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var x = document.createElement('x'); \
+                     var y = document.createElement('y'); \
+                     var z = document.createElement('z'); \
+                     document.body.appendChild(x); \
+                     document.body.insertBefore(y, null); \
+                     document.body.insertBefore(z, undefined); \
+                     (document.body.lastChild === z) + ',' + (y.nextSibling === z) + ',' + \
+                     (z.parentNode === document.body)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true".to_owned()),
+            "a null or undefined reference appends at the end (the browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_insert_before_reference_is_not_a_child() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var holder = document.createElement('div'); \
+                 var x = document.createElement('x'); \
+                 var foreign = document.createElement('f'); \
+                 holder.appendChild(x); \
+                 holder.insertBefore(x, foreign);",
+            )
+            .expect_err("a foreign reference fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("insertBefore"),
+            "the failure names the binding, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_insert_before_receives_a_non_node() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.body.insertBefore(42, null);")
+            .expect_err("a non-node child fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("insertBefore"),
+            "the failure names the binding, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_replace_a_child_in_place_and_return_the_old_child() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var holder = document.createElement('div'); \
+                     var old = document.createElement('old'); \
+                     var fresh = document.createElement('fresh'); \
+                     holder.appendChild(old); \
+                     var returned = holder.replaceChild(fresh, old); \
+                     (returned === old) + ',' + (holder.firstChild === fresh) + ',' + \
+                     (fresh.parentNode === holder) + ',' + (old.parentNode === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "replaceChild swaps the node in place, detaches the old, returns it"
+        );
+    }
+
+    #[test]
+    fn should_move_a_descendant_out_when_replace_child_receives_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var holder = document.createElement('div'); \
+                     var inner = document.createElement('inner'); \
+                     var deep = document.createElement('deep'); \
+                     inner.appendChild(deep); \
+                     holder.appendChild(inner); \
+                     var returned = holder.replaceChild(deep, inner); \
+                     (returned === inner) + ',' + (holder.firstChild === deep) + ',' + \
+                     (deep.parentNode === holder) + ',' + (inner.childNodes.length === 0)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "a new child inside the old child's subtree moves out (the probe-measured shape)"
+        );
+    }
+
+    #[test]
+    fn should_return_the_child_unchanged_when_replace_child_receives_the_same_node() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var holder = document.createElement('div'); \
+                     var p = document.createElement('p'); \
+                     holder.appendChild(p); \
+                     var returned = holder.replaceChild(p, p); \
+                     (returned === p) + ',' + (holder.childNodes.length === 1) + ',' + \
+                     (holder.firstChild === p) + ',' + (p.parentNode === holder)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "replaceChild(node, node) is a no-op returning the node (the probe-measured shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_replace_child_receives_a_foreign_old_child_or_a_non_node() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var holder = document.createElement('div'); \
+                 var x = document.createElement('x'); \
+                 var foreign = document.createElement('f'); \
+                 holder.appendChild(x); \
+                 holder.replaceChild(x, foreign);",
+            )
+            .expect_err("a foreign old child fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("replaceChild"),
+            "the failure names the binding, got {error:?}"
+        );
+        let error = engine
+            .evaluate("document.body.replaceChild(42, document.body.firstChild);")
+            .expect_err("a non-node new child fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("replaceChild"),
+            "the failure names the binding, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_clone_shallow_and_deep_with_distinct_identity_and_copied_attributes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var src = document.createElement('section'); \
+                     src.setAttribute('id', 's1'); \
+                     var t = document.createTextNode('hi'); \
+                     var inner = document.createElement('b'); \
+                     inner.appendChild(t); \
+                     src.appendChild(inner); \
+                     var shallow = src.cloneNode(false); \
+                     var deep = src.cloneNode(true); \
+                     (shallow.childNodes.length === 0) + ',' + \
+                     (shallow.getAttribute('id') === 's1') + ',' + \
+                     (shallow.parentNode === null) + ',' + \
+                     (deep.childNodes.length === 1) + ',' + \
+                     (deep.textContent === 'hi') + ',' + \
+                     (deep.firstChild !== inner) + ',' + \
+                     (deep.tagName === 'SECTION') + ',' + \
+                     (deep.getAttribute('id') === 's1') + ',' + \
+                     (src.cloneNode().childNodes.length === 0)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true,true,true,true,true".to_owned()),
+            "shallow clones copy attributes only; deep clones rebuild the subtree with distinct identity"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_clone_node_deep_is_not_a_boolean() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.body.cloneNode(42);")
+            .expect_err("a non-boolean deep flag fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("cloneNode"),
+            "the failure names the binding, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_report_tree_membership_when_contains_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var holder = document.createElement('div'); \
+                     var child = document.createElement('span'); \
+                     var grand = document.createElement('i'); \
+                     child.appendChild(grand); \
+                     holder.appendChild(child); \
+                     var detached = document.createElement('d'); \
+                     holder.contains(holder) + ',' + \
+                     holder.contains(child) + ',' + \
+                     holder.contains(grand) + ',' + \
+                     holder.contains(detached) + ',' + \
+                     holder.contains(document.body)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,false,false".to_owned()),
+            "contains is inclusive of self and its descendants only"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_contains_receives_a_non_node_and_read_null_as_false() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.body.contains(42);")
+            .expect_err("a non-node argument fails closed (the browser TypeError shape)");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("contains"),
+            "the failure names the binding, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.body.contains(null) + ',' + document.body.contains(undefined)")
+                .expect("valid source evaluates"),
+            ScriptValue::String("false,false".to_owned()),
+            "null and undefined read false (the browser's nullable shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_borrowed_mutation_receiver() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // Each method must exist first (a proper red — otherwise the
+        // absent-descriptor `TypeError` rides, the D103/D104/D105 noted class).
+        for name in ["insertBefore", "replaceChild", "cloneNode", "contains"] {
+            assert_eq!(
+                engine
+                    .evaluate(&format!(
+                        "Object.getOwnPropertyDescriptor(document.body, '{name}') !== undefined"
+                    ))
+                    .expect("valid source evaluates"),
+                ScriptValue::Boolean(true),
+                "{name} is installed on elements"
+            );
+            let error = engine
+                .evaluate(&format!(
+                    "Object.getOwnPropertyDescriptor(document.body, '{name}').value.call({{}});"
+                ))
+                .expect_err(&format!("a borrowed {name} receiver fails closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_mutation_reads_a_tampered_kids_list() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let sources = [
+            "var p = document.createElement('div'); \
+             var real = document.createElement('r'); \
+             p.__rowser_script_dom.kids.push(real); \
+             p.__rowser_script_dom.kids.unshift('nope'); \
+             document.body.appendChild(p); \
+             p.contains(document.body);",
+            "var p = document.createElement('div'); \
+             var real = document.createElement('r'); \
+             p.__rowser_script_dom.kids.push(real); \
+             p.__rowser_script_dom.kids.unshift('nope'); \
+             document.body.appendChild(p); \
+             p.replaceChild(document.createElement('x'), real);",
+            "var p = document.createElement('div'); \
+             var real = document.createElement('r'); \
+             p.__rowser_script_dom.kids.push(real); \
+             p.__rowser_script_dom.kids.unshift('nope'); \
+             document.body.appendChild(p); \
+             p.insertBefore(document.createElement('x'), real);",
+        ];
+        for source in sources {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
     }
 }
