@@ -1,7 +1,8 @@
 //! The fetch glue v0: the `fetch` global over a hidden fetch queue and the
 //! typed drain/settle seam the windowed tick bridges to `Client::fetch`
 //! (docs/decisions.md D75, leg 67; the XHR surface rides the same queue —
-//! D76, leg 68; the request headers ride the queue too — D89, leg 81).
+//! D76, leg 68; the request headers ride the queue too — D89, leg 81;
+//! the response's headers ride the settle — D90, leg 82).
 //!
 //! The seam's shape follows the D56/D57/D58 hidden-store discipline: `fetch`
 //! is a non-constructible global over a hidden fetch store (nextId/entries),
@@ -102,8 +103,9 @@ pub struct PendingFetch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchOutcome {
     /// The response half: the status code, the final URL after redirects,
-    /// and the complete body bytes (the v0 seam decodes them lossily to
-    /// UTF-8 for `text()` — encoding sniffing is recorded).
+    /// the complete body bytes, and the response headers (the D90 ride —
+    /// the v0 seam decodes the body lossily to UTF-8 for `text()` —
+    /// encoding sniffing is recorded).
     Response {
         /// The status code, reported verbatim.
         status: u16,
@@ -111,6 +113,10 @@ pub enum FetchOutcome {
         url: String,
         /// The complete response body.
         body: Vec<u8>,
+        /// The response headers in wire order (the D90 ride — the fetch
+        /// response exposes them as a pair array; the XHR settle stores
+        /// them on the instance's hidden response list).
+        headers: Vec<(String, String)>,
     },
     /// The network-error half: the rendered failure message the promise
     /// rejects with (the transport/codec/URL class — the D66 taxonomy
@@ -249,6 +255,7 @@ impl JsEngine {
     ///             status: 200,
     ///             url: "http://example.com/api".to_owned(),
     ///             body: b"hi".to_vec(),
+    ///             headers: Vec::new(),
     ///         },
     ///     )
     ///     .expect("the settle resolves");
@@ -295,9 +302,14 @@ impl JsEngine {
             return crate::xhr::settle_entry(context, &entry, outcome).map_err(seam_error);
         }
         match outcome {
-            FetchOutcome::Response { status, url, body } => {
-                let response =
-                    build_response_object(context, status, &url, &body).map_err(seam_error)?;
+            FetchOutcome::Response {
+                status,
+                url,
+                body,
+                headers,
+            } => {
+                let response = build_response_object(context, status, &url, &body, &headers)
+                    .map_err(seam_error)?;
                 let resolve = entry
                     .get(JsString::from("resolve"), context)
                     .map_err(seam_error)?;
@@ -674,15 +686,18 @@ pub(crate) fn is_method_token(token: &str) -> bool {
         })
 }
 
-/// Builds the realm response object for a settled response (D75 v0):
-/// `status`, `ok` (the 200–299 range), `url`, and the `text()` method
-/// over the hidden body property (the lossy UTF-8 decode — encoding
-/// sniffing is recorded).
+/// Builds the realm response object for a settled response (D75 v0 +
+/// the D90 headers): `status`, `ok` (the 200–299 range), `url`, the
+/// `headers` property (the pair-array shape the init's headers ride as
+/// an entry property — the D89 shape), and the `text()` method over the
+/// hidden body property (the lossy UTF-8 decode — encoding sniffing is
+/// recorded).
 fn build_response_object(
     context: &mut Context,
     status: u16,
     url: &str,
     body: &[u8],
+    headers: &[(String, String)],
 ) -> JsResult<JsObject> {
     let text = FunctionObjectBuilder::new(
         context.realm(),
@@ -690,6 +705,9 @@ fn build_response_object(
     )
     .name("text")
     .build();
+    // The headers property (leg 82, D90) — built before the initializer
+    // chain so the context borrows stay disjoint (the D89 shape).
+    let headers_value = build_pair_array(headers, context)?;
     let response_body = String::from_utf8_lossy(body).into_owned();
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -708,6 +726,7 @@ fn build_response_object(
             JsValue::from(JsString::from(url)),
             Attribute::all(),
         )
+        .property(JsString::from("headers"), headers_value, Attribute::all())
         .property(
             JsString::from(RESPONSE_BODY_PROPERTY),
             JsValue::from(JsString::from(response_body)),
@@ -816,9 +835,77 @@ mod tests {
                     status: 200,
                     url: "http://example.com/api".to_owned(),
                     body: body.to_vec(),
+                    headers: Vec::new(),
                 },
             )
             .expect("the settle resolves");
+    }
+
+    #[test]
+    fn should_expose_response_headers_on_the_response_object() {
+        // The D90 shape: the settle's response headers ride the response
+        // object as a `headers` property — the same pair-array shape the
+        // init's headers ride as an entry property (the D89 shape).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api').then(function (r) { \
+                 window.__headers = JSON.stringify(r.headers); });",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/api".to_owned(),
+                    body: b"hi".to_vec(),
+                    headers: vec![
+                        ("Content-Type".to_owned(), "text/plain".to_owned()),
+                        ("X-Server".to_owned(), "nav".to_owned()),
+                    ],
+                },
+            )
+            .expect("the settle resolves");
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("window.__headers").expect("valid source"),
+            ScriptValue::String(r#"[["Content-Type","text/plain"],["X-Server","nav"]]"#.to_owned()),
+            "the response's headers ride in settle order as a pair array"
+        );
+    }
+
+    #[test]
+    fn should_expose_empty_response_headers_when_the_settle_carries_none() {
+        // A settle without headers rides the empty pair array — the
+        // property is always present (the browser's Headers-object
+        // shape's empty form).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "fetch('http://example.com/api').then(function (r) { \
+                 window.__headers = JSON.stringify(r.headers); });",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/api".to_owned(),
+                    body: b"hi".to_vec(),
+                    headers: Vec::new(),
+                },
+            )
+            .expect("the settle resolves");
+        engine.run_jobs().expect("the jobs flush");
+        assert_eq!(
+            engine.evaluate("window.__headers").expect("valid source"),
+            ScriptValue::String("[]".to_owned()),
+            "the empty shape rides as an empty pair array"
+        );
     }
 
     #[test]
@@ -1008,6 +1095,7 @@ mod tests {
                     status: 299,
                     url: "http://example.com/a".to_owned(),
                     body: Vec::new(),
+                    headers: Vec::new(),
                 },
             )
             .expect("the settle resolves");
@@ -1019,6 +1107,7 @@ mod tests {
                     status: 404,
                     url: "http://example.com/b".to_owned(),
                     body: Vec::new(),
+                    headers: Vec::new(),
                 },
             )
             .expect("the settle resolves");
@@ -1096,6 +1185,7 @@ mod tests {
                     status: 200,
                     url: "http://example.com/api".to_owned(),
                     body: Vec::new(),
+                    headers: Vec::new(),
                 },
             )
             .expect_err("a consumed id fails closed");
@@ -1123,6 +1213,7 @@ mod tests {
                     status: 200,
                     url: "http://example.com/a".to_owned(),
                     body: Vec::new(),
+                    headers: Vec::new(),
                 },
             )
             .expect("the settle resolves");
@@ -1143,6 +1234,7 @@ mod tests {
                     status: 200,
                     url: "http://example.com/".to_owned(),
                     body: Vec::new(),
+                    headers: Vec::new(),
                 },
             )
             .expect_err("an unknown id fails closed");

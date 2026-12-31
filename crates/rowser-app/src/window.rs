@@ -629,6 +629,10 @@ impl WindowApp {
                     status: response.status,
                     url: response.url.to_string(),
                     body: response.body,
+                    // The D90 ride: the wire response's headers ride the
+                    // settle — the fetch response exposes them, the XHR
+                    // settle stores them on the instance.
+                    headers: response.headers,
                 }
             }
             Err(err) => FetchOutcome::NetworkError {
@@ -4405,6 +4409,45 @@ mod tests {
                 ("Accept".to_owned(), "text/plain".to_owned()),
             ],
             "the accumulated pairs ride in call order"
+        );
+    }
+
+    #[test]
+    fn should_ride_response_headers_through_the_drain() {
+        // The D90 shape: the wire response's headers ride the settle —
+        // the fetch response's `headers` pair array and the XHR's
+        // getResponseHeader both see them (same origin — no CORS gate).
+        let (mock, _captured) = NavMock::new_raw(&[(
+            "http://nav.test/api",
+            headered_response(
+                "API-OK",
+                &[("Content-Type", "text/plain"), ("X-Server", "nav")],
+            ),
+        )]);
+        let mut app = app_navigating(
+            "<body><script>fetch('http://nav.test/api').then(function (r) { \
+             window.__fetch_headers = JSON.stringify(r.headers); }); \
+             var x = new XMLHttpRequest(); \
+             x.open('GET', 'http://nav.test/api'); \
+             x.onload = function () { \
+                 window.__xhr_header = x.getResponseHeader('x-server'); }; \
+             x.send();</script></body>",
+            mock,
+            Some(Url::parse("http://nav.test/").unwrap()),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__fetch_headers"),
+            rowser_script::ScriptValue::String(
+                r#"[["Content-Type","text/plain"],["X-Server","nav"],["Content-Length","6"]]"#
+                    .to_owned()
+            ),
+            "the response's headers ride the fetch response object (the wire's own Content-Length included — the honest shape)"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__xhr_header"),
+            rowser_script::ScriptValue::String("nav".to_owned()),
+            "the response's headers ride the XHR instance"
         );
     }
 

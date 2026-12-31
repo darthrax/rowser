@@ -1,7 +1,8 @@
 //! XHR over the same fetch queue (docs/decisions.md D76, leg 68): the
 //! `XMLHttpRequest` realm surface — `open`/`send`/`setRequestHeader`/
 //! `readyState`/`onload`/`onerror` — riding the D75 fetch queue as-is
-//! (the request headers ride the queue too — D89, leg 81).
+//! (the request headers ride the queue too — D89, leg 81; the response
+//! surface carries the response headers — D90, leg 82).
 //!
 //! The queue and drain machinery are generic: `send` queues a typed
 //! request (url/method/body/headers) into the hidden fetch store beside
@@ -9,7 +10,8 @@
 //! drain step bridges it to the same net-stack client, and the settle
 //! dispatches on the entry's kind — a fetch entry resolves its promise
 //! (D75), an XHR entry settles the instance: `readyState` reaches DONE
-//! (4), `status`/`responseText` carry the outcome, and the realm-side
+//! (4), `status`/`responseText` carry the outcome (the response headers
+//! ride the hidden response list — D90), and the realm-side
 //! `onload`/`onerror` handler fires with the instance as `this`. The
 //! recorded v0 shape: the instance's methods are own properties (no
 //! prototype layer), the state machine is 0 → 1 (open) → 4 (settle) —
@@ -37,6 +39,11 @@ use crate::fetch::{
 /// `open`/`send` (a foreign receiver is a `TypeError`, the browser shape).
 const XHR_MARKER: &str = "__rowser_script_xhr";
 
+/// The hidden property on an XHR instance carrying the settled response's
+/// header pairs (leg 82, D90 — the D56 hidden-state discipline, the
+/// `__headers` request-list sibling).
+const RESPONSE_HEADERS_PROPERTY: &str = "__rowser_script_xhr_response_headers";
+
 /// The readyState values the v0 state machine rides: UNSENT (0) before
 /// `open`, OPENED (1) after `open` until the settle, DONE (4) after.
 const READY_STATE_UNSENT: u32 = 0;
@@ -62,15 +69,17 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
     Ok(())
 }
 
-/// The `XMLHttpRequest` constructor (D76 + the D89 header list): builds
-/// the instance — the initial state (UNSENT, the empty result fields),
-/// the `open`/`send`/`setRequestHeader` methods as own properties (the
-/// v0 shape — no prototype layer, recorded), and the hidden receiver
-/// marker + request fields (the D89 header list rides as a hidden
-/// property — the D56 hidden-state discipline). The returned object
-/// rides as the `new` result (the vendored engine's construct path takes
-/// the returned object as the instance). A call without `new` is the
-/// browser's `TypeError` shape.
+/// The `XMLHttpRequest` constructor (D76 + the D89 header list + the
+/// D90 response surface): builds the instance — the initial state
+/// (UNSENT, the empty result fields), the `open`/`send`/
+/// `setRequestHeader`/`getResponseHeader`/`getAllResponseHeaders`
+/// methods as own properties (the v0 shape — no prototype layer,
+/// recorded), and the hidden receiver marker + request fields (the D89
+/// header list + the D90 response list ride as hidden properties — the
+/// D56 hidden-state discipline). The returned object rides as the `new`
+/// result (the vendored engine's construct path takes the returned
+/// object as the instance). A call without `new` is the browser's
+/// `TypeError` shape.
 fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     if this.is_undefined() {
         return Err(type_error(
@@ -92,7 +101,22 @@ fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
     .name("setRequestHeader")
     .length(2)
     .build();
+    let get_response_header = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(get_response_header_shim),
+    )
+    .name("getResponseHeader")
+    .length(1)
+    .build();
+    let get_all_response_headers = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(get_all_response_headers_shim),
+    )
+    .name("getAllResponseHeaders")
+    .length(0)
+    .build();
     let headers = JsArray::new(context)?;
+    let response_headers = JsArray::new(context)?;
     let instance = ObjectInitializer::new(context)
         .property(
             JsString::from("readyState"),
@@ -122,6 +146,16 @@ fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
             set_header,
             Attribute::all(),
         )
+        .property(
+            JsString::from("getResponseHeader"),
+            get_response_header,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("getAllResponseHeaders"),
+            get_all_response_headers,
+            Attribute::all(),
+        )
         .property(JsString::from(XHR_MARKER), true, Attribute::all())
         .property(
             JsString::from("__method"),
@@ -136,6 +170,11 @@ fn xhr_constructor(this: &JsValue, _args: &[JsValue], context: &mut Context) -> 
         .property(
             JsString::from("__headers"),
             JsObject::from(headers),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(RESPONSE_HEADERS_PROPERTY),
+            JsObject::from(response_headers),
             Attribute::all(),
         )
         .property(JsString::from("__sent"), false, Attribute::all())
@@ -212,6 +251,15 @@ fn open_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     instance.set(
         JsString::from("__headers"),
         JsObject::from(fresh_headers),
+        true,
+        context,
+    )?;
+    // The reopen clears the response surface too (the D90 shape — the
+    // previous attempt's response headers do not ride the new request).
+    let fresh_response_headers = JsArray::new(context)?;
+    instance.set(
+        JsString::from(RESPONSE_HEADERS_PROPERTY),
+        JsObject::from(fresh_response_headers),
         true,
         context,
     )?;
@@ -326,7 +374,12 @@ pub(crate) fn settle_entry(
         .as_object()
         .ok_or_else(|| type_error("the queued request carries a malformed instance"))?;
     match outcome {
-        FetchOutcome::Response { status, body, .. } => {
+        FetchOutcome::Response {
+            status,
+            body,
+            headers,
+            ..
+        } => {
             instance.set(
                 JsString::from("readyState"),
                 READY_STATE_DONE,
@@ -334,6 +387,16 @@ pub(crate) fn settle_entry(
                 context,
             )?;
             instance.set(JsString::from("status"), status, true, context)?;
+            // The response headers ride the hidden response list (leg 82,
+            // D90) — the pair-array shape the `send` header list rides
+            // (the D89 shape).
+            let response_headers = build_pair_array(&headers, context)?;
+            instance.set(
+                JsString::from(RESPONSE_HEADERS_PROPERTY),
+                response_headers,
+                true,
+                context,
+            )?;
             // The lossy UTF-8 decode — the D75 body posture (encoding
             // sniffing recorded).
             let text = String::from_utf8_lossy(&body).into_owned();
@@ -353,6 +416,15 @@ pub(crate) fn settle_entry(
                 context,
             )?;
             instance.set(JsString::from("status"), 0u16, true, context)?;
+            // The network error leaves the response surface empty (the
+            // D90 shape).
+            let empty_response_headers = JsArray::new(context)?;
+            instance.set(
+                JsString::from(RESPONSE_HEADERS_PROPERTY),
+                JsObject::from(empty_response_headers),
+                true,
+                context,
+            )?;
             instance.set(
                 JsString::from("responseText"),
                 JsValue::from(JsString::from("")),
@@ -463,6 +535,79 @@ fn read_instance_headers(
     read_pair_array(&header_list_of(instance, context)?, context)
 }
 
+/// The `xhr.getResponseHeader(name)` method (leg 82, D90): gates the
+/// receiver (the D76 shape), reads the name (a string — a non-string is
+/// the browser's `TypeError` shape), then looks the name up in the
+/// instance's hidden response list — ASCII case-insensitive (the HTTP
+/// field-name rule), first match wins, a missing name reads as `null`.
+/// No state gate: the browser reads `null`/`""` before the settle too
+/// (the empty response surface is the shape).
+fn get_response_header_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let instance = require_xhr_instance(this, context, "XMLHttpRequest.getResponseHeader")?;
+    let name = match args.get_or_undefined(0).clone() {
+        name if name.is_string() => name
+            .as_string()
+            .map(|text| text.to_std_string_lossy())
+            .unwrap_or_default(),
+        _ => {
+            return Err(type_error(
+                "XMLHttpRequest.getResponseHeader: the name must be a string",
+            ));
+        }
+    };
+    let pairs = read_response_headers(&instance, context)?;
+    for (header_name, value) in pairs {
+        if header_name.eq_ignore_ascii_case(&name) {
+            return Ok(JsValue::from(JsString::from(value)));
+        }
+    }
+    Ok(JsValue::null())
+}
+
+/// The `xhr.getAllResponseHeaders()` method (leg 82, D90): the instance's
+/// hidden response list as the browser's header-string shape — each pair
+/// as `name: value`, joined with CRLF (the trailing-CRLF nuance is
+/// recorded); an empty list reads as the empty string. No state gate
+/// (the D90 posture).
+fn get_all_response_headers_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let instance = require_xhr_instance(this, context, "XMLHttpRequest.getAllResponseHeaders")?;
+    let pairs = read_response_headers(&instance, context)?;
+    let rendered = pairs
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect::<Vec<String>>()
+        .join("\r\n");
+    Ok(JsValue::from(JsString::from(rendered)))
+}
+
+/// The instance's hidden response list as a [`JsArray`]. Fail-closed on
+/// a malformed list (the D56 tamper class).
+fn response_header_list_of(instance: &JsObject, context: &mut Context) -> JsResult<JsArray> {
+    let value = instance.get(JsString::from(RESPONSE_HEADERS_PROPERTY), context)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| type_error("the XMLHttpRequest response header list is malformed"))?;
+    JsArray::from_object(object)
+        .map_err(|_| type_error("the XMLHttpRequest response header list is malformed"))
+}
+
+/// The instance's response header pairs (leg 82, D90). Fail-closed on a
+/// malformed list (the D56 class).
+fn read_response_headers(
+    instance: &JsObject,
+    context: &mut Context,
+) -> JsResult<Vec<(String, String)>> {
+    read_pair_array(&response_header_list_of(instance, context)?, context)
+}
+
 /// The receiver gate: `this` must carry the hidden instance marker (a
 /// foreign receiver — `open.call({})` — is a `TypeError`, the browser
 /// shape).
@@ -502,6 +647,7 @@ mod tests {
                     status: 200,
                     url: "http://example.com/api".to_owned(),
                     body: body.to_vec(),
+                    headers: Vec::new(),
                 },
             )
             .expect("the settle resolves");
@@ -799,6 +945,7 @@ mod tests {
                     status: 200,
                     url: "http://example.com/api".to_owned(),
                     body: b"hi".to_vec(),
+                    headers: Vec::new(),
                 },
             )
             .expect_err("the throwing handler fails the settle");
@@ -840,6 +987,7 @@ mod tests {
                     status: 200,
                     url: "http://example.com/f".to_owned(),
                     body: Vec::new(),
+                    headers: Vec::new(),
                 },
             )
             .expect("the settle resolves");
@@ -850,6 +998,7 @@ mod tests {
                     status: 201,
                     url: "http://example.com/x".to_owned(),
                     body: Vec::new(),
+                    headers: Vec::new(),
                 },
             )
             .expect("the settle resolves");
@@ -1077,6 +1226,197 @@ mod tests {
         let error = engine
             .evaluate("XMLHttpRequest();")
             .expect_err("a call without new fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    // --- Response headers (leg 82, D90) ---------------------------------------
+
+    /// Settles the single queued request with a `200` response carrying
+    /// `headers` (the D90 response-header shape — the `settle_ok` sibling).
+    fn settle_with_headers(engine: &mut JsEngine, headers: Vec<(String, String)>) {
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        assert_eq!(pending.len(), 1, "exactly one request is queued");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::Response {
+                    status: 200,
+                    url: "http://example.com/api".to_owned(),
+                    body: b"hi".to_vec(),
+                    headers,
+                },
+            )
+            .expect("the settle resolves");
+    }
+
+    #[test]
+    fn should_expose_response_headers_via_get_response_header() {
+        // The D90 shape: the settle's response headers ride the instance's
+        // hidden response list; getResponseHeader looks the name up
+        // case-insensitively (the HTTP field-name rule), first match wins,
+        // a missing name reads as null.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/a'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        settle_with_headers(
+            &mut engine,
+            vec![
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+                ("X-Server".to_owned(), "nav".to_owned()),
+            ],
+        );
+        engine
+            .evaluate(
+                "window.__ct = x.getResponseHeader('content-type'); \
+                 window.__server = x.getResponseHeader('X-SERVER'); \
+                 window.__missing = x.getResponseHeader('X-Nope');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__ct").expect("valid source"),
+            ScriptValue::String("text/plain".to_owned()),
+            "the lookup is ASCII case-insensitive"
+        );
+        assert_eq!(
+            engine.evaluate("window.__server").expect("valid source"),
+            ScriptValue::String("nav".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__missing").expect("valid source"),
+            ScriptValue::Null,
+            "a missing name reads as null"
+        );
+    }
+
+    #[test]
+    fn should_format_get_all_response_headers() {
+        // The v0 wire shape: each pair as `name: value`, joined with CRLF
+        // (the browser's header-string shape; the trailing-CRLF nuance is
+        // recorded).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/a'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        settle_with_headers(
+            &mut engine,
+            vec![
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+                ("X-Server".to_owned(), "nav".to_owned()),
+            ],
+        );
+        engine
+            .evaluate("window.__all = x.getAllResponseHeaders();")
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__all").expect("valid source"),
+            ScriptValue::String("Content-Type: text/plain\r\nX-Server: nav".to_owned()),
+            "the pairs join as `name: value` with CRLF"
+        );
+    }
+
+    #[test]
+    fn should_expose_no_response_headers_after_a_network_error() {
+        // The network-error settle leaves the response surface empty —
+        // the lookup reads null, the whole-string read is empty.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/a'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        let pending = engine.pending_fetches().expect("the scan resolves");
+        engine
+            .settle_fetch(
+                pending[0].id,
+                FetchOutcome::NetworkError {
+                    message: "the mock connector failed".to_owned(),
+                },
+            )
+            .expect("the settle resolves");
+        engine
+            .evaluate(
+                "window.__ct = x.getResponseHeader('Content-Type'); \
+                 window.__all = x.getAllResponseHeaders();",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__ct").expect("valid source"),
+            ScriptValue::Null
+        );
+        assert_eq!(
+            engine.evaluate("window.__all").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+    }
+
+    #[test]
+    fn should_reset_response_headers_when_open_runs_again() {
+        // The reopen posture (the D89 header-list reset's sibling): open()
+        // clears the response surface — the previous attempt's headers do
+        // not ride the new request.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 x.open('GET', 'http://example.com/a'); \
+                 x.send();",
+            )
+            .expect("valid source");
+        settle_with_headers(&mut engine, vec![("X-Server".to_owned(), "nav".to_owned())]);
+        engine
+            .evaluate(
+                "x.open('GET', 'http://example.com/b'); \
+                 window.__ct = x.getResponseHeader('X-Server'); \
+                 window.__all = x.getAllResponseHeaders();",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__ct").expect("valid source"),
+            ScriptValue::Null,
+            "the reopen cleared the response surface"
+        );
+        assert_eq!(
+            engine.evaluate("window.__all").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_response_method_is_called_on_a_foreign_object() {
+        // The receiver gate (the D76 shape) extends to the D90 methods.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 var get = x.getResponseHeader; \
+                 get.call({});",
+            )
+            .expect_err("getResponseHeader on a foreign object fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        let error = engine
+            .evaluate(
+                "var x = new XMLHttpRequest(); \
+                 var all = x.getAllResponseHeaders; \
+                 all.call({});",
+            )
+            .expect_err("getAllResponseHeaders on a foreign object fails closed");
         assert!(
             matches!(error, ScriptError::Runtime(_)),
             "expected a runtime error, got {error:?}"
