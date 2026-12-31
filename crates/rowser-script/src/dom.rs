@@ -35,6 +35,14 @@
 //! tampered root, a removed head reads `null`, and the title reads the
 //! first `title` element in document order (the probe-measured browser
 //! shapes).
+//!
+//! Since D109 the element surface carries the ChildNode/ParentNode family
+//! — `remove`/`replaceWith`/`before`/`after`/`append`/`prepend` — over
+//! the same hidden `kids`/`parent` state (the D106 mutation family's
+//! recorded complement): string arguments build text nodes, nodes move
+//! out of their old parents, and the cycle guard + the fail-closed
+//! argument gates ride the D106 machinery (the probe-measured browser
+//! shapes; the D83 tick mirrors the mutations at the next tick).
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -340,6 +348,12 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     let replace_child = native_function(context, "replaceChild", replace_child_shim);
     let clone_node = native_function(context, "cloneNode", clone_node_shim);
     let contains = native_function(context, "contains", contains_shim);
+    let remove = native_function(context, "remove", remove_shim);
+    let replace_with = native_function(context, "replaceWith", replace_with_shim);
+    let before = native_function(context, "before", before_shim);
+    let after = native_function(context, "after", after_shim);
+    let append = native_function(context, "append", append_shim);
+    let prepend = native_function(context, "prepend", prepend_shim);
     let get_attribute = native_function(context, "getAttribute", get_attribute_shim);
     let set_attribute = native_function(context, "setAttribute", set_attribute_shim);
     let has_attribute = native_function(context, "hasAttribute", has_attribute_shim);
@@ -416,6 +430,16 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         )
         .property(JsString::from("cloneNode"), clone_node, Attribute::all())
         .property(JsString::from("contains"), contains, Attribute::all())
+        .property(JsString::from("remove"), remove, Attribute::all())
+        .property(
+            JsString::from("replaceWith"),
+            replace_with,
+            Attribute::all(),
+        )
+        .property(JsString::from("before"), before, Attribute::all())
+        .property(JsString::from("after"), after, Attribute::all())
+        .property(JsString::from("append"), append, Attribute::all())
+        .property(JsString::from("prepend"), prepend, Attribute::all())
         .property(
             JsString::from("getAttribute"),
             get_attribute,
@@ -1220,6 +1244,53 @@ fn reject_ancestor_cycle(
     Ok(())
 }
 
+/// Coerces the variadic arguments of the ChildNode/ParentNode family:
+/// every argument must be a node (an element or a text node) or a string
+/// (which builds a text node — the browser shape; an empty string builds
+/// an empty text node, the probe-measured shape). Anything else fails
+/// closed with one uniform message (the D90 string-gate shape — the
+/// browser's ToString coercion of non-node arguments is the recorded
+/// divergence).
+fn coerce_child_nodes(
+    args: &[JsValue],
+    who: &str,
+    context: &mut Context,
+) -> JsResult<Vec<JsObject>> {
+    let mut nodes = Vec::new();
+    for value in args {
+        if let Some(text) = value.as_string() {
+            nodes.push(build_text_node(context, text.to_std_string_lossy())?);
+        } else {
+            let object = value
+                .as_object()
+                .ok_or_else(|| type_error(format!("{who} expects a node or a string")))?;
+            let state = node_state(&object, context)?;
+            match state_kind(&state, context)? {
+                KIND_ELEMENT | KIND_TEXT => nodes.push(object),
+                _ => {
+                    return Err(type_error(format!("{who} expects a node or a string")));
+                }
+            }
+        }
+    }
+    Ok(nodes)
+}
+
+/// Rebuilds `parent`'s children list with `nodes` inserted in order at
+/// `slot`, `slot + 1`, … (the [`kids_with_inserted`] list-rebuild shape
+/// run over a run — each insertion shifts the later slots).
+fn kids_with_run_inserted(
+    parent: &JsObject,
+    slot: u64,
+    nodes: &[JsObject],
+    context: &mut Context,
+) -> JsResult<()> {
+    for (offset, node) in nodes.iter().enumerate() {
+        kids_with_inserted(parent, slot + offset as u64, node, context)?;
+    }
+    Ok(())
+}
+
 /// Builds one clone of a single node (the shallow half): an element clone
 /// rebuilds via [`build_element`] (the single element-construction site —
 /// the D102 posture) with the attribute table copied entry-by-entry (the
@@ -1736,6 +1807,207 @@ fn contains_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         &other_object,
         context,
     )?))
+}
+
+/// The `element.remove()` method (the ChildNode family — the D106
+/// recorded list's first item): detaches the element from its parent and
+/// reads `undefined`. A detached element's remove is a no-op (the
+/// probe-measured browser shape). Element-only (the D106 posture — the
+/// text-node ChildNode surface is a recorded refinement).
+fn remove_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let element = require_element(this, context, "remove")?;
+    if let Some(parent) = state_parent(&node_state(&element, context)?, context)? {
+        detach(&parent, &element, context)?;
+        let state = node_state(&element, context)?;
+        state.set(JsString::from("parent"), JsValue::null(), true, context)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+/// The `element.replaceWith(...nodes)` method (the ChildNode family): the
+/// element is replaced in place by the nodes (strings build text nodes —
+/// in argument order) and reads `undefined`. Zero arguments remove the
+/// element; every-arguments-are-the-element-itself is a conservative
+/// no-op (the probe-measured shapes). A parentless element is a no-op
+/// (the new nodes stay detached — the probe-measured shape). Each node
+/// moves out of its old parent; a node that is the element itself or an
+/// ancestor of the element's parent fails closed (the cycle guard — the
+/// browser's HierarchyRequestError rides a plain `TypeError`, the D76
+/// posture).
+fn replace_with_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let element = require_element(this, context, "replaceWith")?;
+    let nodes = coerce_child_nodes(args, "replaceWith", context)?;
+    let Some(parent) = state_parent(&node_state(&element, context)?, context)? else {
+        return Ok(JsValue::undefined());
+    };
+    if nodes.is_empty() {
+        detach(&parent, &element, context)?;
+        let state = node_state(&element, context)?;
+        state.set(JsString::from("parent"), JsValue::null(), true, context)?;
+        return Ok(JsValue::undefined());
+    }
+    let inserted: Vec<JsObject> = nodes
+        .iter()
+        .filter(|node| **node != element)
+        .cloned()
+        .collect();
+    if inserted.is_empty() {
+        return Ok(JsValue::undefined());
+    }
+    for node in &inserted {
+        reject_ancestor_cycle(&parent, node, "replaceWith", context)?;
+    }
+    for node in &inserted {
+        if let Some(old_parent) = state_parent(&node_state(node, context)?, context)? {
+            detach(&old_parent, node, context)?;
+        }
+    }
+    let Some(position) = kids_position(&parent, &element, context)? else {
+        return Err(type_error(
+            "replaceWith expects the element to be a child of its parent",
+        ));
+    };
+    detach(&parent, &element, context)?;
+    let element_state = node_state(&element, context)?;
+    element_state.set(JsString::from("parent"), JsValue::null(), true, context)?;
+    kids_with_run_inserted(&parent, position, &inserted, context)?;
+    for node in &inserted {
+        let node_state = node_state(node, context)?;
+        node_state.set(
+            JsString::from("parent"),
+            JsValue::from(parent.clone()),
+            true,
+            context,
+        )?;
+    }
+    Ok(JsValue::undefined())
+}
+
+/// The shared `before`/`after` body (the ChildNode family): the nodes
+/// (strings build text nodes — in argument order) are inserted before or
+/// after the element within its parent and the call reads `undefined`.
+/// Zero arguments and every-arguments-are-the-element-itself are no-ops;
+/// a parentless element is a no-op (the probe-measured shapes). A
+/// document parent fails closed (the probe-measured root-level
+/// HierarchyRequestError shape — `after` at the root rides the same
+/// gate, unprobed). Each node moves out of its old parent; a node that
+/// is the element itself or an ancestor of the element's parent fails
+/// closed (the cycle guard).
+fn insert_around_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    after: bool,
+) -> JsResult<JsValue> {
+    let who = if after { "after" } else { "before" };
+    let element = require_element(this, context, who)?;
+    let nodes = coerce_child_nodes(args, who, context)?;
+    let Some(parent) = state_parent(&node_state(&element, context)?, context)? else {
+        return Ok(JsValue::undefined());
+    };
+    if state_kind(&node_state(&parent, context)?, context)? == KIND_DOCUMENT {
+        return Err(type_error(format!(
+            "{who} cannot run against the document root"
+        )));
+    }
+    let inserted: Vec<JsObject> = nodes
+        .iter()
+        .filter(|node| **node != element)
+        .cloned()
+        .collect();
+    if inserted.is_empty() {
+        return Ok(JsValue::undefined());
+    }
+    for node in &inserted {
+        reject_ancestor_cycle(&parent, node, who, context)?;
+    }
+    for node in &inserted {
+        if let Some(old_parent) = state_parent(&node_state(node, context)?, context)? {
+            detach(&old_parent, node, context)?;
+        }
+    }
+    let Some(position) = kids_position(&parent, &element, context)? else {
+        return Err(type_error(format!(
+            "{who} expects the element to be a child of its parent"
+        )));
+    };
+    let slot = if after { position + 1 } else { position };
+    kids_with_run_inserted(&parent, slot, &inserted, context)?;
+    for node in &inserted {
+        let node_state = node_state(node, context)?;
+        node_state.set(
+            JsString::from("parent"),
+            JsValue::from(parent.clone()),
+            true,
+            context,
+        )?;
+    }
+    Ok(JsValue::undefined())
+}
+
+/// The `element.before(...nodes)` method (the ChildNode family).
+fn before_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    insert_around_shim(this, args, context, false)
+}
+
+/// The `element.after(...nodes)` method (the ChildNode family).
+fn after_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    insert_around_shim(this, args, context, true)
+}
+
+/// The shared `append`/`prepend` body (the ParentNode family): the nodes
+/// (strings build text nodes — in argument order) are appended to or
+/// prepended on the element's children and the call reads `undefined`.
+/// Each node moves out of its old parent; a node that is the element
+/// itself or one of its ancestors fails closed (the cycle guard — the
+/// browser's HierarchyRequestError rides a plain `TypeError`, the D76
+/// posture). Works on a detached element (the probe-measured shape).
+fn append_family_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    prepend: bool,
+) -> JsResult<JsValue> {
+    let who = if prepend { "prepend" } else { "append" };
+    let element = require_element(this, context, who)?;
+    let nodes = coerce_child_nodes(args, who, context)?;
+    for node in &nodes {
+        reject_ancestor_cycle(&element, node, who, context)?;
+    }
+    for node in &nodes {
+        if let Some(old_parent) = state_parent(&node_state(node, context)?, context)? {
+            detach(&old_parent, node, context)?;
+        }
+    }
+    if prepend {
+        kids_with_run_inserted(&element, 0, &nodes, context)?;
+    } else {
+        let state = node_state(&element, context)?;
+        let kids = state_kids(&state, context)?;
+        for node in &nodes {
+            kids.push(node.clone(), context)?;
+        }
+    }
+    for node in &nodes {
+        let node_state = node_state(node, context)?;
+        node_state.set(
+            JsString::from("parent"),
+            JsValue::from(element.clone()),
+            true,
+            context,
+        )?;
+    }
+    Ok(JsValue::undefined())
+}
+
+/// The `element.append(...nodes)` method (the ParentNode family).
+fn append_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    append_family_shim(this, args, context, false)
+}
+
+/// The `element.prepend(...nodes)` method (the ParentNode family).
+fn prepend_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    append_family_shim(this, args, context, true)
 }
 
 /// The `element.getAttribute(name)` method: the attribute value or `null`
@@ -3802,6 +4074,411 @@ mod tests {
         assert!(
             matches!(error, ScriptError::Runtime(_)),
             "expected a runtime error, got {error:?}"
+        );
+    }
+
+    // --- ChildNode/ParentNode family (leg 101, D109 — the D106 recorded
+    // list's remove/replaceWith/before/after/append/prepend items) ---
+
+    #[test]
+    fn should_remove_the_element_from_its_parent_when_remove_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // The method must exist first (a proper red — otherwise the
+        // absent-surface `TypeError` rides, the D103/D104 noted class).
+        assert_eq!(
+            engine
+                .evaluate("typeof document.body.remove")
+                .expect("valid source evaluates"),
+            ScriptValue::String("function".to_owned()),
+            "the remove method is installed on elements"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('i'); \
+                     var b = document.createElement('i'); \
+                     p.appendChild(a); p.appendChild(b); \
+                     var ret = a.remove(); \
+                     (ret === undefined) + ',' + p.childNodes.length + ',' + \
+                     (a.parentNode === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,1,true".to_owned()),
+            "remove detaches the element from its parent and reads undefined"
+        );
+    }
+
+    #[test]
+    fn should_be_a_no_op_when_remove_runs_on_a_detached_element() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var d = document.createElement('i'); \
+                     var ret = d.remove(); \
+                     (ret === undefined) + ',' + (d.parentNode === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true".to_owned()),
+            "a detached remove is a no-op (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_replace_the_element_in_place_when_replace_with_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('i'); \
+                     var ref = document.createElement('i'); \
+                     var b = document.createElement('i'); \
+                     p.appendChild(a); p.appendChild(ref); p.appendChild(b); \
+                     var x = document.createElement('i'); \
+                     var ret = ref.replaceWith(x); \
+                     var r1 = document.createElement('i'); \
+                     b.replaceWith(r1, 'rs'); \
+                     (ret === undefined) + ',' + (p.childNodes[1] === x) + ',' + \
+                     (p.childNodes.length === 4) + ',' + (p.childNodes[2] === r1) + ',' + \
+                     (p.childNodes[3].nodeType === 3 && p.childNodes[3].textContent === 'rs')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true".to_owned()),
+            "replaceWith swaps the element in place, takes several nodes in \n             order, and string arguments become text nodes"
+        );
+    }
+
+    #[test]
+    fn should_remove_the_element_when_replace_with_receives_no_arguments() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('i'); \
+                     var ref = document.createElement('i'); \
+                     var b = document.createElement('i'); \
+                     p.appendChild(a); p.appendChild(ref); p.appendChild(b); \
+                     var ret = ref.replaceWith(); \
+                     (ret === undefined) + ',' + p.childNodes.length + ',' + \
+                     (p.childNodes[0] === a) + ',' + (p.childNodes[1] === b)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,2,true,true".to_owned()),
+            "a zero-argument replaceWith removes the element (the probe-measured shape)"
+        );
+    }
+
+    #[test]
+    fn should_be_a_no_op_when_replace_with_runs_without_a_parent_or_with_itself() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var d = document.createElement('i'); \
+                     var x = document.createElement('i'); \
+                     d.replaceWith(x); \
+                     var s1 = x.parentNode === null; \
+                     var p = document.createElement('div'); \
+                     var e = document.createElement('i'); \
+                     p.appendChild(e); \
+                     e.replaceWith(e); \
+                     var s2 = p.childNodes.length === 1 && p.childNodes[0] === e; \
+                     s1 + ',' + s2"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true".to_owned()),
+            "a parentless replaceWith is a no-op and replaceWith(self) leaves the \n             tree unchanged (the probe-measured conservative shapes)"
+        );
+    }
+
+    #[test]
+    fn should_insert_nodes_before_and_after_the_reference_when_before_and_after_run() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('i'); \
+                     var ref = document.createElement('i'); \
+                     var b = document.createElement('i'); \
+                     p.appendChild(a); p.appendChild(ref); p.appendChild(b); \
+                     var n1 = document.createElement('i'); \
+                     var n2 = document.createElement('i'); \
+                     var ret = ref.before(n1, 'bs'); \
+                     ref.after(n2); \
+                     (ret === undefined) + ',' + (p.childNodes.length === 6) + ',' + \
+                     (p.childNodes[1] === n1) + ',' + \
+                     (p.childNodes[2].nodeType === 3 && p.childNodes[2].textContent === 'bs') + ',' + \
+                     (p.childNodes[3] === ref) + ',' + (p.childNodes[4] === n2)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true,true".to_owned()),
+            "before/after insert the nodes (and string-built text nodes) around \n             the reference in argument order"
+        );
+    }
+
+    #[test]
+    fn should_be_a_no_op_when_before_and_after_run_without_arguments_or_a_parent() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('i'); \
+                     var ref = document.createElement('i'); \
+                     var b = document.createElement('i'); \
+                     p.appendChild(a); p.appendChild(ref); p.appendChild(b); \
+                     ref.before(); ref.after(); \
+                     var s1 = p.childNodes.length === 3; \
+                     var d = document.createElement('i'); \
+                     var x = document.createElement('i'); \
+                     d.before(x); \
+                     var s2 = x.parentNode === null; \
+                     s1 + ',' + s2"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true".to_owned()),
+            "zero-argument and parentless before/after calls are no-ops (the \n             probe-measured browser shapes)"
+        );
+    }
+
+    #[test]
+    fn should_append_and_prepend_nodes_and_strings_when_the_family_runs() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var f = document.createElement('i'); \
+                     p.appendChild(f); \
+                     var t = document.createTextNode('tt'); \
+                     var ret = p.append(t, 'str', ''); \
+                     var s1 = (ret === undefined) + ',' + (p.childNodes.length === 4) + ',' + \
+                     (p.childNodes[1] === t) + ',' + \
+                     (p.childNodes[2].textContent === 'str') + ',' + \
+                     (p.childNodes[3].nodeType === 3 && p.childNodes[3].textContent === ''); \
+                     var p2 = document.createElement('div'); \
+                     var g = document.createElement('i'); \
+                     p2.appendChild(g); \
+                     p2.prepend('pre'); \
+                     var s2 = (p2.childNodes[0].nodeType === 3 && p2.childNodes[0].textContent === 'pre') + ',' + \
+                     (p2.childNodes[1] === g); \
+                     var d = document.createElement('div'); \
+                     d.prepend('q'); \
+                     var s3 = d.childNodes.length === 1; \
+                     s1 + ',' + s2 + ',' + s3"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true,true,true,true".to_owned()),
+            "append/prepend take nodes and strings in order (an empty string \n             builds an empty text node) and work on a detached element"
+        );
+    }
+
+    #[test]
+    fn should_move_a_node_out_of_its_old_parent_when_appended() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p1 = document.createElement('div'); \
+                     var p2 = document.createElement('div'); \
+                     var el = document.createElement('i'); \
+                     p1.appendChild(el); \
+                     p2.append(el); \
+                     var s1 = (el.parentNode === p2) + ',' + (p1.childNodes.length === 0); \
+                     var t = document.createTextNode('m'); \
+                     p1.appendChild(t); \
+                     p2.append(t); \
+                     var s2 = (t.parentNode === p2) + ',' + (p1.childNodes.length === 0); \
+                     s1 + ',' + s2"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "an appended node moves out of its old parent (the element and the \n             text-node move shapes)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_family_receives_a_non_node_non_string_argument() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.body.append(42)")
+            .expect_err("a non-node non-string argument fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("append expects a node or a string"),
+            "the failure names the binding, got {error:?}"
+        );
+        let error = engine
+            .evaluate("var ref = document.body.appendChild(document.createElement('i')); ref.before(null)")
+            .expect_err("a null argument fails closed");
+        assert!(
+            message(&error).contains("before expects a node or a string"),
+            "the failure names the binding, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var fails = 0; \
+                     try { p.append({}); } catch (e) { fails++; } \
+                     try { p.append(undefined); } catch (e) { fails++; } \
+                     fails === 2"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "an object and an undefined argument both fail closed (the browser's \n             ToString coercion is the recorded divergence)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_append_receives_the_element_itself_or_an_ancestor() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var g = document.createElement('div'); \
+                     var p = document.createElement('div'); \
+                     var el = document.createElement('i'); \
+                     g.appendChild(p); p.appendChild(el); \
+                     var fails = 0; \
+                     try { el.append(el); } catch (e) { fails++; } \
+                     try { el.prepend(el); } catch (e) { fails++; } \
+                     try { el.append(g); } catch (e) { fails++; } \
+                     (fails === 3) + ',' + (el.childNodes.length === 0)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true".to_owned()),
+            "self and ancestor appends fail closed (the browser's \n             HierarchyRequestError rides a plain TypeError, the D76 posture)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_before_receives_an_ancestor_of_the_parent() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var g = document.createElement('div'); \
+                     var p = document.createElement('div'); \
+                     var el = document.createElement('i'); \
+                     g.appendChild(p); p.appendChild(el); \
+                     var fails = 0; \
+                     try { el.before(g); } catch (e) { fails++; } \
+                     try { el.replaceWith(g); } catch (e) { fails++; } \
+                     fails === 2"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "a node that is an ancestor of the reference's parent fails closed \n             in before/replaceWith (the cycle guard)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_family_receives_the_document() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var ref = document.createElement('i'); \
+                     p.appendChild(ref); \
+                     var fails = 0; \
+                     try { p.append(document); } catch (e) { fails++; } \
+                     try { ref.before(document); } catch (e) { fails++; } \
+                     fails === 2"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the document is not an insertable node (the browser's \n             HierarchyRequestError rides a plain TypeError)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_borrowed_receiver_for_the_family() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // The methods must exist first (a proper red).
+        assert_eq!(
+            engine
+                .evaluate(
+                    "typeof document.body.remove + ',' + typeof document.body.append + ',' + \
+                     typeof document.body.before"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("function,function,function".to_owned()),
+            "the family methods are installed on elements"
+        );
+        let error = engine
+            .evaluate("var f = document.body.remove; f.call({})")
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            message(&error).contains("remove requires an element"),
+            "the receiver validation carries the message, got {error:?}"
+        );
+        let error = engine
+            .evaluate("var a = document.body.append; a.call({}, 'x')")
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            message(&error).contains("append requires an element"),
+            "the receiver validation carries the message, got {error:?}"
+        );
+        let error = engine
+            .evaluate("var b = document.body.before; b.call({}, 'x')")
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            message(&error).contains("before requires an element"),
+            "the receiver validation carries the message, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_tampered_kids_entry_for_the_family() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('i'); \
+                     var ref = document.createElement('i'); \
+                     p.appendChild(a); p.appendChild(ref); \
+                     p.__rowser_script_dom.kids[0] = 42; \
+                     var fails = 0; \
+                     try { a.remove(); } catch (e) { fails++; } \
+                     try { ref.before(document.createElement('i')); } catch (e) { fails++; } \
+                     fails === 2"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "a tampered kids entry fails closed through the remove/before walks \n             (the D56 tamper class)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_root_surface_to_remove_and_replace_with() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var fails = 0; \
+                     try { document.documentElement.before(document.createElement('i')); } catch (e) { fails++; } \
+                     try { document.documentElement.after(document.createElement('i')); } catch (e) { fails++; } \
+                     var s1 = fails === 2; \
+                     var x = document.createElement('i'); \
+                     document.documentElement.replaceWith(x); \
+                     var s2 = x.parentNode === document; \
+                     x.remove(); \
+                     var s3 = x.parentNode === null; \
+                     s1 + ',' + s2 + ',' + s3"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true".to_owned()),
+            "root-level before/after fail closed (the probe-measured \n             HierarchyRequestError shape) while remove/replaceWith ride the \n             document's kids list mechanically"
         );
     }
 }
