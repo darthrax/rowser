@@ -539,6 +539,47 @@ fn state_get_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
     entry.get(JsString::from(ENTRY_STATE_PROPERTY), context)
 }
 
+/// The realm's `history` global object (fail-closed — a missing global is
+/// a `TypeError`, the D56 class). The `location` surface rides the
+/// current entry through these helpers (the D94 recorded companion —
+/// the push/replace url update is observable through `location`).
+pub(crate) fn global_history(context: &mut Context) -> JsResult<JsObject> {
+    context
+        .global_object()
+        .get(JsString::from(HISTORY_PROPERTY), context)?
+        .as_object()
+        .ok_or_else(|| type_error("history: the global is missing"))
+}
+
+/// Reads the current history entry's url (the entry the index rests on).
+/// Fail-closed on a missing history global or a tampered stack/index/
+/// entry (the D56 class — the same readers the `history` methods ride).
+pub(crate) fn read_current_entry_url(context: &mut Context) -> JsResult<String> {
+    let history = global_history(context)?;
+    let stack = read_stack(&history, context)?;
+    let index = read_index(&history, &stack, "location", context)?;
+    let entry = read_entry_at(&stack, index, context)?;
+    read_entry_url(&entry, context)
+}
+
+/// Replaces the current history entry's url in place (the `location.hash`
+/// same-document mutation — the entry mutates, no new entry is pushed,
+/// recorded). Fail-closed on a missing history global or a tampered
+/// stack/index/entry (the D56 class).
+pub(crate) fn set_current_entry_url(context: &mut Context, url: String) -> JsResult<()> {
+    let history = global_history(context)?;
+    let stack = read_stack(&history, context)?;
+    let index = read_index(&history, &stack, "location", context)?;
+    let entry = read_entry_at(&stack, index, context)?;
+    entry.set(
+        JsString::from(ENTRY_URL_PROPERTY),
+        JsValue::from(JsString::from(url)),
+        true,
+        context,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::engine::{JsEngine, ScriptError, ScriptValue};

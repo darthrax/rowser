@@ -378,8 +378,9 @@ fn read_component_port(instance: &JsObject, context: &mut Context) -> JsResult<O
 }
 
 /// The port suffix of `host` (the browser's `host` getter shape): the
-/// explicit port rides only when it is not the scheme's default.
-fn port_suffix(scheme: &str, port: Option<u16>) -> String {
+/// explicit port rides only when it is not the scheme's default. Shared
+/// with the `location` surface (the D95 companion — one port-suffix rule).
+pub(crate) fn port_suffix(scheme: &str, port: Option<u16>) -> String {
     match port {
         None => String::new(),
         Some(port) if Some(port) == Url::default_port_for_scheme(scheme) => String::new(),

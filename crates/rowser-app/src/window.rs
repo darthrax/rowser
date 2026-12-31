@@ -364,6 +364,16 @@ impl WindowApp {
         {
             eprintln!("rowser-app: the script tick's job checkpoint failed ({err})");
         }
+        // D95: the location navigation drain — the tick bridges the
+        // realm's queued location navigation (`location.assign`/
+        // `replace`/`reload`/the `href` setter) onto the navigation
+        // surface. A navigation replaces the realm and the presented page
+        // (the fresh surface presents itself — the D68 posture), so the
+        // realm-sync is skipped (the new surface's page-load writes ride
+        // the next tick's sync — the D83 posture).
+        if self.drain_navigations() {
+            return;
+        }
         // D83: the realm→layout sync — the DOM writes the tick's steps
         // made (timer/fetch/XHR handler writes, the classList surface)
         // ride the page: the snapshot's signature gate decides the
@@ -495,6 +505,74 @@ impl WindowApp {
         // stores them per hop); the revision gate keeps an unchanged jar
         // off the file — the tick must not rewrite it per pass.
         self.persist_cookies();
+    }
+
+    /// The location navigation drain (leg 87, D95): the tick bridges the
+    /// realm's queued location navigation (`location.assign`/`replace`/
+    /// `reload`/the `href` setter — the D95 single last-write-wins slot)
+    /// onto the navigation surface. One request per pass (the realm
+    /// restarts per navigation — the D94 posture); the request is always
+    /// taken (the slot empties — the wake gate stops), and a request the
+    /// window cannot ride (no navigation surface — the file/default
+    /// entries, D68; a malformed url; or a failed navigation) is dropped
+    /// (reported). A successful navigation replaces the realm and the
+    /// presented page (`apply_navigated_result` presents), so the caller
+    /// skips the realm-sync. Report-and-continue (the D26 policy): a
+    /// failure reports and the window survives. Returns whether a
+    /// navigation occurred.
+    fn drain_navigations(&mut self) -> bool {
+        let pending = {
+            let Some(script) = self.script.as_mut() else {
+                return false;
+            };
+            match script.take_navigation_request() {
+                Ok(pending) => pending,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the script tick could not read a pending navigation ({err})"
+                    );
+                    return false;
+                }
+            }
+        };
+        let Some(url_text) = pending else {
+            return false;
+        };
+        // The realm resolved the url against the document URL (the D65
+        // single source); the parse re-validates it here (a malformed
+        // request is reported and dropped).
+        let url = match Url::parse(&url_text) {
+            Ok(url) => url,
+            Err(err) => {
+                eprintln!("rowser-app: the pending location navigation url is malformed ({err})");
+                return false;
+            }
+        };
+        // Without a navigation surface the request cannot ride (the
+        // file/default entries — the D68 posture); the take already
+        // emptied the slot, so the wake gate stops regardless.
+        if self.navigation.is_none() {
+            return false;
+        }
+        // The request-site context (leg 77, D85): a location navigation
+        // is a top-level safe GET (the Lax top-level rule — the D85 site
+        // gate; the link-navigation shape).
+        let site = self.page_site(true, true);
+        // The surface was just checked; this re-proves the `Some` for the
+        // borrow checker rather than re-deciding policy.
+        let Some(navigation) = self.navigation.as_mut() else {
+            return false;
+        };
+        match navigation.navigate_with_site(&url, &site) {
+            Ok(result) => {
+                self.apply_navigated_result(result);
+                true
+            }
+            Err(err) => {
+                eprintln!("rowser-app: location navigation to {url} failed ({err})");
+                false
+            }
+        }
     }
 
     /// The request-site context for the SameSite enforcement (leg 77,
@@ -735,6 +813,24 @@ impl WindowApp {
         }
     }
 
+    /// Whether the realm carries a pending location navigation request
+    /// (the D95 wake-gate sibling of [`Self::has_pending_fetches`] — the
+    /// loop wakes immediately so the tick drains the request).
+    fn has_pending_navigation(&mut self) -> bool {
+        let Some(script) = self.script.as_mut() else {
+            return false;
+        };
+        match script.has_pending_navigation() {
+            Ok(pending) => pending,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the script tick could not read the pending navigation for the wake ({err})"
+                );
+                false
+            }
+        }
+    }
+
     /// The loop's next wake (D74 + D75): the earliest of the run's exit
     /// deadline, the next pending timer deadline (mapped through the
     /// realm epoch), and an immediate wake while the realm carries
@@ -749,7 +845,8 @@ impl WindowApp {
                 .checked_add(Duration::from_millis(deadline_ms))
         });
         let fetch_wake = self.has_pending_fetches().then(Instant::now);
-        [timer_wake, fetch_wake, self.deadline]
+        let nav_wake = self.has_pending_navigation().then(Instant::now);
+        [timer_wake, fetch_wake, nav_wake, self.deadline]
             .into_iter()
             .flatten()
             .min()
@@ -3064,6 +3161,119 @@ mod tests {
         assert!(
             app.script_epoch > at_construction,
             "the realm epoch reset on re-hydration (the navigation's work sits between the two instants)"
+        );
+    }
+
+    #[test]
+    fn should_navigate_on_a_page_load_location_assign() {
+        // The D95 drain: a page-load `location.assign` enqueues during
+        // realm construction; the first tick drains it onto the
+        // navigation surface (the fresh realm presents itself — the D68
+        // posture — and the tick's realm-sync is skipped).
+        let (mock, _captured) = NavMock::new(&[
+            ("http://nav.test/a.html", "<body><p>AB</p></body>"),
+            ("http://nav.test/b.html", "<body><p>BC</p></body>"),
+        ]);
+        let mut app = app_location_navigating(
+            "<body><script>location.assign('b.html');</script><p>AB</p></body>",
+            mock,
+            Url::parse("http://nav.test/a.html").unwrap(),
+        );
+        assert!(
+            app.has_pending_navigation(),
+            "the page-load script enqueued the navigation during construction"
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            document_text(
+                app.page
+                    .as_ref()
+                    .expect("the presented page must exist")
+                    .document()
+            ),
+            "BC",
+            "the tick drained the navigation to page B"
+        );
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("http://nav.test/b.html"),
+            "the base URL tracks the navigated document"
+        );
+        assert!(
+            !app.has_pending_navigation(),
+            "the slot emptied on the drain (the wake gate stops)"
+        );
+    }
+
+    #[test]
+    fn should_navigate_on_a_timer_location_assign() {
+        // The timer fires in `run_due_timers` and the same tick's
+        // `drain_navigations` rides the request (the tick order:
+        // timers → … → navigation drain).
+        let (mock, _captured) = NavMock::new(&[
+            ("http://nav.test/a.html", "<body><p>AB</p></body>"),
+            ("http://nav.test/b.html", "<body><p>BC</p></body>"),
+        ]);
+        let mut app = app_location_navigating(
+            "<body><script>setTimeout(function () { \
+                 location.assign('b.html'); \
+             }, 50);</script><p>AB</p></body>",
+            mock,
+            Url::parse("http://nav.test/a.html").unwrap(),
+        );
+        assert!(
+            !app.has_pending_navigation(),
+            "the timer has not fired yet — no request is pending"
+        );
+        app.tick_scripts_at(100);
+        assert_eq!(
+            document_text(
+                app.page
+                    .as_ref()
+                    .expect("the presented page must exist")
+                    .document()
+            ),
+            "BC",
+            "the timer fired and the same tick drained the navigation"
+        );
+    }
+
+    #[test]
+    fn should_keep_only_the_last_location_navigation_request() {
+        // The single last-write-wins slot (the D95 v0 shape): a second
+        // navigation request in the same task overwrites the first, so
+        // only the last url rides the wire.
+        let (mock, captured) = NavMock::new(&[
+            ("http://nav.test/a.html", "<body><p>AB</p></body>"),
+            ("http://nav.test/first.html", "<body><p>F</p></body>"),
+            ("http://nav.test/second.html", "<body><p>S</p></body>"),
+        ]);
+        let mut app = app_location_navigating(
+            "<body><script>location.assign('first.html'); \
+                 location.assign('second.html');</script><p>AB</p></body>",
+            mock,
+            Url::parse("http://nav.test/a.html").unwrap(),
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            document_text(
+                app.page
+                    .as_ref()
+                    .expect("the presented page must exist")
+                    .document()
+            ),
+            "S",
+            "the last-write-wins slot keeps the second request"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(
+            requests.len(),
+            1,
+            "only the surviving request rode the wire"
+        );
+        assert_eq!(
+            requests[0].0, "http://nav.test/second.html",
+            "the second url (not the overwritten first) navigated"
         );
     }
 
@@ -5659,6 +5869,20 @@ mod tests {
         let mut app = app_over(html);
         app.navigation = Some(Navigation::new(mock));
         app.base_url = base_url;
+        app
+    }
+
+    /// Builds a windowed app over `html` with a **bound** realm (the
+    /// document URL seeds the history stack — the D94 posture, so the
+    /// `location` surface resolves against it) and a navigation surface
+    /// (the mock serves the canned pages) — the D95 location-navigation
+    /// test shape. [`app_navigating`] builds an unbound realm (the link
+    /// navigation tests never read `location`), so the location tests
+    /// ride this sibling.
+    fn app_location_navigating(html: &str, mock: Arc<NavMock>, base_url: Url) -> WindowApp {
+        let mut app = app_over_with(html, Some(&base_url), None, BTreeMap::new());
+        app.navigation = Some(Navigation::new(mock));
+        app.base_url = Some(base_url);
         app
     }
 

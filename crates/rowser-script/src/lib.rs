@@ -43,6 +43,7 @@ mod fetch;
 mod headers;
 mod history;
 mod hydration;
+mod location;
 mod query;
 mod scripts;
 mod snapshot;
