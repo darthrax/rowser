@@ -1,12 +1,13 @@
 //! The `URL` class object v0 (docs/decisions.md D93, leg 85): the
 //! WHATWG `URL` surface over the D65 `rowser-net` URL parser — the same
-//! fail-closed hierarchical parser the net stack rides (scheme/host/
-//! port/path/query/fragment, normalized at parse time: lowercased scheme
-//! and host, absolute path, empty port → none, default port omitted on
-//! serialization). The constructor parses the url string (optionally
-//! resolved against a base string through the D65 relative-reference
-//! rules) and the instance exposes the browser's component getters over
-//! the parsed parts.
+//! fail-closed hierarchical parser the net stack rides (scheme/username/
+//! password/host/port/path/query/fragment, normalized at parse time:
+//! lowercased scheme and host, absolute path, empty port → none, default
+//! port omitted on serialization, the userinfo components percent-
+//! encoded — the D123 userinfo shape). The constructor parses the url
+//! string (optionally resolved against a base string through the D65
+//! relative-reference rules) and the instance exposes the browser's
+//! component getters over the parsed parts.
 //!
 //! The shape follows the D91/D56 hidden-store discipline: the instance
 //! carries the parsed components as hidden properties, the getters ride
@@ -33,6 +34,15 @@ use crate::engine::ScriptError;
 /// the D56 hidden-state discipline).
 const SCHEME_PROPERTY: &str = "__rowser_script_url_scheme";
 
+/// The hidden property carrying the userinfo username (a string — empty
+/// when the URL carries no userinfo; the D123 userinfo components ride
+/// as always-present strings).
+const USERNAME_PROPERTY: &str = "__rowser_script_url_username";
+
+/// The hidden property carrying the userinfo password (a string — empty
+/// when absent or when the userinfo carried no colon; D123).
+const PASSWORD_PROPERTY: &str = "__rowser_script_url_password";
+
 /// The hidden property carrying the parsed host (a non-empty string).
 const HOST_PROPERTY: &str = "__rowser_script_url_host";
 
@@ -56,6 +66,8 @@ const FRAGMENT_PROPERTY: &str = "__rowser_script_url_fragment";
 /// hidden properties).
 struct UrlParts {
     scheme: String,
+    username: String,
+    password: String,
     host: String,
     port: Option<u16>,
     path: String,
@@ -228,6 +240,16 @@ fn build_url_instance(url: &Url, context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from(SCHEME_PROPERTY),
             JsString::from(url.scheme.clone()),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(USERNAME_PROPERTY),
+            JsString::from(url.username.clone()),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(PASSWORD_PROPERTY),
+            JsString::from(url.password.clone()),
             Attribute::all(),
         )
         .property(
@@ -472,6 +494,11 @@ fn read_url_parts(this: &JsValue, context: &mut Context) -> JsResult<UrlParts> {
     if scheme.is_empty() {
         return Err(type_error("URL: the scheme component is malformed"));
     }
+    // The userinfo components are always-present strings (empty when
+    // absent — the D123 shape); a tampered non-string (including null)
+    // fails closed like every other component.
+    let username = require_component_string(&instance, USERNAME_PROPERTY, "username", context)?;
+    let password = require_component_string(&instance, PASSWORD_PROPERTY, "password", context)?;
     let host = require_component_string(&instance, HOST_PROPERTY, "host", context)?;
     if host.is_empty() {
         return Err(type_error("URL: the host component is malformed"));
@@ -485,6 +512,8 @@ fn read_url_parts(this: &JsValue, context: &mut Context) -> JsResult<UrlParts> {
     let fragment = read_component_optional_string(&instance, FRAGMENT_PROPERTY, "hash", context)?;
     Ok(UrlParts {
         scheme,
+        username,
+        password,
         host,
         port,
         path,
@@ -526,6 +555,8 @@ fn href_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResu
     let parts = read_url_parts(this, context)?;
     let url = Url {
         scheme: parts.scheme,
+        username: parts.username,
+        password: parts.password,
         host: parts.host,
         port: parts.port,
         path: parts.path,
@@ -541,16 +572,19 @@ fn protocol_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> Js
     Ok(JsValue::from(JsString::from(format!("{}:", parts.scheme))))
 }
 
-/// The `url.username` getter: always `""` in v0 (the D65 parser does not
-/// model userinfo — recorded).
-fn username_shim(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(JsString::from(String::new())))
+/// The `url.username` getter: the userinfo username component (the
+/// D123 userinfo shape — the parser percent-encodes it at parse time;
+/// empty when the URL carries no userinfo).
+fn username_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let parts = read_url_parts(this, context)?;
+    Ok(JsValue::from(JsString::from(parts.username)))
 }
 
-/// The `url.password` getter: always `""` in v0 (the D65 parser does not
-/// model userinfo — recorded).
-fn password_shim(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(JsString::from(String::new())))
+/// The `url.password` getter: the userinfo password component (the D123
+/// shape — empty when absent or when the userinfo carried no colon).
+fn password_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let parts = read_url_parts(this, context)?;
+    Ok(JsValue::from(JsString::from(parts.password)))
 }
 
 /// The `url.host` getter: the host with the non-default port suffix (the
@@ -619,6 +653,8 @@ fn origin_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsRe
     let parts = read_url_parts(this, context)?;
     let url = Url {
         scheme: parts.scheme,
+        username: parts.username,
+        password: parts.password,
         host: parts.host,
         port: parts.port,
         path: parts.path,
@@ -1153,6 +1189,176 @@ mod tests {
         for source in [
             "new URL.canParse('https://example.com');",
             "new URL.parse('https://example.com');",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+    #[test]
+    fn should_expose_the_username_and_password_from_userinfo() {
+        // The A/S probe shapes: the userinfo components ride the getters,
+        // the href/toString round trip carries them, and the statics ride
+        // the parser.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var u = new URL('https://user:pass@example.com/a'); \
+                 window.__username = u.username; \
+                 window.__password = u.password; \
+                 window.__href = u.href; \
+                 window.__toString = u.toString(); \
+                 window.__canParse = URL.canParse('https://user:pass@example.com');",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__username").expect("valid source"),
+            ScriptValue::String("user".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__password").expect("valid source"),
+            ScriptValue::String("pass".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__href").expect("valid source"),
+            ScriptValue::String("https://user:pass@example.com/a".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__toString").expect("valid source"),
+            ScriptValue::String("https://user:pass@example.com/a".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__canParse").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the statics ride the parser (the S probe shape)"
+        );
+    }
+
+    #[test]
+    fn should_encode_the_userinfo_set_members_in_the_getters() {
+        // The E/H probe shapes ride the parser's encoder.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var u = new URL('https://us er@example.com'); \
+                 window.__space = u.username; \
+                 var v = new URL('https://a@b@example.com'); \
+                 window.__at = v.username; \
+                 window.__atHost = v.hostname;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__space").expect("valid source"),
+            ScriptValue::String("us%20er".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__at").expect("valid source"),
+            ScriptValue::String("a%40b".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__atHost").expect("valid source"),
+            ScriptValue::String("example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_serialize_userinfo_per_the_probe_shapes() {
+        // The P/Q/D/R2 href shapes: the colon rides only with a
+        // non-empty password; an empty userinfo drops the `@`.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__p = new URL('https://user:@example.com').href; \
+                 window.__q = new URL('https://:pass@example.com').href; \
+                 window.__d = new URL('https://@example.com').href; \
+                 window.__r = new URL('https://:@example.com').href;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__p").expect("valid source"),
+            ScriptValue::String("https://user@example.com/".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__q").expect("valid source"),
+            ScriptValue::String("https://:pass@example.com/".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__d").expect("valid source"),
+            ScriptValue::String("https://example.com/".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__r").expect("valid source"),
+            ScriptValue::String("https://example.com/".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_expose_empty_username_and_password_when_userinfo_is_absent() {
+        // The C/D shapes: no userinfo reads both components empty.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var u = new URL('https://example.com/'); \
+                 window.__username = u.username; \
+                 window.__password = u.password;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__username").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+        assert_eq!(
+            engine.evaluate("window.__password").expect("valid source"),
+            ScriptValue::String(String::new())
+        );
+    }
+
+    #[test]
+    fn should_inherit_userinfo_when_resolving_against_a_base_with_userinfo() {
+        // The K/L probe shapes ride the realm constructor's base path.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__path = new URL('/x', 'https://user:pass@example.com').href; \
+                 window.__frag = new URL('#f', 'https://user:pass@example.com').href; \
+                 window.__rel = new URL('//other.com', 'https://user:pass@example.com').href;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__path").expect("valid source"),
+            ScriptValue::String("https://user:pass@example.com/x".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__frag").expect("valid source"),
+            ScriptValue::String("https://user:pass@example.com/#f".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__rel").expect("valid source"),
+            ScriptValue::String("https://other.com/".to_owned()),
+            "a scheme-relative reference takes a fresh authority (the L shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_tampered_username_or_password_component() {
+        // The D56 tamper class on the new hidden components: a
+        // non-string (including null — the components are always strings)
+        // fails closed rather than failing the read.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "var u = new URL('https://user:pass@example.com/'); \
+             u.__rowser_script_url_username = 42; \
+             u.username;",
+            "var u = new URL('https://user:pass@example.com/'); \
+             u.__rowser_script_url_password = {}; \
+             u.password;",
+            "var u = new URL('https://user:pass@example.com/'); \
+             u.__rowser_script_url_username = null; \
+             u.username;",
         ] {
             let error = engine
                 .evaluate(source)

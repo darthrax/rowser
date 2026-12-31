@@ -436,6 +436,8 @@ fn hash_set_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     };
     let updated = Url {
         scheme: current.scheme,
+        username: current.username,
+        password: current.password,
         host: current.host,
         port: current.port,
         path: current.path,

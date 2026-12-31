@@ -6,9 +6,12 @@
 //! a recovery, unlike the HTML parser's infallible posture (D32) — URLs are
 //! machine-constructed here, not scraped from hostile markup.
 //!
-//! v0 scope: hierarchical URLs only (`scheme://host[:port]/path?query#
-//! fragment`); opaque schemes (`mailto:`), `file:`, and IPv6 literals are
-//! recorded refinements (docs/decisions.md D65).
+//! v0 scope: hierarchical URLs only (`scheme://[userinfo@]host[:port]
+//! /path?query#fragment`); opaque schemes (`mailto:`), `file:`, and IPv6
+//! literals are recorded refinements (docs/decisions.md D65). The userinfo
+//! components ride the D123 shape (the last-`@` authority split, the
+//! first-`:` username/password split, the userinfo percent-encode set +
+//! the >0x7E UTF-8 encoding — the probe-measured browser posture).
 
 use std::fmt;
 
@@ -16,12 +19,21 @@ use std::fmt;
 ///
 /// All fields are normalized at parse time: the scheme and host are ASCII
 /// lowercase (percent-escapes in the host keep their case), the path is
-/// absolute (empty parses to `/`), and an empty port parses to [`None`]
-/// (browser semantics).
+/// absolute (empty parses to `/`), an empty port parses to [`None`]
+/// (browser semantics), and the userinfo components are percent-encoded
+/// (the userinfo percent-encode set + the >0x7E UTF-8 encoding; existing
+/// escapes keep their case — the D123 probe-measured shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
     /// The scheme, ASCII lowercase, without the colon (e.g. `https`).
     pub scheme: String,
+    /// The userinfo username, percent-encoded at parse time (the userinfo
+    /// percent-encode set + the >0x7E UTF-8 encoding; existing escapes
+    /// keep their case). Empty when the URL carries no userinfo (D123).
+    pub username: String,
+    /// The userinfo password, percent-encoded like [`Url::username`];
+    /// empty when absent or when the userinfo carried no colon (D123).
+    pub password: String,
     /// The host, ASCII lowercase; percent-escapes keep their case.
     pub host: String,
     /// The explicit port, if any (an empty port parses to `None`).
@@ -110,6 +122,87 @@ fn normalize_host(raw: &str) -> Result<String, UrlError> {
     Ok(out)
 }
 
+/// Is `c` a member of the userinfo percent-encode set (WHATWG §2.3: the
+/// C0 controls, space, and the punctuation that cannot ride a userinfo
+/// component unencoded)?
+fn is_userinfo_percent_encode_set(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'
+            ..='\u{1F}'
+                | ' '
+                | '"'
+                | '#'
+                | '<'
+                | '>'
+                | '?'
+                | '`'
+                | '{'
+                | '}'
+                | '/'
+                | ':'
+                | ';'
+                | '='
+                | '@'
+                | '['
+                | '\\'
+                | ']'
+                | '^'
+                | '|'
+    )
+}
+
+/// Percent-encode one userinfo component (the D123 probe-measured
+/// browser shape): a set member or a character above U+007E rides as
+/// UTF-8 percent-escapes (uppercase hex); everything else — including
+/// existing (valid or malformed) percent-escapes — rides as given (the
+/// host's escape validation is host-only, recorded).
+fn percent_encode_userinfo_part(part: &str) -> String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(part.len());
+    for c in part.chars() {
+        if is_userinfo_percent_encode_set(c) || c > '\u{7E}' {
+            let mut buf = [0u8; 4];
+            for byte in c.encode_utf8(&mut buf).as_bytes() {
+                out.push('%');
+                out.push(HEX_UPPER[(byte >> 4) as usize] as char);
+                out.push(HEX_UPPER[(byte & 0x0F) as usize] as char);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Split an authority's userinfo off it (the D123 probe-measured
+/// browser shape): the **last** `@` separates the userinfo from the
+/// host:port part (an `@` inside the userinfo rides as part of it and
+/// percent-encodes at the component split); no `@` means no userinfo.
+fn split_userinfo(authority: &str) -> (Option<&str>, &str) {
+    match authority.rfind('@') {
+        Some(idx) => (Some(&authority[..idx]), &authority[idx + 1..]),
+        None => (None, authority),
+    }
+}
+
+/// Split the userinfo component (`username[:password]`) into its
+/// percent-encoded parts (the D123 probe-measured browser shape): the
+/// **first** `:` separates (a later colon rides the password and
+/// encodes). An empty userinfo (`@` or `:@` alone) yields two empty
+/// components — the serialization presence gate drops them (the D/R2
+/// probe shapes).
+fn split_userinfo_components(userinfo: &str) -> (String, String) {
+    let (user_part, pass_part) = match userinfo.split_once(':') {
+        Some((user, pass)) => (user, pass),
+        None => (userinfo, ""),
+    };
+    (
+        percent_encode_userinfo_part(user_part),
+        percent_encode_userinfo_part(pass_part),
+    )
+}
+
 /// Split an authority (`host[:port]`) into its normalized parts.
 fn split_authority(authority: &str) -> Result<(String, Option<u16>), UrlError> {
     match authority.find(':') {
@@ -131,8 +224,8 @@ fn split_authority(authority: &str) -> Result<(String, Option<u16>), UrlError> {
 }
 
 impl Url {
-    /// Parse an absolute hierarchical URL (`scheme://host[:port]/path?query#
-    /// fragment`). Fail-closed: see [`UrlError`].
+    /// Parse an absolute hierarchical URL (`scheme://[userinfo@]host
+    /// [:port]/path?query#fragment`). Fail-closed: see [`UrlError`].
     ///
     /// ```
     /// use rowser_net::Url;
@@ -143,6 +236,13 @@ impl Url {
     /// assert_eq!(url.path, "/a/b");
     /// assert_eq!(url.query.as_deref(), Some("q=1"));
     /// assert_eq!(url.fragment.as_deref(), Some("top"));
+    ///
+    /// // The userinfo components ride the D123 encoding (the last-`@`
+    /// // split, the first-`:` username/password split).
+    /// let url = Url::parse("https://us er:pass@example.com/").unwrap();
+    /// assert_eq!(url.username, "us%20er");
+    /// assert_eq!(url.password, "pass");
+    /// assert_eq!(url.to_string(), "https://us%20er:pass@example.com/");
     /// ```
     pub fn parse(input: &str) -> Result<Url, UrlError> {
         if input.is_empty() {
@@ -156,7 +256,15 @@ impl Url {
         let rest = rest.strip_prefix("//").ok_or(UrlError::MissingAuthority)?;
         // The authority ends at the first `/`, `?`, or `#`.
         let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (host, port) = split_authority(&rest[..auth_end])?;
+        // The userinfo rides ahead of the host:port part (the last-`@`
+        // split — the D123 probe-measured shape); the host:port part
+        // keeps the `host[:port]` normalization.
+        let (userinfo, hostport) = split_userinfo(&rest[..auth_end]);
+        let (host, port) = split_authority(hostport)?;
+        let (username, password) = match userinfo {
+            Some(raw) => split_userinfo_components(raw),
+            None => (String::new(), String::new()),
+        };
         let remainder = &rest[auth_end..];
         // Split the remainder into path / query / fragment at the first `#`
         // and then the first `?`.
@@ -176,6 +284,8 @@ impl Url {
         };
         Ok(Url {
             scheme,
+            username,
+            password,
             host,
             port,
             path,
@@ -314,6 +424,8 @@ impl Url {
         };
         Ok(Url {
             scheme: self.scheme.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
             host: self.host.clone(),
             port: self.port,
             path: merged,
@@ -357,7 +469,19 @@ fn remove_dot_segments(path: &str) -> String {
 
 impl fmt::Display for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}://{}", self.scheme, self.host)?;
+        write!(f, "{}://", self.scheme)?;
+        // The userinfo rides when either component is present; the colon
+        // rides only when the password is non-empty (the D123
+        // probe-measured serialization: `user:@` serializes `user@`,
+        // `:pass` keeps the colon, an empty userinfo drops the `@`).
+        if !self.username.is_empty() || !self.password.is_empty() {
+            write!(f, "{}", self.username)?;
+            if !self.password.is_empty() {
+                write!(f, ":{}", self.password)?;
+            }
+            write!(f, "@")?;
+        }
+        write!(f, "{}", self.host)?;
         // The default port is omitted (browser serialization semantics).
         if let Some(port) = self.port
             && Some(port) != Url::default_port_for_scheme(&self.scheme)
@@ -688,5 +812,203 @@ mod tests {
             parse("http://a.com/").origin(),
             parse("https://a.com/").origin()
         );
+    }
+}
+
+#[cfg(test)]
+mod userinfo_tests {
+    // The leg-115 userinfo probe cycles settled the browser shapes (the
+    // D39 measure-before-derive class — two headless chromium CLI cycles):
+    // the last-`@` authority split, the first-`:` username/password split,
+    // the userinfo percent-encode set (uppercase hex) + the >0x7E UTF-8
+    // encoding, existing escapes riding as given, the empty-userinfo
+    // absence, the colon-only-with-password serialization, the case
+    // posture, the default-port omission, the origin exclusion, and the
+    // resolve inheritance/drop/replace shapes.
+    use super::*;
+
+    fn parse(s: &str) -> Url {
+        Url::parse(s).expect("parse should succeed")
+    }
+
+    #[test]
+    fn should_parse_userinfo_into_username_and_password() {
+        let u = parse("https://user:pass@example.com/a");
+        assert_eq!(u.username, "user");
+        assert_eq!(u.password, "pass");
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.path, "/a");
+        // A user-only userinfo carries an empty password (the C shape).
+        let u = parse("https://user@example.com/");
+        assert_eq!(u.username, "user");
+        assert_eq!(u.password, "");
+    }
+
+    #[test]
+    fn should_split_the_authority_at_the_last_at_sign() {
+        // The E/W2 probe shapes: the last `@` splits; an `@` inside the
+        // userinfo rides as part of it and percent-encodes.
+        let u = parse("https://a@b@example.com");
+        assert_eq!(u.username, "a%40b");
+        assert_eq!(u.password, "");
+        assert_eq!(u.host, "example.com");
+        let u = parse("https://user:pa@ss@example.com");
+        assert_eq!(u.username, "user");
+        assert_eq!(u.password, "pa%40ss");
+    }
+
+    #[test]
+    fn should_split_the_username_at_the_first_colon() {
+        // The F probe shape: a second colon rides the password (encoded).
+        let u = parse("https://user:pass:extra@example.com");
+        assert_eq!(u.username, "user");
+        assert_eq!(u.password, "pass%3Aextra");
+    }
+
+    #[test]
+    fn should_percent_encode_the_userinfo_set_members() {
+        // The H/T2 probe shapes: the userinfo percent-encode set encodes
+        // (uppercase hex); the existing escapes ride (the G/T shapes).
+        let u = parse("https://us er|a{b}c@example.com");
+        assert_eq!(u.username, "us%20er%7Ca%7Bb%7Dc");
+    }
+
+    #[test]
+    fn should_percent_encode_non_ascii_userinfo_as_utf8() {
+        // The U2 probe shape: a character above U+007E rides as UTF-8
+        // percent-escapes (uppercase hex).
+        let u = parse("https://üser@example.com");
+        assert_eq!(u.username, "%C3%BCser");
+    }
+
+    #[test]
+    fn should_keep_percent_escapes_in_userinfo_as_given() {
+        // The G/T/S2 probe shapes: valid and malformed escapes ride as
+        // given (the userinfo encoder does not validate them — the host's
+        // escape validation is host-only, recorded).
+        let u = parse("https://us%65r:p%61ss%zz@example.com");
+        assert_eq!(u.username, "us%65r");
+        assert_eq!(u.password, "p%61ss%zz");
+    }
+
+    #[test]
+    fn should_treat_empty_userinfo_as_absent() {
+        // The D/R2 probe shapes: an empty userinfo (with or without the
+        // colon) is absent — both components read "" and the
+        // serialization drops the `@`.
+        let u = parse("https://@example.com/");
+        assert_eq!(u.username, "");
+        assert_eq!(u.password, "");
+        assert_eq!(u.to_string(), "https://example.com/");
+        let u = parse("https://:@example.com/");
+        assert_eq!(u.username, "");
+        assert_eq!(u.password, "");
+        assert_eq!(u.to_string(), "https://example.com/");
+    }
+
+    #[test]
+    fn should_serialize_userinfo_with_the_colon_only_when_the_password_is_present() {
+        // The A/P/Q probe shapes: the colon rides only when the password
+        // is non-empty (`user:@` serializes `user@`; `:pass` keeps it).
+        assert_eq!(
+            parse("https://user:pass@example.com").to_string(),
+            "https://user:pass@example.com/"
+        );
+        assert_eq!(
+            parse("https://user:@example.com").to_string(),
+            "https://user@example.com/"
+        );
+        assert_eq!(
+            parse("https://:pass@example.com").to_string(),
+            "https://:pass@example.com/"
+        );
+    }
+
+    #[test]
+    fn should_keep_userinfo_case_and_lowercase_the_host() {
+        // The N probe shape: the userinfo keeps its case; the host
+        // lowercases as always.
+        let u = parse("https://UsEr:PASS@Example.COM");
+        assert_eq!(u.username, "UsEr");
+        assert_eq!(u.password, "PASS");
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.to_string(), "https://UsEr:PASS@example.com/");
+    }
+
+    #[test]
+    fn should_omit_the_default_port_with_userinfo() {
+        // The O/V2 probe shapes: the explicit port rides the parse
+        // unchanged; the serialization drops the scheme's default (the
+        // realm's `port` getter reads "" for it — the D93 shape).
+        let u = parse("http://user:pass@example.com:80");
+        assert_eq!(u.port, Some(80));
+        assert_eq!(u.to_string(), "http://user:pass@example.com/");
+        let u = parse("http://user@example.com:8080");
+        assert_eq!(u.to_string(), "http://user@example.com:8080/");
+    }
+
+    #[test]
+    fn should_exclude_userinfo_from_the_origin() {
+        // The J probe shape: the origin is scheme/host/port only.
+        let u = parse("https://user:pass@example.com:8443/a");
+        assert_eq!(u.origin().as_deref(), Some("https://example.com:8443"));
+    }
+
+    #[test]
+    fn should_inherit_userinfo_when_resolving_relative_references() {
+        // The K probe shapes: path/fragment/query/empty references ride
+        // the base's userinfo.
+        let base = parse("https://user:pass@example.com/dir/page");
+        assert_eq!(
+            base.resolve("/x").unwrap().to_string(),
+            "https://user:pass@example.com/x"
+        );
+        assert_eq!(
+            base.resolve("#f").unwrap().to_string(),
+            "https://user:pass@example.com/dir/page#f"
+        );
+        assert_eq!(
+            base.resolve("?q=1").unwrap().to_string(),
+            "https://user:pass@example.com/dir/page?q=1"
+        );
+        assert_eq!(
+            base.resolve("").unwrap().to_string(),
+            "https://user:pass@example.com/dir/page"
+        );
+        assert_eq!(
+            base.resolve("other").unwrap().to_string(),
+            "https://user:pass@example.com/dir/other"
+        );
+    }
+
+    #[test]
+    fn should_drop_userinfo_on_scheme_relative_and_replace_on_absolute() {
+        // The L/M probe shapes: a scheme-relative reference takes a fresh
+        // authority (no base userinfo); an absolute reference replaces.
+        let base = parse("https://user:pass@example.com/dir/page");
+        assert_eq!(
+            base.resolve("//other.com").unwrap().to_string(),
+            "https://other.com/"
+        );
+        assert_eq!(
+            base.resolve("https://x@other.com").unwrap().to_string(),
+            "https://x@other.com/"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_an_empty_host_with_userinfo() {
+        // The R probe shape: the userinfo split cannot rescue an empty
+        // host — `InvalidHost` stands.
+        assert_eq!(Url::parse("https://user@/path"), Err(UrlError::InvalidHost));
+    }
+
+    #[test]
+    fn should_parse_userinfo_on_a_non_special_scheme() {
+        // The U probe shape: the userinfo rides any `//` scheme.
+        let u = parse("ftp://user:pass@example.com/");
+        assert_eq!(u.username, "user");
+        assert_eq!(u.password, "pass");
+        assert_eq!(u.to_string(), "ftp://user:pass@example.com/");
     }
 }
