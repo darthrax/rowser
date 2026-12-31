@@ -517,7 +517,9 @@ fn move_history(this: &JsValue, delta: i64, who: &str, context: &mut Context) ->
     let event = events::make_event(context, "popstate".to_owned(), true, false, false, None)?;
     event.set(JsString::from("state"), state, true, context)?;
     let window = context.global_object();
-    events::dispatch_event_object(context, &window, &event)?;
+    // Script-originated (the back/forward/go shim runs inside the caller's
+    // JS frame): the jobs defer to the script task's end (D115).
+    events::dispatch_event_object(context, &window, &event, events::DispatchDrain::Deferred)?;
     Ok(JsValue::undefined())
 }
 

@@ -445,7 +445,9 @@ fn hash_set_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     history::set_current_entry_url(context, updated.to_string())?;
     let event = events::make_event(context, "hashchange".to_owned(), false, false, false, None)?;
     let window = context.global_object();
-    events::dispatch_event_object(context, &window, &event)?;
+    // Script-originated (the hash setter runs inside the caller's JS frame):
+    // the jobs defer to the script task's end (D115).
+    events::dispatch_event_object(context, &window, &event, events::DispatchDrain::Deferred)?;
     Ok(JsValue::undefined())
 }
 

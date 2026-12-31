@@ -251,8 +251,17 @@ impl JsEngine {
             None,
         )
         .map_err(|error| classify(&error))?;
-        events::dispatch_event_object(&mut self.context, element, &event)
-            .map_err(|error| classify(&error))?;
+        // Host-originated (the app's click path — no JS frame is on the
+        // stack): the JS stack empties at every listener return, so the
+        // jobs drain between listeners (the D115 host shape — the
+        // probe-measured browser's real-click drain).
+        events::dispatch_event_object(
+            &mut self.context,
+            element,
+            &event,
+            events::DispatchDrain::PerListener,
+        )
+        .map_err(|error| classify(&error))?;
         Ok(true)
     }
 

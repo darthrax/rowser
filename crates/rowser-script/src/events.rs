@@ -20,7 +20,13 @@
 //! phase (innermost outward, gated on the event's `bubbles` flag). The
 //! event's `eventPhase` property tracks the running phase (1 capturing,
 //! 2 at-target, 3 bubbling — the probe-measured browser shape) and resets
-//! to NONE (0) before the microtask checkpoint (D113). A target
+//! to NONE (0) at the dispatch tail (D113). The microtask-drain policy
+//! (D115) follows the probe-measured browser rule — the checkpoint runs
+//! when the JS execution-context stack empties: a host-originated dispatch
+//! (the app's click path) drains its jobs **between listeners**, and a
+//! script-originated dispatch (the `dispatchEvent`/`click()` shims,
+//! popstate, hashchange) defers them to the script task's end — the host
+//! tick's job checkpoint or an explicit `run_jobs`. A target
 //! without DOM state (the global object, a borrowed-method plain object) or
 //! a detached node is its own path — the window never joins. Listeners fire
 //! in registration order per node; `stopImmediatePropagation` skips the rest
@@ -28,7 +34,8 @@
 //! node's listeners and halts every later node (the spec scoping); a
 //! throwing listener ends the dispatch without consuming the registration
 //! (browsers report-and-continue — the v0 seam fails closed, recorded); and
-//! promise jobs drain when the dispatch completes (the microtask checkpoint).
+//! the listener's promise jobs drain per the dispatch's drain policy
+//! ([`DispatchDrain`]).
 //! Every failure stays fail-closed on the
 //! [`ScriptError`](crate::ScriptError) taxonomy — nothing panics, and no
 //! vendored-engine type crosses this crate's API.
@@ -78,6 +85,30 @@ const PHASE_CAPTURING: u32 = 1;
 const PHASE_AT_TARGET: u32 = 2;
 /// The bubbling phase value (`Event.BUBBLING_PHASE`).
 const PHASE_BUBBLING: u32 = 3;
+
+/// The dispatch's microtask-drain policy (D115 — the probe-measured browser
+/// rule: the microtask checkpoint runs when the JS execution-context stack
+/// empties). A **host-originated** dispatch (the app's click path — no JS
+/// frame is on the stack when the dispatch runs) empties the stack at every
+/// listener return, so its jobs drain **between listeners**: listener N's
+/// microtask runs before listener N+1, and a microtask drained mid-dispatch
+/// reads the event's running phase. A **script-originated** dispatch (the
+/// `dispatchEvent`/`click()` shims, popstate, hashchange — the caller's JS
+/// frame stays on the stack through the dispatch) never empties it
+/// mid-dispatch, so its jobs stay pending through the dispatch and drain at
+/// the script task's end — the host tick's job checkpoint (the D73 drain
+/// step) or an explicit [`JsEngine::run_jobs`](crate::JsEngine::run_jobs);
+/// by then the phase has reset, so those microtasks read NONE (D113).
+#[derive(Clone, Copy)]
+pub(crate) enum DispatchDrain {
+    /// Drain promise jobs after every successful listener invocation
+    /// (host-originated dispatch).
+    PerListener,
+    /// Keep the jobs pending through the dispatch; the host tick's job
+    /// checkpoint (or an explicit `run_jobs`) drains them (script-originated
+    /// dispatch).
+    Deferred,
+}
 
 /// Installs the event-model globals into a fresh realm. Called from
 /// [`JsEngine::new`](crate::JsEngine::new); fail-closed — a construction
@@ -528,7 +559,9 @@ pub(crate) fn dispatch_event_shim(
         .get_or_undefined(0)
         .as_object()
         .ok_or_else(|| type_error("dispatchEvent expects an event object"))?;
-    let result = dispatch_event_object(context, &target, &event)?;
+    // Script-originated: the caller's JS frame keeps the stack busy through
+    // the dispatch, so the jobs defer to the script task's end (D115).
+    let result = dispatch_event_object(context, &target, &event, DispatchDrain::Deferred)?;
     Ok(JsValue::from(result))
 }
 
@@ -536,9 +569,9 @@ pub(crate) fn dispatch_event_shim(
 ///
 /// `target` is set before the phases; `currentTarget` tracks the firing
 /// node; the event's `eventPhase` tracks the running phase (1 capturing,
-/// 2 at-target, 3 bubbling — D113) and resets to NONE (0) before the
-/// microtask checkpoint (a throwing listener ends the dispatch before the
-/// reset — the realm's fail-closed posture, recorded). The propagation path
+/// 2 at-target, 3 bubbling — D113) and resets to NONE (0) at the dispatch
+/// tail (a throwing listener ends the dispatch before the reset — the
+/// realm's fail-closed posture, recorded). The propagation path
 /// (D61) runs capture phase (outermost inward,
 /// `capture` registrations), at-target (registration order — both kinds),
 /// and bubble phase (innermost outward, gated on the event's `bubbles`
@@ -546,8 +579,10 @@ pub(crate) fn dispatch_event_shim(
 /// `stopPropagation` completes the current node's listeners and halts every
 /// later node; `stopImmediatePropagation` skips the rest of the node and
 /// every later node; a throwing listener ends the dispatch without
-/// consuming the registration (recorded); promise jobs queued by listeners
-/// drain when the dispatch completes (the microtask checkpoint); the return
+/// consuming the registration (recorded); and the listener's promise jobs
+/// drain per `drain` ([`DispatchDrain`] — D115: between listeners for a
+/// host-originated dispatch, deferred to the script task's end for a
+/// script-originated one); the return
 /// is `!(cancelable && defaultPrevented)` (the spec dispatch result).
 /// Crate-visible: the `dispatchEvent` shim and the DOM bridge's `click()`
 /// share it (D58).
@@ -555,6 +590,7 @@ pub(crate) fn dispatch_event_object(
     context: &mut Context,
     target: &JsObject,
     event: &JsObject,
+    drain: DispatchDrain,
 ) -> JsResult<bool> {
     let type_value = event.get(JsString::from("type"), context)?;
     if !type_value.is_string() {
@@ -596,6 +632,7 @@ pub(crate) fn dispatch_event_object(
             &event_type,
             Phase::Capture,
             event,
+            drain,
         )?;
     }
 
@@ -610,6 +647,7 @@ pub(crate) fn dispatch_event_object(
             &event_type,
             Phase::AtTarget,
             event,
+            drain,
         )?;
     }
 
@@ -628,21 +666,18 @@ pub(crate) fn dispatch_event_object(
                 &event_type,
                 Phase::Bubble,
                 event,
+                drain,
             )?;
         }
     }
 
-    // The phase resets to NONE before the microtask checkpoint — the
-    // probe-measured browser shape: after the dispatch the event reads the
-    // NONE phase, and the browser's checkpoint runs after the dispatch task
-    // (by which time the phase has reset), so a listener's microtask reads
-    // NONE too; the realm's checkpoint rides the dispatch tail, so the
-    // reset rides before it.
+    // The phase resets to NONE at the dispatch tail (D113) — the reset
+    // rides before the deferred drain (a script-originated listener's
+    // microtask reads NONE), while a host-originated drain already ran
+    // mid-dispatch against the running phase (the probe-measured browser
+    // shape, D115). A throwing listener ends the dispatch before the
+    // reset — the realm's fail-closed posture, recorded.
     set_event_phase(context, event, PHASE_NONE)?;
-
-    // The microtask checkpoint: jobs queued by listeners drain when the
-    // dispatch completes (the DOM event-loop order).
-    context.run_jobs()?;
 
     let cancelable = read_flag(event, "cancelable", context)?;
     let prevented = read_flag(event, "defaultPrevented", context)?;
@@ -704,7 +739,11 @@ fn set_event_phase(context: &mut Context, event: &JsObject, phase: u32) -> JsRes
 /// invokes under the event's passive-call marker so its `preventDefault`
 /// call is ignored (D112); the marker is reset after every passive
 /// invocation — even when the listener throws — so it never leaks into a
-/// later listener.
+/// later listener. Under [`DispatchDrain::PerListener`] the promise jobs
+/// drain after every successful invocation (the D115 host shape — after the
+/// marker reset, so a drained microtask's `preventDefault` applies); a
+/// throwing listener ends the dispatch before its drain (the fail-closed
+/// posture — the pending jobs ride the tick checkpoint, recorded).
 fn invoke_phase(
     context: &mut Context,
     node: &JsObject,
@@ -712,6 +751,7 @@ fn invoke_phase(
     event_type: &str,
     phase: Phase,
     event: &JsObject,
+    drain: DispatchDrain,
 ) -> JsResult<()> {
     let store = listeners_store(node, context)?;
     let mut registrations = match store.as_ref() {
@@ -761,6 +801,13 @@ fn invoke_phase(
             event.set(JsString::from(PASSIVE_CALL_FLAG), false, true, context)?;
         }
         result?;
+        // The D115 host drain: after a successful invocation the JS stack
+        // empties (host-originated dispatch), so the checkpoint runs here —
+        // after the passive-marker reset, so a drained microtask's
+        // `preventDefault` is not suppressed.
+        if matches!(drain, DispatchDrain::PerListener) {
+            context.run_jobs()?;
+        }
     }
     Ok(())
 }
@@ -1279,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn should_flush_jobs_queued_by_a_listener_when_the_dispatch_completes() {
+    fn should_defer_the_listener_microtask_to_the_job_checkpoint_when_dispatched_from_script() {
         let mut engine = JsEngine::new().expect("the engine builds");
         engine
             .evaluate(
@@ -1294,8 +1341,179 @@ mod tests {
             .expect("the dispatch runs");
         assert_eq!(
             engine.evaluate("seq.join(',')").expect("valid source"),
+            ScriptValue::String(String::new()),
+            "the script-originated dispatch defers the listener's microtask to the \
+             job checkpoint — the browser's checkpoint runs after the script \
+             task, not inside dispatchEvent"
+        );
+        engine.run_jobs().expect("the job checkpoint flushes");
+        assert_eq!(
+            engine.evaluate("seq.join(',')").expect("valid source"),
             ScriptValue::String("job".to_owned()),
-            "the listener's microtask drained at the dispatch checkpoint"
+            "the job checkpoint drains the listener's microtask"
+        );
+    }
+
+    #[test]
+    fn should_not_interleave_microtasks_between_listeners_when_dispatched_from_script() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var order = []; \
+                     addEventListener('x', function () { \
+                         order.push('l1'); \
+                         Promise.resolve().then(function () { order.push('m1'); }); \
+                     }); \
+                     addEventListener('x', function () { \
+                         order.push('l2-saw-m1=' + order.includes('m1')); \
+                     }); \
+                     dispatchEvent(new Event('x')); \
+                     order.join(',')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("l1,l2-saw-m1=false".to_owned()),
+            "the script-originated dispatch keeps the caller's JS frame on the \
+             stack through the dispatch, so no microtask interleaves between \
+             listeners (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_drain_the_listener_microtask_between_listeners_when_dispatched_from_host() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document = rowser_dom::parse("<body><button id=\"b\">AB</button></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        engine
+            .evaluate(
+                "window.__order = []; \
+                 document.getElementById('b').addEventListener('click', function () { \
+                     window.__order.push('l1'); \
+                     Promise.resolve().then(function () { window.__order.push('m1'); }); \
+                 }); \
+                 document.getElementById('b').addEventListener('click', function () { \
+                     window.__order.push('l2-saw-m1=' + window.__order.includes('m1')); \
+                 });",
+            )
+            .expect("the registrations evaluate");
+        // The ids follow start-tag order (D60): body 0, button 1.
+        engine
+            .dispatch_click(1)
+            .expect("the button dispatch resolves");
+        assert_eq!(
+            engine
+                .evaluate("window.__order.join(',')")
+                .expect("valid source"),
+            ScriptValue::String("l1,m1,l2-saw-m1=true".to_owned()),
+            "the host-originated dispatch drains between listeners — the JS \
+             stack empties at every listener return, so listener N's microtask \
+             runs before listener N+1 (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_read_the_running_phase_in_a_host_dispatched_listener_microtask() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document =
+            rowser_dom::parse("<body><div id=\"p\"><span id=\"c\">AB</span></div></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        engine
+            .evaluate(
+                "window.__cap = 'unset'; window.__at = 'unset'; \
+                 document.getElementById('p').addEventListener('click', function (e) { \
+                     Promise.resolve().then(function () { \
+                         window.__cap = String(e.eventPhase); \
+                     }); \
+                 }, { capture: true }); \
+                 document.getElementById('c').addEventListener('click', function (e) { \
+                     Promise.resolve().then(function () { \
+                         window.__at = String(e.eventPhase); \
+                     }); \
+                 });",
+            )
+            .expect("the registrations evaluate");
+        // The ids follow start-tag order (D60): body 0, div 1, span 2.
+        engine
+            .dispatch_click(2)
+            .expect("the span dispatch resolves");
+        assert_eq!(
+            engine.evaluate("window.__cap").expect("valid source"),
+            ScriptValue::String("1".to_owned()),
+            "the capture listener's microtask reads the running capturing phase"
+        );
+        assert_eq!(
+            engine.evaluate("window.__at").expect("valid source"),
+            ScriptValue::String("2".to_owned()),
+            "the at-target listener's microtask reads the running at-target phase"
+        );
+    }
+
+    #[test]
+    fn should_not_suppress_the_prevent_default_of_a_microtask_drained_after_a_passive_listener() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document = rowser_dom::parse("<body><button id=\"b\">AB</button></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        engine
+            .evaluate(
+                "window.__seen = 'unset'; \
+                 document.getElementById('b').addEventListener('click', function (e) { \
+                     Promise.resolve().then(function () { e.preventDefault(); }); \
+                 }, { passive: true }); \
+                 document.getElementById('b').addEventListener('click', function (e) { \
+                     window.__seen = String(e.defaultPrevented); \
+                 });",
+            )
+            .expect("the registrations evaluate");
+        // The host path's bool is the element-found flag (the D60 posture —
+        // the dispatch result is discarded there); the observable preventDefault
+        // effect rides the second listener's read.
+        engine
+            .dispatch_click(1)
+            .expect("the button dispatch resolves");
+        assert_eq!(
+            engine.evaluate("window.__seen").expect("valid source"),
+            ScriptValue::String("true".to_owned()),
+            "the passive marker is reset before the drain — the microtask's \
+             preventDefault applies (the D112 marker discipline)"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_pending_microtasks_when_a_host_dispatch_listener_throws() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let document = rowser_dom::parse("<body><button id=\"b\">AB</button></body>");
+        engine.hydrate(&document).expect("the page hydrates");
+        engine
+            .evaluate(
+                "window.__log = []; \
+                 document.getElementById('b').addEventListener('click', function () { \
+                     Promise.resolve().then(function () { window.__log.push('m'); }); \
+                     throw new Error('listener throws'); \
+                 });",
+            )
+            .expect("the registrations evaluate");
+        let error = engine
+            .dispatch_click(1)
+            .expect_err("the throwing listener ends the dispatch");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__log.join(',')")
+                .expect("valid source"),
+            ScriptValue::String(String::new()),
+            "the fail-closed throw path keeps the queued microtask pending (the \
+             browser's checkpoint runs at the throw boundary — recorded divergence)"
+        );
+        engine.run_jobs().expect("the job checkpoint flushes");
+        assert_eq!(
+            engine
+                .evaluate("window.__log.join(',')")
+                .expect("valid source"),
+            ScriptValue::String("m".to_owned()),
+            "the pending microtask drains at the job checkpoint"
         );
     }
 
@@ -2081,6 +2299,13 @@ mod tests {
         engine
             .evaluate("dispatchEvent(new Event('x'));")
             .expect("the dispatch runs");
+        assert_eq!(
+            engine.evaluate("seen").expect("valid source"),
+            ScriptValue::String("unset".to_owned()),
+            "the script-originated dispatch defers the microtask — the phase \
+             read happens after the dispatch, at the job checkpoint"
+        );
+        engine.run_jobs().expect("the job checkpoint flushes");
         assert_eq!(
             engine.evaluate("seen").expect("valid source"),
             ScriptValue::String("0".to_owned()),

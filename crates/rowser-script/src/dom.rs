@@ -2259,7 +2259,9 @@ fn remove_attribute_shim(
 fn click_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let element = require_element(this, context, "click")?;
     let event = events::make_event(context, "click".to_owned(), true, true, false, None)?;
-    events::dispatch_event_object(context, &element, &event)?;
+    // Script-originated: the caller's JS frame keeps the stack busy through
+    // the dispatch, so the jobs defer to the script task's end (D115).
+    events::dispatch_event_object(context, &element, &event, events::DispatchDrain::Deferred)?;
     Ok(JsValue::undefined())
 }
 
