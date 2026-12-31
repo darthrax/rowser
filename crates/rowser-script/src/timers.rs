@@ -21,6 +21,7 @@
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    Source,
     job::{Job, PromiseJob},
     object::ObjectInitializer,
     property::{Attribute, PropertyKey},
@@ -143,6 +144,11 @@ impl JsEngine {
     /// (browsers report-and-continue; the v0 seam fails closed — recorded
     /// D56 refinement).
     ///
+    /// A string-form entry's source (leg 110, D118) compiles as a classic
+    /// script — the source's `this` is the global object — and a
+    /// non-compiling source fails the pass closed as a syntax error (the
+    /// browser reports and continues; the v0 seam fails closed, recorded).
+    ///
     /// # Examples
     ///
     /// ```
@@ -155,6 +161,15 @@ impl JsEngine {
     /// assert_eq!(engine.run_due_timers().expect("nothing due yet"), 0);
     /// engine.set_clock(100).expect("the clock advances");
     /// assert_eq!(engine.run_due_timers().expect("the timer fires"), 1);
+    /// engine
+    ///     .evaluate("setTimeout(\"done = 1;\", 50);")
+    ///     .expect("valid source");
+    /// engine.set_clock(150).expect("the clock advances");
+    /// assert_eq!(engine.run_due_timers().expect("the string-form timer fires"), 1);
+    /// assert_eq!(
+    ///     engine.evaluate("done").expect("valid source"),
+    ///     rowser_script::ScriptValue::Number(1.0)
+    /// );
     /// ```
     pub fn run_due_timers(&mut self) -> Result<u32, ScriptError> {
         let context = &mut self.context;
@@ -211,16 +226,30 @@ impl JsEngine {
                     .delete_property_or_throw(JsString::from(id.to_string()), context)
                     .map_err(seam_error)?;
             }
-            let callable = callback
-                .as_callable()
-                .ok_or_else(|| {
-                    JsError::from_native(
-                        JsNativeError::typ()
-                            .with_message("a scheduled timer callback is no longer callable"),
-                    )
-                })
-                .map_err(seam_error)?;
-            callable.call(&this, &[], context).map_err(seam_error)?;
+            // The string form (leg 110, D118 — probe-settled): the browser
+            // compiled the source as a classic script at firing time; the
+            // source's `this` is the global object (the script-scope
+            // `this`). A non-compiling source fails the pass closed as the
+            // realm's syntax classification; a throwing source as a runtime
+            // error (browsers report-and-continue — the D56 posture,
+            // recorded).
+            if let Some(source) = callback.as_string() {
+                let source = source.to_std_string_lossy();
+                context
+                    .eval(Source::from_bytes(source.as_str()))
+                    .map_err(seam_error)?;
+            } else {
+                let callable = callback
+                    .as_callable()
+                    .ok_or_else(|| {
+                        JsError::from_native(
+                            JsNativeError::typ()
+                                .with_message("a scheduled timer callback is no longer callable"),
+                        )
+                    })
+                    .map_err(seam_error)?;
+                callable.call(&this, &[], context).map_err(seam_error)?;
+            }
             // The event-loop order: microtasks drain between timer callbacks.
             context.run_jobs().map_err(seam_error)?;
             fired += 1;
@@ -321,16 +350,25 @@ fn read_entries(
 
 /// The `setTimeout(callback, delay)` global (D56): schedules `callback` to
 /// run when the virtual clock reaches `clock + delay`, and returns the timer
-/// id. The callback must be callable (the browser string form is a recorded
-/// refinement — not in v0); the delay coerces by ToNumber and clamps
-/// negatives/NaN/infinities to zero (the browser clamp). Fail-closed: a
-/// non-callable callback or a malformed store is a native `TypeError`.
+/// id. The callback must be callable **or a string source** (the browser
+/// string form — leg 110/D118, probe-settled: the source rides the entry and
+/// [`JsEngine::run_due_timers`] compiles it as a classic script at firing
+/// time); the delay coerces by ToNumber and clamps negatives/NaN/infinities
+/// to zero (the browser clamp). Fail-closed: a non-callable, non-string
+/// callback or a malformed store is a native `TypeError` (the browser's
+/// silent acceptance of `42`/`null`/`undefined` at enqueue is a recorded
+/// refinement).
 fn set_timeout_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let callback = args.get_or_undefined(0).clone();
-    if !callback.is_callable() {
-        return Err(JsError::from_native(
-            JsNativeError::typ().with_message("setTimeout expects a callable callback"),
-        ));
+    // The browser string form (leg 110, D118): a string handler is accepted
+    // at enqueue — the source rides the entry and the firing path compiles
+    // it as a classic script. Every other non-callable stays fail-closed
+    // (the D56 gate — the browser's silent acceptance of `42`/`null`/
+    // `undefined` is a recorded refinement).
+    if !callback.is_string() && !callback.is_callable() {
+        return Err(JsError::from_native(JsNativeError::typ().with_message(
+            "setTimeout expects a callable callback or a string source",
+        )));
     }
     let delay = args.get_or_undefined(1).to_number(context)?;
     let delay = if delay.is_finite() && delay > 0.0 {
@@ -367,22 +405,25 @@ fn set_timeout_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
 /// `callback` to run when the virtual clock reaches `clock + delay` and
 /// then re-fire every `delay` milliseconds — [`JsEngine::run_due_timers`]
 /// re-arms the entry (deadline + interval) instead of consuming it. The
-/// gates match [`set_timeout_shim`]: a callable callback (the browser
-/// string form is a recorded refinement), the delay coerces by ToNumber
-/// and clamps negatives/NaN/infinities to zero. A zero interval re-fires
-/// every pass (the recorded busy-tab behaviour — no nested-timer clamping,
-/// D74). Fail-closed: a non-callable callback or a malformed store is a
-/// native `TypeError`.
+/// gates match [`set_timeout_shim`]: a callable callback **or a string
+/// source** (the browser string form — leg 110/D118), the delay coerces by
+/// ToNumber and clamps negatives/NaN/infinities to zero. A zero interval
+/// re-fires every pass (the recorded busy-tab behaviour — no nested-timer
+/// clamping, D74). Fail-closed: a non-callable, non-string callback or a
+/// malformed store is a native `TypeError`.
 fn set_interval_shim(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let callback = args.get_or_undefined(0).clone();
-    if !callback.is_callable() {
-        return Err(JsError::from_native(
-            JsNativeError::typ().with_message("setInterval expects a callable callback"),
-        ));
+    // The string form (leg 110, D118): the gate matches
+    // [`set_timeout_shim`] — a string source rides the entry, every other
+    // non-callable stays fail-closed (the D56 class).
+    if !callback.is_string() && !callback.is_callable() {
+        return Err(JsError::from_native(JsNativeError::typ().with_message(
+            "setInterval expects a callable callback or a string source",
+        )));
     }
     let delay = args.get_or_undefined(1).to_number(context)?;
     let delay = if delay.is_finite() && delay > 0.0 {
@@ -1265,6 +1306,178 @@ mod tests {
             engine.evaluate("order.join(',')").expect("valid source"),
             ScriptValue::String("t,i".to_owned()),
             "the timeout ran before the interval (deadline order)"
+        );
+    }
+
+    // --- The string-form timer callbacks (leg 110, D118) ------------------------
+    //
+    // The probe-measured browser shape (two headless chromium CLI cycles):
+    // a string handler is accepted at enqueue and the source rides the
+    // entry; the firing path compiles it as a **classic script** (a
+    // top-level `var` creates a global, a top-level `return` is a
+    // SyntaxError, `this` is the global object). A throwing or
+    // non-compiling source fails the pass closed (browsers
+    // report-and-continue — the D56 posture, recorded). The enqueue gate
+    // stays fail-closed for every other non-callable (the browser's silent
+    // acceptance of `42`/`null`/`undefined` at enqueue is a recorded
+    // refinement — the realm keeps the D56 TypeError class).
+
+    #[test]
+    fn should_fire_a_string_form_set_timeout_when_the_clock_reaches_its_delay() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("setTimeout(\"fired = 1;\", 10);")
+            .expect("the string-form enqueue accepts the source");
+        assert_eq!(
+            engine.run_due_timers().expect("nothing due yet"),
+            0,
+            "the timer is not due before its delay"
+        );
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine
+                .run_due_timers()
+                .expect("the string-form timer fires"),
+            1,
+            "the string-form timer fires at its deadline"
+        );
+        assert_eq!(
+            engine.evaluate("fired").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the source ran (the global write is visible)"
+        );
+    }
+
+    #[test]
+    fn should_evaluate_a_string_form_source_in_the_global_scope_when_it_fires() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("setTimeout(\"var probeVar = 7;\", 0);")
+            .expect("the string-form enqueue accepts the source");
+        assert_eq!(
+            engine
+                .run_due_timers()
+                .expect("the string-form timer fires"),
+            1
+        );
+        assert_eq!(
+            engine.evaluate("probeVar").expect("valid source"),
+            ScriptValue::Number(7.0),
+            "a top-level `var` in the source creates a global (the probe-measured classic-script shape — a function-body compile would keep it local)"
+        );
+    }
+
+    #[test]
+    fn should_invoke_the_string_form_with_the_global_object_as_this_when_it_fires() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "setTimeout(\"window.__probeThis = (this === window) ? 'window' : 'other';\", 0);",
+            )
+            .expect("the string-form enqueue accepts the source");
+        assert_eq!(
+            engine
+                .run_due_timers()
+                .expect("the string-form timer fires"),
+            1
+        );
+        assert_eq!(
+            engine.evaluate("window.__probeThis").expect("valid source"),
+            ScriptValue::String("window".to_owned()),
+            "the source's `this` is the global object (the probe-measured shape — `this === window`)"
+        );
+    }
+
+    #[test]
+    fn should_fire_a_string_form_set_interval_repeatedly_when_the_clock_advances_past_each_interval()
+     {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var count = 0; setInterval(\"count = count + 1;\", 10);")
+            .expect("the string-form enqueue accepts the source");
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the interval is due"),
+            1,
+            "the first firing"
+        );
+        engine.set_clock(20).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the interval is due again"),
+            1,
+            "the re-armed interval fires again"
+        );
+        assert_eq!(
+            engine.evaluate("count").expect("valid source"),
+            ScriptValue::Number(2.0),
+            "the string source ran on every pass"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_syntax_error_when_the_string_form_source_does_not_compile() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine.evaluate("setTimeout(\"return 42;\", 0);").expect(
+            "the enqueue accepts the source (the browser accepted it — the probe C-enqueue shape)",
+        );
+        let error = engine
+            .run_due_timers()
+            .expect_err("the non-compiling source fails the pass closed");
+        assert!(
+            matches!(error, ScriptError::Syntax(_)),
+            "expected a syntax error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_the_string_form_callback_throws() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "setTimeout(\"throw new Error('boom');\", 0); \
+                 setTimeout(\"fired = 1;\", 0);",
+            )
+            .expect("valid source evaluates");
+        let error = engine
+            .run_due_timers()
+            .expect_err("the throwing source fails the pass closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .run_due_timers()
+                .expect("the remaining timer still fires"),
+            1,
+            "the pass stops at the throw; the next pass fires what remains"
+        );
+        assert_eq!(
+            engine.evaluate("fired").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the surviving timer ran"
+        );
+    }
+
+    #[test]
+    fn should_clear_a_string_form_timer_when_clear_timeout_removes_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var fired; var probeId = setTimeout(\"fired = 1;\", 0); clearTimeout(probeId);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("nothing pending"),
+            0,
+            "the cleared string-form timer does not fire"
+        );
+        assert!(
+            matches!(
+                engine.evaluate("fired").expect("valid source"),
+                ScriptValue::Undefined
+            ),
+            "the cleared source never ran"
         );
     }
 }
