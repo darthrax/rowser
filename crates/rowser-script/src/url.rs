@@ -1835,6 +1835,92 @@ mod tests {
     }
 
     #[test]
+    fn should_ride_the_probe_measured_host_value_port_shapes() {
+        // The leg-119 host value-port probe shapes (the D124 recorded
+        // unprobed item — settled aligned): an empty value port keeps the
+        // current port (H1), a zero value port sets 0 (H2), and a
+        // zero-padded value port parses as a decimal (H6).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(&format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.host = 'other.com:'; \
+                 window.__host = u.host; \
+                 window.__port = u.port;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__host").expect("valid source"),
+            ScriptValue::String("other.com:8443".to_owned()),
+            "an empty value port keeps the current port (the H1 shape)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__port").expect("valid source"),
+            ScriptValue::String("8443".to_owned())
+        );
+        engine
+            .evaluate(&format!(
+                "var v = new URL('{SETTER_BASE}'); \
+                 v.host = 'other.com:0'; \
+                 window.__host2 = v.host; \
+                 window.__port2 = v.port;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__host2").expect("valid source"),
+            ScriptValue::String("other.com:0".to_owned()),
+            "a zero value port sets port 0 (the H2 shape)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__port2").expect("valid source"),
+            ScriptValue::String("0".to_owned())
+        );
+        engine
+            .evaluate(&format!(
+                "var w = new URL('{SETTER_BASE}'); \
+                 w.host = 'other.com:0080'; \
+                 window.__port3 = w.port;"
+            ))
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__port3").expect("valid source"),
+            ScriptValue::String("80".to_owned()),
+            "a zero-padded value port parses as a decimal (the H6 shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_the_host_special_char_content_gate() {
+        // The leg-119 host/hostname content-gate shapes: the realm rides
+        // the strict normalize_host gate (a special char is a TypeError —
+        // the D56/D90 fail-closed posture). The browser diverges in kind
+        // (the probe's measured shapes: a space encodes, `|`/`@` no-op,
+        // an IDN punycode, an empty value no-ops, an apostrophe rides —
+        // recorded, not modeled; the D65 no-IDNA posture stands).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            format!("var u = new URL('{SETTER_BASE}'); u.host = 'exa mple.com';"),
+            format!("var u = new URL('{SETTER_BASE}'); u.host = 'exa|mple.com';"),
+            format!("var u = new URL('{SETTER_BASE}'); u.host = 'exa\u{e4}mple.com';"),
+            format!("var u = new URL('{SETTER_BASE}'); u.host = 'exa%zz.com';"),
+            format!("var u = new URL('{SETTER_BASE}'); u.host = '';"),
+            format!(
+                "var u = new URL('{SETTER_BASE}'); \
+                 u.host = 'exa' + String.fromCharCode(39) + 'mple.com';"
+            ),
+            format!("var v = new URL('{SETTER_BASE}'); v.hostname = 'exa mple.com';"),
+        ] {
+            let error = engine
+                .evaluate(&source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn should_set_the_hostname_and_lowercase_it() {
         // The hostname.upper probe shape: the host lowercases and the
         // current port rides.
@@ -1901,9 +1987,48 @@ mod tests {
         // out-of-range port is a silent no-op (the url is unchanged). The
         // signed `'+12'` rides the realm's strict plain-decimal gate (a
         // port is digits only — no sign), so it is a no-op too even though
-        // `u16::from_str` would accept the leading plus.
+        // `u16::from_str` would accept the leading plus. The leg-119
+        // probe measured the browser's exact rule (a leading ASCII digit
+        // run — `'80.0'`/`'8e1'`/`'80 '` ride coerced in the browser);
+        // the realm's strict gate diverges on those trailing-garbage
+        // shapes (recorded, not modeled — the D124 fail-closed posture
+        // stands), so they pin the realm's no-op here too.
         let mut engine = JsEngine::new().expect("the engine builds");
-        for value in ["'abc'", "'99999'", "'-1'", "'+12'"] {
+        for value in [
+            "'abc'", "'99999'", "'-1'", "'+12'", "'80.0'", "'8e1'", "'0x50'", "'1e2'", "'80 '",
+            "'80\\t'", "'80\\n'",
+        ] {
+            let source =
+                format!("var u = new URL('{SETTER_BASE}'); u.port = {value}; window.__p = u.port;");
+            engine.evaluate(&source).expect("valid source");
+            assert_eq!(
+                engine.evaluate("window.__p").expect("valid source"),
+                ScriptValue::String("8443".to_owned()),
+                "u.port = {value} must be a no-op"
+            );
+        }
+    }
+
+    #[test]
+    fn should_ride_the_probe_measured_port_edge_shapes() {
+        // The leg-119 port-gate probe shapes that align with the
+        // browser: zero sets port 0 (P1), zero-padding parses as a
+        // decimal (P2), the u16 maximum sets (P4), the maximum+1 is a
+        // no-op (P5), and a leading space is a no-op (P9 — the realm's
+        // digits-only gate and the browser's leading-digit-run rule
+        // agree that a leading non-digit rejects the value).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for (value, expected) in [("'0'", "0"), ("'00080'", "80"), ("'65535'", "65535")] {
+            let source =
+                format!("var u = new URL('{SETTER_BASE}'); u.port = {value}; window.__p = u.port;");
+            engine.evaluate(&source).expect("valid source");
+            assert_eq!(
+                engine.evaluate("window.__p").expect("valid source"),
+                ScriptValue::String(expected.to_owned()),
+                "u.port = {value} must set {expected}"
+            );
+        }
+        for value in ["'65536'", "' 80'"] {
             let source =
                 format!("var u = new URL('{SETTER_BASE}'); u.port = {value}; window.__p = u.port;");
             engine.evaluate(&source).expect("valid source");
