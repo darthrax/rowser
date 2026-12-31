@@ -1,15 +1,18 @@
 //! Event-loop v0: promise-job flushing and the timer queue over the JS seam
 //! (docs/decisions.md D56, leg 48).
 //!
-//! The seam's first host bindings live here: `setTimeout`/`clearTimeout` as
-//! non-constructible globals, backed by a hidden timer store in the realm
-//! (nextId/clock/entries), and the host-driven virtual clock the windowed
-//! shell's event loop drives (leg 66, D74 — the tick advances it against
-//! wall time, fires the due timers, and arms its next wake from
-//! [`JsEngine::next_timer_deadline`]). Firing is deadline-ordered (ties in
-//! registration order, the HTML timer-task order), the due set is
-//! snapshotted before firing, and promise jobs drain between callbacks
-//! (the event-loop order). Every failure stays fail-closed on the
+//! The seam's first host bindings live here: `setTimeout`/`clearTimeout`
+//! and `setInterval`/`clearInterval` as non-constructible globals, backed
+//! by a hidden timer store in the realm (nextId/clock/entries), and the
+//! host-driven virtual clock the windowed shell's event loop drives (leg
+//! 66, D74 — the tick advances it against wall time, fires the due timers,
+//! and arms its next wake from [`JsEngine::next_timer_deadline`]). Firing
+//! is deadline-ordered (ties in registration order, the HTML timer-task
+//! order), the due set is snapshotted before firing, and promise jobs
+//! drain between callbacks (the event-loop order). A repeating timer
+//! (`setInterval`, leg 84/D92) re-arms its deadline (deadline + interval)
+//! instead of being consumed, so the same tick drives the repetition with
+//! no shell change. Every failure stays fail-closed on the
 //! [`ScriptError`](crate::ScriptError) taxonomy — nothing panics, and no
 //! vendored-engine type crosses this crate's API.
 
@@ -62,6 +65,22 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
             NativeFunction::from_fn_ptr(clear_timeout_shim),
         )
         .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    context
+        .register_global_builtin_callable(
+            JsString::from("setInterval"),
+            2,
+            NativeFunction::from_fn_ptr(set_interval_shim),
+        )
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    // `clearInterval` is interchangeable with `clearTimeout` in the browser
+    // (one id space, one entry store) — the same deletion shim serves both.
+    context
+        .register_global_builtin_callable(
+            JsString::from("clearInterval"),
+            2,
+            NativeFunction::from_fn_ptr(clear_timeout_shim),
+        )
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
     Ok(())
 }
 
@@ -104,10 +123,14 @@ impl JsEngine {
     /// The due set is snapshotted before firing (a timer scheduled during the
     /// pass waits for the next one), entries fire in deadline order with ties
     /// in registration order, and promise jobs drain between callbacks (the
-    /// event-loop order). A callback that throws ends the pass with the
-    /// error — its entry is already consumed, and the remaining due timers
-    /// stay queued for the next pass (browsers report-and-continue; the v0
-    /// seam fails closed — recorded D56 refinement).
+    /// event-loop order). A one-shot entry (`setTimeout`) is consumed before
+    /// firing — a throwing callback is spent, like a browser's timer task; a
+    /// repeating entry (`setInterval`, leg 84/D92) re-arms its deadline
+    /// (deadline + interval) before firing, so the repetition survives a
+    /// throwing callback. A callback that throws ends the pass with the
+    /// error, and the remaining due timers stay queued for the next pass
+    /// (browsers report-and-continue; the v0 seam fails closed — recorded
+    /// D56 refinement).
     ///
     /// # Examples
     ///
@@ -132,12 +155,51 @@ impl JsEngine {
 
         let this = JsValue::from(context.global_object());
         let mut fired = 0u32;
-        for (_deadline, id, callback) in due {
-            // Consume the entry before firing: a throwing callback is spent,
-            // like a browser's timer task.
-            entries
-                .delete_property_or_throw(JsString::from(id.to_string()), context)
-                .map_err(seam_error)?;
+        for (deadline, id, callback) in due {
+            // A repeating timer (`setInterval`) re-arms its deadline instead
+            // of being consumed; a one-shot timer (`setTimeout`) is spent
+            // before firing, like a browser's timer task.
+            let entry = entries
+                .get(JsString::from(id.to_string()), context)
+                .map_err(seam_error)?
+                .as_object();
+            let repeating = match entry.as_ref() {
+                Some(entry) => entry
+                    .get(JsString::from("repeat"), context)
+                    .map_err(seam_error)?
+                    .as_boolean()
+                    .unwrap_or(false),
+                None => false,
+            };
+            if repeating {
+                // Re-arm: the entry stays, its deadline moves to
+                // deadline + interval (a malformed/negative interval reads
+                // as zero — the fail-toward-inert tamper class).
+                if let Some(entry) = entry.as_ref() {
+                    let interval = entry
+                        .get(JsString::from("interval"), context)
+                        .map_err(seam_error)?
+                        .to_number(context)
+                        .map_err(seam_error)?;
+                    let interval = if interval.is_finite() && interval > 0.0 {
+                        interval as u64
+                    } else {
+                        0
+                    };
+                    entry
+                        .set(
+                            JsString::from("due"),
+                            JsValue::from(deadline.saturating_add(interval)),
+                            true,
+                            context,
+                        )
+                        .map_err(seam_error)?;
+                }
+            } else {
+                entries
+                    .delete_property_or_throw(JsString::from(id.to_string()), context)
+                    .map_err(seam_error)?;
+            }
             let callable = callback
                 .as_callable()
                 .ok_or_else(|| {
@@ -290,8 +352,64 @@ fn set_timeout_shim(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
     Ok(JsValue::from(id))
 }
 
-/// The `clearTimeout(id)` global (D56): removes the timer entry, if any.
-/// An unknown or non-numeric id is a no-op (the browser behaviour); the
+/// The `setInterval(callback, delay)` global (leg 84, D92): schedules
+/// `callback` to run when the virtual clock reaches `clock + delay` and
+/// then re-fire every `delay` milliseconds — [`JsEngine::run_due_timers`]
+/// re-arms the entry (deadline + interval) instead of consuming it. The
+/// gates match [`set_timeout_shim`]: a callable callback (the browser
+/// string form is a recorded refinement), the delay coerces by ToNumber
+/// and clamps negatives/NaN/infinities to zero. A zero interval re-fires
+/// every pass (the recorded busy-tab behaviour — no nested-timer clamping,
+/// D74). Fail-closed: a non-callable callback or a malformed store is a
+/// native `TypeError`.
+fn set_interval_shim(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let callback = args.get_or_undefined(0).clone();
+    if !callback.is_callable() {
+        return Err(JsError::from_native(
+            JsNativeError::typ().with_message("setInterval expects a callable callback"),
+        ));
+    }
+    let delay = args.get_or_undefined(1).to_number(context)?;
+    let delay = if delay.is_finite() && delay > 0.0 {
+        delay as u64
+    } else {
+        0
+    };
+
+    let store = timer_store(context)?;
+    let next_id = read_next_id(&store, context)?;
+    let clock = read_clock(&store, context)?;
+    let due = clock.saturating_add(delay);
+
+    let entry = ObjectInitializer::new(context)
+        .property(JsString::from("callback"), callback, Attribute::all())
+        .property(JsString::from("due"), due, Attribute::all())
+        .property(JsString::from("repeat"), true, Attribute::all())
+        .property(JsString::from("interval"), delay, Attribute::all())
+        .build();
+    let id = next_id;
+    let incremented = id.checked_add(1).ok_or_else(|| {
+        JsError::from_native(JsNativeError::typ().with_message("the timer id space is exhausted"))
+    })?;
+    let entries = entries_object(&store, context)?;
+    entries.set(JsString::from(id.to_string()), entry, true, context)?;
+    store.set(
+        JsString::from("nextId"),
+        JsValue::from(incremented),
+        true,
+        context,
+    )?;
+    Ok(JsValue::from(id))
+}
+
+/// The `clearTimeout(id)`/`clearInterval(id)` global (D56): removes the
+/// timer entry, if any — the two are interchangeable in the browser (one
+/// id space, one entry store), so `clearInterval` rides this shim. An
+/// unknown or non-numeric id is a no-op (the browser behaviour); the
 /// return is always `undefined`.
 fn clear_timeout_shim(
     _this: &JsValue,
@@ -708,6 +826,187 @@ mod tests {
             engine.next_timer_deadline().expect("the scan resolves"),
             Some(50),
             "the malformed entry is skipped; the valid deadline reports"
+        );
+    }
+
+    // --- The repeating timers (leg 84, D92) -----------------------------------
+    //
+    // `setInterval` schedules a callback that re-fires every interval; the
+    // entry re-arms (deadline + interval) instead of being consumed, so the
+    // D74 tick drives the repetition with no shell change. `clearInterval`
+    // shares the `clearTimeout` deletion (one id space, interchangeable).
+
+    #[test]
+    fn should_fire_an_interval_timer_repeatedly_when_the_clock_advances_past_each_interval() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var count = 0; setInterval(function () { count += 1; }, 10);")
+            .expect("valid source evaluates");
+        // Nothing fires before the first interval elapses.
+        assert_eq!(
+            engine.run_due_timers().expect("no firing before the delay"),
+            0
+        );
+        // Each clock step past the interval re-fires the callback (the
+        // deadline re-arms at deadline + interval).
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the first firing"),
+            1,
+            "the interval fires at its first deadline"
+        );
+        assert_eq!(
+            engine.evaluate("count").expect("valid source"),
+            ScriptValue::Number(1.0)
+        );
+        engine.set_clock(20).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the second firing"),
+            1,
+            "the re-armed interval fires at the next deadline"
+        );
+        engine.set_clock(30).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the third firing"),
+            1,
+            "and again at the one after"
+        );
+        assert_eq!(
+            engine.evaluate("count").expect("valid source"),
+            ScriptValue::Number(3.0),
+            "the callback ran once per elapsed interval"
+        );
+    }
+
+    #[test]
+    fn should_return_a_numeric_timer_id_when_set_interval_is_called() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("var tid = setInterval(function () {}, 1); typeof tid")
+                .expect("valid source evaluates"),
+            ScriptValue::String("number".to_owned()),
+            "the timer id is a number"
+        );
+    }
+
+    #[test]
+    fn should_stop_an_interval_when_clear_interval_removes_it() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var count = 0; var tid = setInterval(function () { count += 1; }, 10);")
+            .expect("valid source evaluates");
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the first firing"),
+            1,
+            "the interval fires once"
+        );
+        engine
+            .evaluate("clearInterval(tid);")
+            .expect("valid source evaluates");
+        engine.set_clock(20).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("nothing is due"),
+            0,
+            "the cleared interval never fires again"
+        );
+        assert_eq!(
+            engine.evaluate("count").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the callback ran only before the clear"
+        );
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            None,
+            "the cleared interval reports no pending deadline"
+        );
+    }
+
+    #[test]
+    fn should_share_the_timer_id_space_when_set_interval_and_set_timeout_are_scheduled_in_sequence()
+    {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var a = setTimeout(function () {}, 1); \
+                     var b = setInterval(function () {}, 1); \
+                     var c = setTimeout(function () {}, 1); \
+                     a + ',' + b + ',' + c"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,2,3".to_owned()),
+            "ids start at 1 and increase across both timer kinds (one id space)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_the_interval_callback_is_not_callable() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("setInterval(42, 10);")
+            .expect_err("a non-callable callback fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_report_the_rescheduled_deadline_when_an_interval_is_pending() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("setInterval(function () {}, 10);")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            Some(10),
+            "the first deadline reports"
+        );
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the firing"),
+            1,
+            "the interval fires"
+        );
+        assert_eq!(
+            engine.next_timer_deadline().expect("the scan resolves"),
+            Some(20),
+            "the re-armed deadline reports (the loop wakes for the next interval)"
+        );
+    }
+
+    #[test]
+    fn should_interleave_interval_and_timeout_firings_in_deadline_order() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var order = []; \
+                 setInterval(function () { order.push('i'); }, 20); \
+                 setTimeout(function () { order.push('t'); }, 10);",
+            )
+            .expect("valid source evaluates");
+        engine.set_clock(10).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the timeout is due"),
+            1,
+            "the shorter-deadline timeout fires first"
+        );
+        assert_eq!(
+            engine.evaluate("order.join(',')").expect("valid source"),
+            ScriptValue::String("t".to_owned())
+        );
+        engine.set_clock(20).expect("the clock advances");
+        assert_eq!(
+            engine.run_due_timers().expect("the interval is due"),
+            1,
+            "the interval fires at its deadline"
+        );
+        assert_eq!(
+            engine.evaluate("order.join(',')").expect("valid source"),
+            ScriptValue::String("t,i".to_owned()),
+            "the timeout ran before the interval (deadline order)"
         );
     }
 }
