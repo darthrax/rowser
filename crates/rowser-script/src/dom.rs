@@ -251,6 +251,9 @@ pub(crate) fn require_element(
     let object = this
         .as_object()
         .ok_or_else(|| type_error(format!("{who} called without an element")))?;
+    if !has_node_state(&object, context)? {
+        return Err(type_error(format!("{who} requires an element")));
+    }
     let state = node_state(&object, context)?;
     if state_kind(&state, context)? != KIND_ELEMENT {
         return Err(type_error(format!("{who} requires an element")));
@@ -364,6 +367,13 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         "querySelectorAll",
         crate::query::query_selector_all_shim,
     );
+    let get_elements_by_class_name = native_function(
+        context,
+        "getElementsByClassName",
+        crate::query::get_elements_by_class_name_shim,
+    );
+    let matches = native_function(context, "matches", crate::query::matches_shim);
+    let closest = native_function(context, "closest", crate::query::closest_shim);
     let class_list_get = native_function(context, "classList", class_list_get_shim);
     let style_get = native_function(context, "style", style_get_shim);
     let child_nodes_get = native_function(context, "childNodes", child_nodes_get_shim);
@@ -452,6 +462,13 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
             query_selector_all,
             Attribute::all(),
         )
+        .property(
+            JsString::from("getElementsByClassName"),
+            get_elements_by_class_name,
+            Attribute::all(),
+        )
+        .property(JsString::from("matches"), matches, Attribute::all())
+        .property(JsString::from("closest"), closest, Attribute::all())
         .accessor(
             JsString::from("id"),
             Some(id_get),
@@ -680,6 +697,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         "querySelectorAll",
         crate::query::query_selector_all_shim,
     );
+    let get_elements_by_class_name = native_function(
+        context,
+        "getElementsByClassName",
+        crate::query::get_elements_by_class_name_shim,
+    );
     let add_event_listener =
         native_function(context, "addEventListener", events::add_event_listener_shim);
     let remove_event_listener = native_function(
@@ -724,6 +746,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from("querySelectorAll"),
             query_selector_all,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("getElementsByClassName"),
+            get_elements_by_class_name,
             Attribute::all(),
         )
         .property(

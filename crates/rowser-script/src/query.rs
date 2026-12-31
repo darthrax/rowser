@@ -1,5 +1,6 @@
 //! Selector queries over the realm tree: `querySelector`/`querySelectorAll`
-//! (docs/decisions.md D62, leg 54).
+//! (docs/decisions.md D62, leg 54) and the recorded D62 query-surface
+//! items — `getElementsByClassName`/`matches`/`closest` (D108, leg 100).
 //!
 //! The v0 selector subset rides `rowser-css`'s parser (type/class/id/
 //! universal simple selectors, descendant/child combinators, comma lists —
@@ -25,8 +26,8 @@ use rowser_css::{
 
 use crate::dom::{
     self, KIND_DOCUMENT, KIND_ELEMENT, MAX_WALK_STEPS, has_node_state, node_state,
-    push_children_in_reverse, require_string, state_attrs, state_kids, state_kind, state_tag,
-    type_error,
+    push_children_in_reverse, require_element, require_string, state_attrs, state_kids, state_kind,
+    state_tag, type_error,
 };
 
 /// The `document.querySelector(selector)` / `element.querySelector(selector)`
@@ -70,6 +71,121 @@ pub(crate) fn query_selector_all_shim(
         array.push(JsValue::from(element), context)?;
     }
     Ok(JsValue::from(array))
+}
+
+/// The `document.getElementsByClassName(name)` / `element.getElementsByClassName(
+/// name)` method: every element under the root whose `class` attribute
+/// contains **all** the whitespace-separated tokens of `name`, in document
+/// order, as a static array (empty on a miss or an empty token list — the
+/// probe-measured browser shape; a live `HTMLCollection` is a recorded
+/// refinement). Token matching is exact — source case kept, the D62
+/// class-selector posture; the probe-measured browser case-insensitivity is
+/// a recorded divergence.
+pub(crate) fn get_elements_by_class_name_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = require_string(args.get_or_undefined(0), "getElementsByClassName")?;
+    let root = query_root(this, "getElementsByClassName", context)?;
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let matches = if tokens.is_empty() {
+        Vec::new()
+    } else {
+        collect_class_matches(&root, &tokens, context)?
+    };
+    let array = JsArray::new(context)?;
+    for element in matches {
+        array.push(JsValue::from(element), context)?;
+    }
+    Ok(JsValue::from(array))
+}
+
+/// The `element.matches(selector)` method: whether the element itself
+/// matches the selector list (self-inclusive; combinators reach its
+/// ancestors — the probe-measured browser shape). Invalid selectors drop
+/// (the D32/D33 infallible posture), so an invalid or empty list reads
+/// `false` — the browser throws a `SyntaxError`, a recorded divergence.
+pub(crate) fn matches_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = require_string(args.get_or_undefined(0), "matches")?;
+    let element = require_element(this, context, "matches")?;
+    let selectors = parse_selector_list(&text);
+    Ok(JsValue::from(matches_any(&element, &selectors, context)?))
+}
+
+/// The `element.closest(selector)` method: the first element in the
+/// element's ancestor chain — **self inclusive**, innermost first — that
+/// matches the selector list, or `null` on a miss (the probe-measured
+/// browser shape). Invalid selectors drop (the D32/D33 infallible
+/// posture — recorded divergence).
+pub(crate) fn closest_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let text = require_string(args.get_or_undefined(0), "closest")?;
+    let element = require_element(this, context, "closest")?;
+    let selectors = parse_selector_list(&text);
+    let chain = dom::ancestor_chain(&element, context)?;
+    for node in chain {
+        let state = node_state(&node, context)?;
+        if state_kind(&state, context)? != KIND_ELEMENT {
+            continue;
+        }
+        if matches_any(&node, &selectors, context)? {
+            return Ok(JsValue::from(node));
+        }
+    }
+    Ok(JsValue::null())
+}
+
+/// The class-token collection walk: the [`collect_matches`] shape with the
+/// all-tokens-present predicate (the iterative pre-order walk — the
+/// `getElementById` discipline).
+fn collect_class_matches(
+    root: &JsObject,
+    tokens: &[&str],
+    context: &mut Context,
+) -> JsResult<Vec<JsObject>> {
+    let mut stack = query_seed(root, context)?;
+    let mut out = Vec::new();
+    let mut steps = 0u64;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            return Err(type_error("the DOM tree walk hit its step cap"));
+        }
+        let state = node_state(&node, context)?;
+        if state_kind(&state, context)? != KIND_ELEMENT {
+            continue;
+        }
+        if has_all_class_tokens(&state, tokens, context)? {
+            out.push(node);
+        }
+        let kids = state_kids(&state, context)?;
+        push_children_in_reverse(&kids, &mut stack, context)?;
+    }
+    Ok(out)
+}
+
+/// Whether the element's `class` attribute contains every token (exact
+/// string equality — the HTML class-token shape). Fail-closed on a
+/// malformed attribute value (the tampered-state class).
+fn has_all_class_tokens(
+    state: &JsObject,
+    tokens: &[&str],
+    context: &mut Context,
+) -> JsResult<bool> {
+    let attrs = state_attrs(state, context)?;
+    let Some(value) = attr_text(&attrs, "class", context)? else {
+        return Ok(false);
+    };
+    let present: Vec<&str> = value.split_whitespace().collect();
+    Ok(tokens.iter().all(|token| present.contains(token)))
 }
 
 /// Resolves `this` as a query root: an element or the document (fail-closed
@@ -575,6 +691,313 @@ mod tests {
         assert!(
             message(&error).contains("the DOM parent chain is malformed"),
             "the ancestor walk rejects a self-loop (the D61 guard), got {error:?}"
+        );
+    }
+
+    /// Builds the class-query fixture on top of the query fixture: the
+    /// second p gains `class="box other"` so the multi-name list has a
+    /// target (the first p stays class-less).
+    fn engine_with_class_fixture() -> JsEngine {
+        let mut engine = engine_with_tree();
+        engine
+            .evaluate("second.setAttribute('class', 'box other');")
+            .expect("the class fixture builds");
+        engine
+    }
+
+    #[test]
+    fn should_find_elements_by_class_name_in_document_order() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByClassName('box').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(2.0),
+            "the div and the second p carry the class"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.getElementsByClassName('box')[0] === outer && \
+                     document.getElementsByClassName('box')[1] === second"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the matches land in document order and keep realm identity"
+        );
+    }
+
+    #[test]
+    fn should_require_every_class_name_when_the_list_is_space_separated() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.getElementsByClassName('box other').length === 1 && \
+                     document.getElementsByClassName('box other')[0] === second"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "only the element carrying every token matches (the probe-measured shape)"
+        );
+    }
+
+    #[test]
+    fn should_match_class_name_tokens_exactly_against_the_attribute_text() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByClassName('BOX').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(0.0),
+            "the realm's class-token match is exact (the D62 class-selector posture; the browser's case-insensitivity is a recorded divergence)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByClassName(' box  ').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(2.0),
+            "the token list rides whitespace splitting"
+        );
+    }
+
+    #[test]
+    fn should_return_an_empty_array_when_the_class_name_list_is_empty_or_a_miss() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByClassName('').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(0.0),
+            "an empty token list matches nothing (the probe-measured shape)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByClassName('nope').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(0.0),
+            "a miss is an empty array"
+        );
+    }
+
+    #[test]
+    fn should_scope_the_class_name_search_to_the_subtree_when_called_on_an_element() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var deep = document.createElement('span'); \
+                     deep.setAttribute('class', 'box'); \
+                     outer.appendChild(deep); \
+                     outer.getElementsByClassName('box').length"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Number(1.0),
+            "the element search sees its subtree's box, not the body's second p"
+        );
+    }
+
+    #[test]
+    fn should_read_a_static_snapshot_when_the_tree_changes_after_the_read() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var snap = document.getElementsByClassName('box'); \
+                     var deep = document.createElement('span'); \
+                     deep.setAttribute('class', 'box'); \
+                     document.body.appendChild(deep); \
+                     snap.length"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Number(2.0),
+            "the array is a static snapshot (the D62/D105 posture; the browser's live HTMLCollection is a recorded divergence)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_class_name_argument_is_not_a_string() {
+        let mut engine = engine_with_class_fixture();
+        let error = engine
+            .evaluate("document.getElementsByClassName(42)")
+            .expect_err("a non-string class name fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("getElementsByClassName expects a string"),
+            "the failure names the binding, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_get_elements_by_class_name_is_called_without_a_node_root() {
+        let mut engine = engine_with_class_fixture();
+        let error = engine
+            .evaluate("var query = document.getElementsByClassName; query.call({}, 'box')")
+            .expect_err("a stateless this fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("getElementsByClassName requires a document or an element"),
+            "the root validation carries the message, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .evaluate("typeof document.createTextNode('x').getElementsByClassName")
+                .expect("valid source evaluates"),
+            ScriptValue::String("undefined".to_owned()),
+            "the class query is not a text-node surface"
+        );
+    }
+
+    #[test]
+    fn should_report_self_and_ancestor_matches_when_matches_runs() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate(
+                    "first.matches('p') && first.matches('div p') && \
+                     second.matches('p.box') && !first.matches('span')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the element itself matches, combinators reach ancestors, and a miss reads false"
+        );
+        assert_eq!(
+            engine
+                .evaluate("second.matches('body > p') && !first.matches('body > p')")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the child combinator reads the immediate parent only"
+        );
+    }
+
+    #[test]
+    fn should_read_false_when_matches_receives_an_invalid_or_empty_selector() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate("!first.matches('>>>') && !first.matches('')")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the infallible posture drops invalid selectors (the D32/D33 shape; the browser throws a SyntaxError — a recorded divergence)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_matches_receives_a_non_string_or_a_borrowed_receiver() {
+        let mut engine = engine_with_class_fixture();
+        let error = engine
+            .evaluate("first.matches(42)")
+            .expect_err("a non-string selector fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("matches expects a string"),
+            "the failure names the binding, got {error:?}"
+        );
+        let error = engine
+            .evaluate("var match = first.matches; match.call({}, 'p')")
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            message(&error).contains("matches requires an element"),
+            "the receiver validation carries the message, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_find_the_closest_match_including_self_and_ancestors_when_closest_runs() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate(
+                    "first.closest('p') === first && first.closest('div') === outer && \
+                     first.closest('div p') === first && first.closest('span') === null && \
+                     second.closest('body') === document.body"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the walk is self-inclusive and climbs the ancestors; a miss is null (the probe-measured browser shapes)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_closest_receives_a_non_string_or_a_borrowed_receiver() {
+        let mut engine = engine_with_class_fixture();
+        let error = engine
+            .evaluate("first.closest(42)")
+            .expect_err("a non-string selector fails closed");
+        assert!(
+            message(&error).contains("closest expects a string"),
+            "the failure names the binding, got {error:?}"
+        );
+        let error = engine
+            .evaluate("var near = first.closest; near.call({}, 'p')")
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            message(&error).contains("closest requires an element"),
+            "the receiver validation carries the message, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_keep_matches_and_closest_element_only_on_the_document_and_text_nodes() {
+        let mut engine = engine_with_class_fixture();
+        assert_eq!(
+            engine
+                .evaluate(
+                    "typeof document.matches + ',' + typeof document.closest + ',' + \
+                     typeof document.createTextNode('x').matches + ',' + \
+                     typeof document.createTextNode('x').closest"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("undefined,undefined,undefined,undefined".to_owned()),
+            "the selector predicates are element-only (the probe-measured shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_closest_ancestor_chain_is_tampered_into_a_self_loop() {
+        let mut engine = engine_with_class_fixture();
+        let error = engine
+            .evaluate(
+                "outer.__rowser_script_dom.parent = outer; \
+                 outer.closest('div')",
+            )
+            .expect_err("a tampered self-loop fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("the DOM parent chain is malformed"),
+            "the ancestor walk rejects a self-loop (the D61 guard), got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_match_the_query_surface_on_a_hydrated_parsed_tree() {
+        let document =
+            rowser_dom::parse("<body><div class=\"box\"><p class=\"deep\">one</p></div></body>");
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine.hydrate(&document).expect("the document hydrates");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.getElementsByClassName('box').length + ',' + \
+                     document.getElementsByClassName('deep').length + ',' + \
+                     document.querySelector('p').matches('.deep') + ',' + \
+                     document.querySelector('p').closest('.box').className"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,1,true,box".to_owned()),
+            "the class query + the selector predicates ride the hydrated tree"
         );
     }
 
