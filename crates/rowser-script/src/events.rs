@@ -1,7 +1,8 @@
 //! Event model v0: the event surface over the JS seam
 //! (docs/decisions.md D57, leg 49; propagation D61, leg 53; listener
 //! options + capture-qualified removal D112, leg 104; the event-phase
-//! property + the phase constants D113, leg 105).
+//! property + the phase constants D113, leg 105; registration dedup
+//! D116, leg 108).
 //!
 //! The `Event`/`CustomEvent` constructors and the
 //! `addEventListener`/`removeEventListener`/`dispatchEvent` methods land atop
@@ -35,7 +36,11 @@
 //! throwing listener ends the dispatch without consuming the registration
 //! (browsers report-and-continue — the v0 seam fails closed, recorded); and
 //! the listener's promise jobs drain per the dispatch's drain policy
-//! ([`DispatchDrain`]).
+//! ([`DispatchDrain`]). Identical registrations are deduplicated at add
+//! time (the DOM "add" rule — D116): an existing registration matching the
+//! event type, the callback identity, and the capture flag wins — the new
+//! registration is not added, consumes no id, and the existing entry's
+//! `once`/`passive` flags ride.
 //! Every failure stays fail-closed on the
 //! [`ScriptError`](crate::ScriptError) taxonomy — nothing panics, and no
 //! vendored-engine type crosses this crate's API.
@@ -443,8 +448,11 @@ fn stop_immediate_propagation_shim(
 /// `once`/`passive` stay `false`), an object's fields are read (absent →
 /// `false`), anything else fails closed (the D57 class — the Web IDL
 /// coercion is a recorded refinement; the probe-measured browser coerces a
-/// non-boolean flag instead). Identical registrations are not deduplicated
-/// (recorded refinement — the probe-measured browser dedups).
+/// non-boolean flag instead). Identical registrations are deduplicated (the
+/// DOM "add" rule — D116): an existing registration matching the event type,
+/// the callback identity, and the capture flag wins; the new registration is
+/// not added and the existing entry's `once`/`passive` flags ride (the
+/// probe-measured browser shapes A–F).
 ///
 /// Crate-visible: the DOM bridge attaches the same shim to every element so
 /// elements work as event targets (D58).
@@ -462,8 +470,14 @@ pub(crate) fn add_event_listener_shim(
     let options = read_listener_options(args.get_or_undefined(2), context)?;
 
     let store = ensure_listeners_store(&target, context)?;
-    let next_id = read_next_id(&store, context)?;
     let entries = entries_object(&store, context)?;
+    // The DOM "add" dedup rule (D116): an existing registration matching the
+    // event type, the callback identity, and the capture flag wins — the new
+    // registration is not added and consumes no id.
+    if has_matching_registration(&entries, &event_type, &callback, options.capture, context)? {
+        return Ok(JsValue::undefined());
+    }
+    let next_id = read_next_id(&store, context)?;
     let entry = ObjectInitializer::new(context)
         .property(
             JsString::from("type"),
@@ -526,11 +540,7 @@ pub(crate) fn remove_event_listener_shim(
             if registration.capture != options.capture {
                 continue;
             }
-            let same_callback = match (registration.callback.as_object(), callback.as_object()) {
-                (Some(left), Some(right)) => left == right,
-                _ => false,
-            };
-            if same_callback {
+            if same_callback(&registration.callback, &callback) {
                 entries.delete_property_or_throw(
                     JsString::from(registration.id.to_string()),
                     context,
@@ -1019,6 +1029,42 @@ fn read_flag(object: &JsObject, key: &str, context: &mut Context) -> JsResult<bo
         Ok(value.as_boolean().unwrap_or(false))
     } else {
         Ok(false)
+    }
+}
+
+/// The DOM "add" dedup rule (D116): an existing registration matching the
+/// event type, the callback identity, and the capture flag wins — the new
+/// registration is not added (the probe-measured browser shapes: the existing
+/// entry's `once`/`passive` flags ride; a bare re-add of a `{once: true}`
+/// registration keeps the once entry). The scan rides the same collector as
+/// the removal match (D112) — a malformed entry never matches (the D56 tamper
+/// class), and a deduped add consumes no registration id.
+fn has_matching_registration(
+    entries: &JsObject,
+    event_type: &str,
+    callback: &JsValue,
+    capture: bool,
+    context: &mut Context,
+) -> JsResult<bool> {
+    for registration in collect_registrations(entries, context)? {
+        if registration.event_type != event_type || registration.capture != capture {
+            continue;
+        }
+        if same_callback(&registration.callback, callback) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The callback-identity comparison the dedup (D116) and the removal match
+/// (D112) ride: two callbacks are the same registration's callback when both
+/// are objects and the same object; anything else — including a non-object —
+/// never matches.
+fn same_callback(left: &JsValue, right: &JsValue) -> bool {
+    match (left.as_object(), right.as_object()) {
+        (Some(l), Some(r)) => l == r,
+        _ => false,
     }
 }
 
@@ -1550,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn should_fire_the_same_listener_twice_when_it_is_registered_twice() {
+    fn should_fire_the_same_listener_once_when_it_is_registered_twice() {
         let mut engine = JsEngine::new().expect("the engine builds");
         engine
             .evaluate(
@@ -1565,8 +1611,8 @@ mod tests {
             .expect("the dispatch runs");
         assert_eq!(
             engine.evaluate("n").expect("valid source"),
-            ScriptValue::Number(2.0),
-            "v0 does not deduplicate identical registrations (recorded refinement)"
+            ScriptValue::Number(1.0),
+            "an identical registration is deduplicated (the D116 probe-measured browser shape)"
         );
     }
 
@@ -2109,6 +2155,128 @@ mod tests {
                 .expect("the second dispatch runs"),
             ScriptValue::String("true".to_owned()),
             "the once listener is spent at its invocation attempt — the browser removes it too"
+        );
+    }
+
+    // --- registration dedup (D116, leg 108) ---------------------------------
+    //
+    // The DOM "add" algorithm deduplicates: an existing registration with the
+    // same event type, the same callback identity, and the same capture flag
+    // wins — the new registration is not added, and the existing entry's
+    // `once`/`passive` flags ride (the probe-measured browser shapes: a bare
+    // re-add fires once; capture stays distinct; the options do not ride the
+    // key; distinct callbacks and distinct types both remain; a removal
+    // re-opens the registration).
+
+    #[test]
+    fn should_keep_capture_and_non_capture_registrations_of_the_same_callback_distinct() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     var f = function () { n += 1; }; \
+                     el.addEventListener('x', f); \
+                     el.addEventListener('x', f, { capture: true }); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2".to_owned()),
+            "the capture flag rides the dedup key — a bare and a capture registration of \
+             the same callback both remain (the probe-measured browser shape B)"
+        );
+    }
+
+    #[test]
+    fn should_deduplicate_regardless_of_the_once_and_passive_flags() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     var f = function () { n += 1; }; \
+                     el.addEventListener('x', f, { once: true, passive: true }); \
+                     el.addEventListener('x', f); \
+                     el.dispatchEvent(new Event('x')); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1".to_owned()),
+            "the options do not ride the dedup key — the bare re-add is a no-op and the \
+             existing once registration wins (the probe-measured browser shape C)"
+        );
+    }
+
+    #[test]
+    fn should_not_deduplicate_distinct_callbacks_with_the_same_source() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     el.addEventListener('x', function () { n += 1; }); \
+                     el.addEventListener('x', function () { n += 1; }); \
+                     el.dispatchEvent(new Event('x')); \
+                     String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2".to_owned()),
+            "the dedup compares callback identity, not source text — two distinct \
+             function objects both remain (the probe-measured browser shape D)"
+        );
+    }
+
+    #[test]
+    fn should_allow_re_registration_after_removal_of_the_deduplicated_listener() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     var f = function () { n += 1; }; \
+                     el.addEventListener('x', f); \
+                     el.addEventListener('x', f); \
+                     el.removeEventListener('x', f); \
+                     el.dispatchEvent(new Event('x')); \
+                     var first = String(n); \
+                     el.addEventListener('x', f); \
+                     el.dispatchEvent(new Event('x')); \
+                     first + '|' + String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("0|1".to_owned()),
+            "the dedup does not break the removal — the removed registration is gone and \
+             a re-add registers afresh (the probe-measured browser shape E)"
+        );
+    }
+
+    #[test]
+    fn should_deduplicate_per_event_type() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElement('div'); \
+                     var n = 0; \
+                     var f = function () { n += 1; }; \
+                     el.addEventListener('x', f); \
+                     el.addEventListener('y', f); \
+                     el.dispatchEvent(new Event('x')); \
+                     var afterX = String(n); \
+                     el.dispatchEvent(new Event('y')); \
+                     afterX + '|' + String(n)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1|2".to_owned()),
+            "the event type rides the dedup key — the same callback on two types both \
+             remain and each dispatch fires its own registration once (the probe-measured \
+             browser shape F)"
         );
     }
 

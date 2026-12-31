@@ -53,7 +53,10 @@
 //! (`addEventListener`/`removeEventListener`/`dispatchEvent` on text
 //! nodes — a text node is a full EventTarget riding the same shims as
 //! every element; the D57/D61 recorded "text nodes are not event
-//! targets" item closes, D114). The engine type never leaks past this
+//! targets" item closes, D114), then registration dedup (the DOM "add"
+//! rule — an identical (event type, callback identity, capture)
+//! registration is not re-added; the D57/D61 recorded deduplication item
+//! closes, D116). The engine type never leaks past this
 //! crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
