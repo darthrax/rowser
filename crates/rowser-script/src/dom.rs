@@ -464,9 +464,9 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
 }
 
 /// Builds the `document` object: the pre-created body, the factory/query
-/// methods, the `cookie` accessor, the `URL` accessor (the D94/D95
-/// companion — the current document url), and the body→document parent
-/// link.
+/// methods, the `cookie` accessor, the `URL` and `baseURI` accessors
+/// (the D94/D95 companions — the current document url / the api base
+/// url), and the body→document parent link.
 fn build_document(context: &mut Context) -> JsResult<JsObject> {
     let body = build_element(context, "BODY".to_owned())?;
     let state = ObjectInitializer::new(context)
@@ -498,6 +498,7 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
     let cookie_get = native_function(context, "cookie", crate::cookie::cookie_get_shim);
     let cookie_set = native_function(context, "cookie", crate::cookie::cookie_set_shim);
     let url_get = native_function(context, "URL", document_url_get_shim);
+    let base_uri_get = native_function(context, "baseURI", document_base_uri_get_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 9u32, Attribute::all())
@@ -548,7 +549,13 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
             Some(cookie_set),
             Attribute::all(),
         )
-        .accessor(JsString::from("URL"), Some(url_get), None, Attribute::all());
+        .accessor(JsString::from("URL"), Some(url_get), None, Attribute::all())
+        .accessor(
+            JsString::from("baseURI"),
+            Some(base_uri_get),
+            None,
+            Attribute::all(),
+        );
     let document = initializer.build();
     document.set(JsString::from(DOM_STATE_PROPERTY), state, true, context)?;
     let body_state = node_state(&body, context)?;
@@ -577,6 +584,31 @@ fn document_url_get_shim(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     crate::cookie::require_document(this, context, "URL")?;
+    let url = crate::history::read_current_entry_url(context)?;
+    Ok(JsValue::from(JsString::from(url)))
+}
+
+/// The `document.baseURI` getter: the api base url — the D103 companion
+/// (leg 96, D104). Reads the same source as `document.URL`: the history
+/// stack's current entry (the D94 observability source — the same reader
+/// `location` rides, so push/replace url updates are observed). The
+/// read shape rides the D103 record: the raw string (an unbound realm
+/// reads the empty seed url — the D94 posture; no parse/empty gate
+/// rides), a tampered history state fails closed (the D56 class — the
+/// `read_current_entry_url` gates), and the receiver gate rides the
+/// cookie sibling (`require_document` — the third document-accessor
+/// gate). Getter-only — the HTML spec's readonly shape (the D93/D102
+/// accessor semantics: a sloppy-mode assignment is silently ignored, a
+/// strict-mode one a `TypeError`). The `<base href>` element's resolved
+/// url does not ride yet (no `<base>` modeling in the record — the
+/// base uri equals the document url; the base element's semantics and
+/// the resolution-base consumers are recorded future surfaces).
+fn document_base_uri_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    crate::cookie::require_document(this, context, "baseURI")?;
     let url = crate::history::read_current_entry_url(context)?;
     Ok(JsValue::from(JsString::from(url)))
 }
@@ -1852,6 +1884,127 @@ mod tests {
         let error = engine
             .evaluate(
                 "var get = Object.getOwnPropertyDescriptor(document, 'URL').get; \
+                 get.call({});",
+            )
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    // --- document.baseURI (the D103 companion — leg 96, D104) ---
+
+    #[test]
+    fn should_read_the_bound_document_base_uri() {
+        let mut engine = bound_engine("http://a.com/dir/page?q=1#frag");
+        assert_eq!(
+            engine
+                .evaluate("document.baseURI")
+                .expect("valid source evaluates"),
+            ScriptValue::String("http://a.com/dir/page?q=1#frag".to_owned()),
+            "the bound document base url reads as the D65 serialization"
+        );
+    }
+
+    #[test]
+    fn should_read_an_empty_document_base_uri_when_unbound() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("document.baseURI")
+                .expect("valid source evaluates"),
+            ScriptValue::String(String::new()),
+            "the unbound realm seeds the empty url (the D94 posture — the D103 raw-string shape)"
+        );
+    }
+
+    #[test]
+    fn should_observe_the_pushstate_and_replacestate_url_updates_through_base_uri() {
+        let mut engine = bound_engine("http://a.com/");
+        engine
+            .evaluate(
+                "history.pushState(null, '', '/next'); \
+                 window.__pushed = document.baseURI; \
+                 history.replaceState(null, '', '/replaced'); \
+                 window.__replaced = document.baseURI;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__pushed").expect("valid source"),
+            ScriptValue::String("http://a.com/next".to_owned()),
+            "pushState updates the base uri (the D94 observability — the same reader document.URL rides)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__replaced").expect("valid source"),
+            ScriptValue::String("http://a.com/replaced".to_owned()),
+            "replaceState updates the base uri"
+        );
+    }
+
+    #[test]
+    fn should_agree_with_document_url_when_no_base_element_exists() {
+        let mut engine = bound_engine("http://a.com/dir/page?q=1#frag");
+        assert_eq!(
+            engine
+                .evaluate("document.baseURI === document.URL && document.baseURI === location.href")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "without a <base> element the base uri, the document url, and location.href read the same source"
+        );
+    }
+
+    #[test]
+    fn should_be_getter_only_for_base_uri_sloppy_ignored_and_strict_throwing() {
+        let mut engine = bound_engine("http://a.com/");
+        engine
+            .evaluate(
+                "document.baseURI = 'http://evil.example/'; window.__base = document.baseURI;",
+            )
+            .expect("valid source");
+        assert_eq!(
+            engine.evaluate("window.__base").expect("valid source"),
+            ScriptValue::String("http://a.com/".to_owned()),
+            "a sloppy-mode assignment is silently ignored (the D93/D102/D103 accessor shape)"
+        );
+        let error = engine
+            .evaluate("'use strict'; document.baseURI = 'http://evil.example/';")
+            .expect_err("a strict-mode assignment throws");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_tampered_history_state_for_base_uri() {
+        // The D56 tamper class: the history stack/index/entries are
+        // host-written; a tampered field fails the read closed rather
+        // than serving a wrong url (the D103 sibling table).
+        let sources = [
+            "history.__rowser_script_history_stack[0].__rowser_script_history_entry_url = 42; document.baseURI;",
+            "history.__rowser_script_history_stack = 42; document.baseURI;",
+            "history.__rowser_script_history_index = -1; document.baseURI;",
+            "delete window.history; document.baseURI;",
+        ];
+        for source in sources {
+            let mut engine = bound_engine("http://a.com/");
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_borrowed_base_uri_receiver() {
+        let mut engine = bound_engine("http://a.com/");
+        let error = engine
+            .evaluate(
+                "var get = Object.getOwnPropertyDescriptor(document, 'baseURI').get; \
                  get.call({});",
             )
             .expect_err("a borrowed receiver fails closed");
