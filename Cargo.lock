@@ -2364,6 +2364,7 @@ dependencies = [
  "boa_engine",
  "rowser-css",
  "rowser-dom",
+ "rowser-net",
 ]
 
 [[package]]

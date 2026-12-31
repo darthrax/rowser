@@ -22,3 +22,8 @@ rowser-dom = { path = "../rowser-dom" }
 # `rowser_css::parse_selector_list` (D62). Path dependency; no external
 # crates.
 rowser-css = { path = "../rowser-css" }
+# The URL parser (Tier C — our code, docs/decisions.md D2/D65): the realm
+# `URL` class (D93) rides the net stack's fail-closed hierarchical parser.
+# Path dependency; no external crates (rustls/webpki-roots ride the locked
+# tree rowser-net already pins).
+rowser-net = { path = "../rowser-net" }

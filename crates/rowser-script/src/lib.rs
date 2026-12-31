@@ -47,6 +47,7 @@ mod scripts;
 mod snapshot;
 mod storage;
 mod timers;
+mod url;
 mod xhr;
 
 pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
