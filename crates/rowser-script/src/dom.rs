@@ -43,6 +43,13 @@
 //! out of their old parents, and the cycle guard + the fail-closed
 //! argument gates ride the D106 machinery (the probe-measured browser
 //! shapes; the D83 tick mirrors the mutations at the next tick).
+//!
+//! Since D110 the node surface carries the text-value reads — the
+//! `nodeValue`/`data` pair on text nodes (one writable value; the D83
+//! tick mirrors a write at the next tick) + the `nodeValue` `null` read
+//! on elements and the document — and the attribute-name surface:
+//! `getAttributeNames` + the `attributes` NamedNodeMap v0 + the `Attr`
+//! node v0 (its own module: [`crate::attributes`]).
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -51,6 +58,9 @@ use boa_engine::{
     property::Attribute,
 };
 
+use crate::attributes::{
+    ATTRIBUTES_PROPERTY, attributes_get_shim, build_attributes_cache, get_attribute_names_shim,
+};
 use crate::class_list::{CLASS_LIST_PROPERTY, build_class_list, class_list_get_shim};
 use crate::engine::ScriptError;
 use crate::events;
@@ -390,6 +400,10 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     let closest = native_function(context, "closest", crate::query::closest_shim);
     let class_list_get = native_function(context, "classList", class_list_get_shim);
     let style_get = native_function(context, "style", style_get_shim);
+    let attributes_get = native_function(context, "attributes", attributes_get_shim);
+    let get_attribute_names =
+        native_function(context, "getAttributeNames", get_attribute_names_shim);
+    let node_value_get = native_function(context, "nodeValue", node_value_get_shim);
     let child_nodes_get = native_function(context, "childNodes", child_nodes_get_shim);
     let children_get = native_function(context, "children", children_get_shim);
     let first_child_get = native_function(context, "firstChild", first_child_get_shim);
@@ -518,6 +532,23 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
             Attribute::all(),
         )
         .accessor(
+            JsString::from("attributes"),
+            Some(attributes_get),
+            None,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("getAttributeNames"),
+            get_attribute_names,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("nodeValue"),
+            Some(node_value_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
             JsString::from("textContent"),
             Some(text_content_get),
             Some(text_content_set),
@@ -587,6 +618,13 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     )?;
     let style = build_style(context, element.clone())?;
     element.set(JsString::from(STYLE_PROPERTY), style, true, context)?;
+    let attributes_map = build_attributes_cache(context, element.clone())?;
+    element.set(
+        JsString::from(ATTRIBUTES_PROPERTY),
+        attributes_map,
+        true,
+        context,
+    )?;
     Ok(element)
 }
 
@@ -619,6 +657,10 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
     let previous_sibling_get =
         native_function(context, "previousSibling", previous_sibling_get_shim);
     let parent_element_get = native_function(context, "parentElement", parent_element_get_shim);
+    let node_value_get = native_function(context, "nodeValue", node_value_get_shim);
+    let node_value_set = native_function(context, "nodeValue", node_value_set_shim);
+    let data_get = native_function(context, "data", node_value_get_shim);
+    let data_set = native_function(context, "data", node_value_set_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 3u32, Attribute::all())
@@ -626,6 +668,18 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
             JsString::from("textContent"),
             Some(text_content_get),
             Some(text_content_set),
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("nodeValue"),
+            Some(node_value_get),
+            Some(node_value_set),
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("data"),
+            Some(data_get),
+            Some(data_set),
             Attribute::all(),
         )
         .accessor(
@@ -743,6 +797,7 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
     let head_get = native_function(context, "head", document_head_get_shim);
     let title_get = native_function(context, "title", document_title_get_shim);
     let title_set = native_function(context, "title", document_title_set_shim);
+    let node_value_get = native_function(context, "nodeValue", node_value_get_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 9u32, Attribute::all())
@@ -821,6 +876,12 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
             JsString::from("title"),
             Some(title_get),
             Some(title_set),
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("nodeValue"),
+            Some(node_value_get),
+            None,
             Attribute::all(),
         );
     let document = initializer.build();
@@ -2146,6 +2207,47 @@ fn text_content_set_shim(
         }
         _ => return Err(type_error("textContent requires an element or a text node")),
     }
+    Ok(JsValue::undefined())
+}
+
+/// The `nodeValue`/`data` getter: a text node's own data; `null` on an
+/// element or the document (the probe-measured browser shape — the D105
+/// list's text-value read). A borrowed receiver fails closed through the
+/// node-state gate (the D56 class).
+fn node_value_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let node = this
+        .as_object()
+        .ok_or_else(|| type_error("nodeValue called without a node"))?;
+    let state = node_state(&node, context)?;
+    match state_kind(&state, context)? {
+        KIND_TEXT => Ok(JsValue::from(JsString::from(state_text(&state, context)?))),
+        _ => Ok(JsValue::null()),
+    }
+}
+
+/// The `nodeValue`/`data` setter: a text node's own data (the D83 tick
+/// mirrors it at the next tick — the `textContent` setter's shape). A
+/// non-string fails closed (the D58/D90 posture — the browser's ToString
+/// coercion recorded). Elements and the document carry a getter-only
+/// accessor (the D93 discipline — the browser's lenient no-op recorded).
+fn node_value_set_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let node = this
+        .as_object()
+        .ok_or_else(|| type_error("nodeValue called without a node"))?;
+    let state = node_state(&node, context)?;
+    if state_kind(&state, context)? != KIND_TEXT {
+        return Err(type_error("nodeValue can only be set on a text node"));
+    }
+    let text = require_string(args.get_or_undefined(0), "nodeValue")?;
+    state.set(JsString::from("text"), JsString::from(text), true, context)?;
     Ok(JsValue::undefined())
 }
 
@@ -4479,6 +4581,68 @@ mod tests {
                 .expect("valid source evaluates"),
             ScriptValue::String("true,true,true".to_owned()),
             "root-level before/after fail closed (the probe-measured \n             HierarchyRequestError shape) while remove/replaceWith ride the \n             document's kids list mechanically"
+        );
+    }
+
+    #[test]
+    fn should_read_and_write_the_text_node_value_and_data_as_one_value() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('p'); \n                     var t = document.createTextNode('hello'); \n                     p.appendChild(t); \n                     var r = (t.nodeValue === t.data) + ',' + t.nodeValue + ',' + t.data; \n                     t.nodeValue = 'world'; \n                     var mid = r + ',' + t.nodeValue + ',' + t.data + ',' + p.textContent; \n                     t.data = 'again'; \n                     mid + ',' + t.nodeValue + ',' + p.textContent"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,hello,hello,world,world,world,again,again".to_owned()),
+            "nodeValue and data are one writable value on a text node (the probe-measured shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_text_node_value_setter_receives_a_non_string() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("var t = document.createTextNode('x'); t.nodeValue = 42;")
+            .expect_err("a non-string nodeValue fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_read_null_node_value_on_elements_and_documents() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('p'); \n                     document.body.appendChild(p); \n                     (p.nodeValue === null) + ',' + (document.nodeValue === null) + ',' \n                         + ('data' in p) + ',' + ('data' in document)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,false,false".to_owned()),
+            "element + document nodeValue read null; data is absent on both (the probe-measured shape)"
+        );
+    }
+
+    #[test]
+    fn should_be_getter_only_sloppy_ignored_and_strict_throwing_for_the_element_node_value() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var p = document.createElement('p'); p.nodeValue = 'x';")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine
+                .evaluate("p.nodeValue === null")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "a sloppy-mode assignment is silently ignored (the D93/D102 accessor shape)"
+        );
+        let error = engine
+            .evaluate("'use strict'; var p = document.createElement('p'); p.nodeValue = 'y';")
+            .expect_err("a strict-mode assignment throws");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
         );
     }
 }

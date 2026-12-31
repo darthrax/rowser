@@ -34,11 +34,16 @@
 //! `style` attribute — the D88 inline tier's realm consumer, D102), then the
 //! realm-side `WebSocket` global over the hidden store + the lifecycle
 //! delivery seam (the plan §1 JS-APIs floor's WebSocket item's realm
-//! surface — the D96–D99 net layers' consumer, D100). The engine type
+//! surface — the D96–D99 net layers' consumer, D100), then the
+//! attribute-name + attribute-node surface (`getAttributeNames` + the
+//! `attributes` NamedNodeMap v0 + the `Attr` node v0 over the reflected
+//! attribute state, plus the `nodeValue`/`data` text-value reads — the
+//! D105 recorded list's remaining basic-DOM item, D110). The engine type
 //! never leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
+mod attributes;
 mod class_list;
 mod cookie;
 mod dom;
