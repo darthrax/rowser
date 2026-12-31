@@ -137,6 +137,23 @@ pub(crate) fn state_kids(state: &JsObject, context: &mut Context) -> JsResult<Js
     JsArray::from_object(object).map_err(|_| type_error("the DOM children list is malformed"))
 }
 
+/// The state's `kids` children list, or `None` when the node carries no
+/// kids list at all (the `document` object — its state has no `kids`
+/// property, so a node whose parent is the document has no siblings).
+/// A present-but-malformed list fails closed (the D56 class).
+fn state_kids_opt(state: &JsObject, context: &mut Context) -> JsResult<Option<JsArray>> {
+    let value = state.get(JsString::from("kids"), context)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+    JsArray::from_object(object)
+        .map(Some)
+        .map_err(|_| type_error("the DOM children list is malformed"))
+}
+
 /// The state's `parent` link (`None` for a detached node). Fail-closed on
 /// anything but an object, null, or undefined.
 pub(crate) fn state_parent(state: &JsObject, context: &mut Context) -> JsResult<Option<JsObject>> {
@@ -251,6 +268,29 @@ pub(crate) fn require_string(value: &JsValue, who: &str) -> JsResult<String> {
         .unwrap_or_default())
 }
 
+/// Resolves `this` as a tree node — an element or a text node — and
+/// returns the node, its hidden state, and its `kind` discriminator.
+/// Fail-closed on anything else (the D56/D57 class): the `document`
+/// object and plain objects are not tree nodes here (the D58 list
+/// records the `Window`/document-shape companions as later slices).
+fn require_tree_node(
+    this: &JsValue,
+    who: &str,
+    context: &mut Context,
+) -> JsResult<(JsObject, JsObject, &'static str)> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} called without a node")))?;
+    let state = node_state(&object, context)?;
+    let kind = state_kind(&state, context)?;
+    if kind == KIND_DOCUMENT {
+        return Err(type_error(format!(
+            "{who} requires an element or a text node"
+        )));
+    }
+    Ok((object, state, kind))
+}
+
 /// Builds one element node: the hidden state, the data properties, the
 /// method shims, the event trio (the D57 shims attached per element — the
 /// per-target listener store needs no rework), and the reflected
@@ -308,6 +348,15 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     );
     let class_list_get = native_function(context, "classList", class_list_get_shim);
     let style_get = native_function(context, "style", style_get_shim);
+    let child_nodes_get = native_function(context, "childNodes", child_nodes_get_shim);
+    let children_get = native_function(context, "children", children_get_shim);
+    let first_child_get = native_function(context, "firstChild", first_child_get_shim);
+    let last_child_get = native_function(context, "lastChild", last_child_get_shim);
+    let has_child_nodes = native_function(context, "hasChildNodes", has_child_nodes_shim);
+    let next_sibling_get = native_function(context, "nextSibling", next_sibling_get_shim);
+    let previous_sibling_get =
+        native_function(context, "previousSibling", previous_sibling_get_shim);
+    let parent_element_get = native_function(context, "parentElement", parent_element_get_shim);
 
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -408,6 +457,53 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
             Some(parent_node_get),
             None,
             Attribute::all(),
+        )
+        .accessor(
+            JsString::from("childNodes"),
+            Some(child_nodes_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("children"),
+            Some(children_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("firstChild"),
+            Some(first_child_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("lastChild"),
+            Some(last_child_get),
+            None,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("hasChildNodes"),
+            has_child_nodes,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("nextSibling"),
+            Some(next_sibling_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("previousSibling"),
+            Some(previous_sibling_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("parentElement"),
+            Some(parent_element_get),
+            None,
+            Attribute::all(),
         );
     let element = initializer.build();
     element.set(JsString::from(DOM_STATE_PROPERTY), state, true, context)?;
@@ -443,6 +539,15 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
     let text_content_get = native_function(context, "textContent", text_content_get_shim);
     let text_content_set = native_function(context, "textContent", text_content_set_shim);
     let parent_node_get = native_function(context, "parentNode", parent_node_get_shim);
+    let child_nodes_get = native_function(context, "childNodes", child_nodes_get_shim);
+    let children_get = native_function(context, "children", children_get_shim);
+    let first_child_get = native_function(context, "firstChild", first_child_get_shim);
+    let last_child_get = native_function(context, "lastChild", last_child_get_shim);
+    let has_child_nodes = native_function(context, "hasChildNodes", has_child_nodes_shim);
+    let next_sibling_get = native_function(context, "nextSibling", next_sibling_get_shim);
+    let previous_sibling_get =
+        native_function(context, "previousSibling", previous_sibling_get_shim);
+    let parent_element_get = native_function(context, "parentElement", parent_element_get_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(JsString::from("nodeType"), 3u32, Attribute::all())
@@ -455,6 +560,53 @@ pub(crate) fn build_text_node(context: &mut Context, text: String) -> JsResult<J
         .accessor(
             JsString::from("parentNode"),
             Some(parent_node_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("childNodes"),
+            Some(child_nodes_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("children"),
+            Some(children_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("firstChild"),
+            Some(first_child_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("lastChild"),
+            Some(last_child_get),
+            None,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("hasChildNodes"),
+            has_child_nodes,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("nextSibling"),
+            Some(next_sibling_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("previousSibling"),
+            Some(previous_sibling_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("parentElement"),
+            Some(parent_element_get),
             None,
             Attribute::all(),
         );
@@ -701,6 +853,75 @@ fn collect_text(root: &JsArray, out: &mut String, context: &mut Context) -> JsRe
         }
     }
     Ok(())
+}
+
+/// Builds a snapshot `JsArray` of `kids`' entries in list order. When
+/// `element_only`, only the element children are kept (the `children`
+/// filter — text children drop). Every entry must be a node object — a
+/// non-object entry fails closed (the D56 tamper class). The snapshot is
+/// a copy: mutating it never touches the tree (recorded: a static
+/// snapshot, not a live `NodeList` — the D62 `querySelectorAll`
+/// posture).
+fn snapshot_kids(kids: &JsArray, element_only: bool, context: &mut Context) -> JsResult<JsArray> {
+    let length = kids.length(context)?;
+    let out = JsArray::new(context)?;
+    for position in 0..length {
+        let value = kids.at(position as i64, context)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+        if element_only {
+            let state = node_state(&object, context)?;
+            if state_kind(&state, context)? != KIND_ELEMENT {
+                continue;
+            }
+        }
+        out.push(object, context)?;
+    }
+    Ok(out)
+}
+
+/// Sibling navigation: the node's adjacent sibling in the parent's kids
+/// list (`offset` +1 = next, −1 = previous), or `null` at the ends, when
+/// the node is detached, or when the parent carries no kids list (the
+/// `document`). A node whose parent link is set but that is absent from
+/// the parent's kids list is a malformed tree — fail closed (the D56
+/// class); a non-object kids entry fails closed likewise.
+fn sibling_at(this: &JsValue, offset: i64, who: &str, context: &mut Context) -> JsResult<JsValue> {
+    let (node, state, _kind) = require_tree_node(this, who, context)?;
+    let Some(parent) = state_parent(&state, context)? else {
+        return Ok(JsValue::null());
+    };
+    let parent_state = node_state(&parent, context)?;
+    let Some(kids) = state_kids_opt(&parent_state, context)? else {
+        return Ok(JsValue::null());
+    };
+    let length = kids.length(context)?;
+    let mut found: Option<u64> = None;
+    for position in 0..length {
+        let value = kids.at(position as i64, context)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+        if object == node {
+            found = Some(position);
+            break;
+        }
+    }
+    let Some(found) = found else {
+        return Err(type_error(
+            "the DOM node is not in its parent's children list",
+        ));
+    };
+    let target = found as i64 + offset;
+    if target < 0 || target >= length as i64 {
+        return Ok(JsValue::null());
+    }
+    let value = kids.at(target, context)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+    Ok(JsValue::from(object))
 }
 
 /// The `document.createElement(tag)` method: builds one element node. The
@@ -1014,6 +1235,141 @@ fn parent_node_get_shim(
     let state = node_state(&node, context)?;
     match state_parent(&state, context)? {
         Some(parent) => Ok(JsValue::from(parent)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+// --- node tree traversal reads (leg 97, D105 — the D58 list's
+// read-only tree-structure family over the hidden kids/parent state) ---
+
+/// The `childNodes` getter: a snapshot of every child in document order
+/// (an element) — `null` on a text node, which carries no children.
+fn child_nodes_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_node, state, kind) = require_tree_node(this, "childNodes", context)?;
+    if kind == KIND_TEXT {
+        return Ok(JsValue::null());
+    }
+    let kids = state_kids(&state, context)?;
+    let snapshot = snapshot_kids(&kids, false, context)?;
+    Ok(JsValue::from(JsObject::from(snapshot)))
+}
+
+/// The `children` getter: a snapshot of the element children only (the
+/// `children` filter — text children drop) — `null` on a text node.
+fn children_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_node, state, kind) = require_tree_node(this, "children", context)?;
+    if kind == KIND_TEXT {
+        return Ok(JsValue::null());
+    }
+    let kids = state_kids(&state, context)?;
+    let snapshot = snapshot_kids(&kids, true, context)?;
+    Ok(JsValue::from(JsObject::from(snapshot)))
+}
+
+/// The `firstChild`/`lastChild` reader: `edge` 0 = first, −1 = last.
+/// `null` on a text node or an empty kids list; a non-object entry
+/// fails closed (the D56 tamper class).
+fn edge_child_get_shim(
+    this: &JsValue,
+    edge: i64,
+    who: &str,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_node, state, kind) = require_tree_node(this, who, context)?;
+    if kind == KIND_TEXT {
+        return Ok(JsValue::null());
+    }
+    let kids = state_kids(&state, context)?;
+    let length = kids.length(context)?;
+    if length == 0 {
+        return Ok(JsValue::null());
+    }
+    let index = if edge == 0 { 0_i64 } else { length as i64 - 1 };
+    let value = kids.at(index, context)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| type_error("the DOM children list is malformed"))?;
+    Ok(JsValue::from(object))
+}
+
+/// The `firstChild` getter: the first child or `null` when empty.
+fn first_child_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    edge_child_get_shim(this, 0, "firstChild", context)
+}
+
+/// The `lastChild` getter: the last child or `null` when empty.
+fn last_child_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    edge_child_get_shim(this, -1, "lastChild", context)
+}
+
+/// The `hasChildNodes` getter: whether the node carries any children
+/// (`false` on a text node, which never does).
+fn has_child_nodes_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_node, state, kind) = require_tree_node(this, "hasChildNodes", context)?;
+    if kind == KIND_TEXT {
+        return Ok(JsValue::from(false));
+    }
+    let kids = state_kids(&state, context)?;
+    Ok(JsValue::from(kids.length(context)? > 0))
+}
+
+/// The `nextSibling` getter: the next sibling or `null` at the end.
+fn next_sibling_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_at(this, 1, "nextSibling", context)
+}
+
+/// The `previousSibling` getter: the previous sibling or `null` at the
+/// start.
+fn previous_sibling_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    sibling_at(this, -1, "previousSibling", context)
+}
+
+/// The `parentElement` getter: the parent when it is an element, `null`
+/// when the parent is the `document` or the node is detached (the
+/// sibling of `parentNode`, which reads the raw parent link).
+fn parent_element_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (_node, state, _kind) = require_tree_node(this, "parentElement", context)?;
+    match state_parent(&state, context)? {
+        Some(parent) => {
+            let parent_state = node_state(&parent, context)?;
+            if state_kind(&parent_state, context)? == KIND_ELEMENT {
+                Ok(JsValue::from(parent))
+            } else {
+                Ok(JsValue::null())
+            }
+        }
         None => Ok(JsValue::null()),
     }
 }
@@ -2005,6 +2361,231 @@ mod tests {
         let error = engine
             .evaluate(
                 "var get = Object.getOwnPropertyDescriptor(document, 'baseURI').get; \
+                 get.call({});",
+            )
+            .expect_err("a borrowed receiver fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    // --- node tree traversal reads (leg 97, D105 — the D58 list's
+    // childNodes/children/firstChild family plus the sibling/parent
+    // complements: read-only tree structure over the hidden kids/parent
+    // state) ---
+
+    #[test]
+    fn should_read_child_nodes_in_document_order_when_children_are_appended() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('span'); \
+                     var t = document.createTextNode('x'); \
+                     p.appendChild(a); p.appendChild(t); \
+                     p.childNodes.length + ',' + (p.childNodes[0] === a) + ',' + \
+                     (p.childNodes[1] === t)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2,true,true".to_owned()),
+            "childNodes is an identity-keeping snapshot in document order"
+        );
+    }
+
+    #[test]
+    fn should_read_children_filtering_out_text_nodes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('span'); \
+                     var t = document.createTextNode('x'); \
+                     var b = document.createElement('b'); \
+                     p.appendChild(a); p.appendChild(t); p.appendChild(b); \
+                     p.children.length + ',' + (p.children[0] === a) + ',' + \
+                     (p.children[1] === b)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("2,true,true".to_owned()),
+            "children keeps only the element children, in order"
+        );
+    }
+
+    #[test]
+    fn should_read_first_and_last_child_and_null_when_empty() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var empty_first = p.firstChild === null; \
+                     var empty_last = p.lastChild === null; \
+                     var a = document.createElement('span'); \
+                     var b = document.createElement('b'); \
+                     p.appendChild(a); p.appendChild(b); \
+                     empty_first + ',' + empty_last + ',' + (p.firstChild === a) + \
+                     ',' + (p.lastChild === b)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true".to_owned()),
+            "firstChild/lastChild read the ends and null on an empty list"
+        );
+    }
+
+    #[test]
+    fn should_navigate_siblings_and_null_at_the_ends() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('span'); \
+                     var t = document.createTextNode('x'); \
+                     var b = document.createElement('b'); \
+                     p.appendChild(a); p.appendChild(t); p.appendChild(b); \
+                     (a.nextSibling === t) + ',' + (t.nextSibling === b) + ',' + \
+                     (b.nextSibling === null) + ',' + (a.previousSibling === null) + \
+                     ',' + (b.previousSibling === t)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true".to_owned()),
+            "nextSibling/previousSibling walk the parent's kids and null at the ends"
+        );
+    }
+
+    #[test]
+    fn should_read_parent_element_only_for_element_parents() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('span'); \
+                     p.appendChild(a); \
+                     var detached = document.createElement('i'); \
+                     (a.parentElement === p) + ',' + \
+                     (document.body.parentElement === null) + ',' + \
+                     (detached.parentElement === null)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true".to_owned()),
+            "parentElement is the parent only when it is an element (the body's parent is the document; a detached node has none)"
+        );
+    }
+
+    #[test]
+    fn should_report_has_child_nodes_for_empty_and_non_empty_elements() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var empty = p.hasChildNodes(); \
+                     p.appendChild(document.createElement('span')); \
+                     empty + ',' + p.hasChildNodes()"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("false,true".to_owned()),
+            "hasChildNodes reports the kids list's emptiness"
+        );
+    }
+
+    #[test]
+    fn should_expose_null_child_reads_and_false_has_child_nodes_on_text_nodes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var t = document.createTextNode('x'); \
+                     var a = document.createElement('span'); \
+                     p.appendChild(a); p.appendChild(t); \
+                     (t.childNodes === null) + ',' + (t.children === null) + ',' + \
+                     (t.firstChild === null) + ',' + (t.lastChild === null) + ',' + \
+                     (t.hasChildNodes() === false) + ',' + (t.previousSibling === a) + \
+                     ',' + (t.parentElement === p)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true,true,true".to_owned()),
+            "a text node has no children (null reads, false hasChildNodes) but keeps its sibling/parent navigation"
+        );
+    }
+
+    #[test]
+    fn should_return_a_static_snapshot_that_does_not_mutate_the_tree() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElement('div'); \
+                     var a = document.createElement('span'); \
+                     p.appendChild(a); \
+                     var snap = p.childNodes; \
+                     snap.length = 0; \
+                     snap.push(document.createElement('b')); \
+                     var b = document.createElement('b'); \
+                     p.appendChild(b); \
+                     (p.childNodes.length === 2) + ',' + (p.childNodes[1] === b) + ',' + \
+                     (snap.length === 1)"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true".to_owned()),
+            "the read is a snapshot — mutating it never touches the tree, and a later append is observed by a fresh read"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_tampered_children_list_entry() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // The D56 tamper class: a non-object entry in the kids list fails
+        // the traversal reads closed instead of serving a wrong node.
+        let sources = [
+            "var p = document.createElement('div'); \
+             p.__rowser_script_dom.kids[0] = 42; \
+             p.childNodes;",
+            "var p = document.createElement('div'); \
+             var a = document.createElement('span'); \
+             p.appendChild(a); \
+             p.__rowser_script_dom.kids[0] = 42; \
+             p.firstChild;",
+            "var p = document.createElement('div'); \
+             var a = document.createElement('span'); \
+             var t = document.createTextNode('x'); \
+             p.appendChild(a); p.appendChild(t); \
+             p.__rowser_script_dom.kids[1] = 'nope'; \
+             p.children;",
+        ];
+        for source in sources {
+            let error = engine
+                .evaluate(source)
+                .expect_err(&format!("{source} must fail closed"));
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source} expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_borrowed_traversal_receiver() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        // The accessor must exist first (a proper red — otherwise the
+        // absent-descriptor `TypeError` rides, the D103/D104 noted class).
+        assert_eq!(
+            engine
+                .evaluate(
+                    "Object.getOwnPropertyDescriptor(document.body, 'childNodes') !== undefined"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the childNodes accessor is installed on elements"
+        );
+        let error = engine
+            .evaluate(
+                "var get = Object.getOwnPropertyDescriptor(document.body, 'childNodes').get; \
                  get.call({});",
             )
             .expect_err("a borrowed receiver fails closed");
