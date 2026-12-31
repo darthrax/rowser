@@ -5083,6 +5083,80 @@ mod tests {
     }
 
     #[test]
+    fn should_fail_closed_on_the_mixed_self_and_node_append_shapes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var fresh = function () { \
+                       var p = document.createElement('div'); \
+                       var el = document.createElement('i'); \
+                       p.appendChild(el); \
+                       var o = document.createElement('b'); \
+                       return [p, el, o]; \
+                     }; \
+                     var f = 0, ok = true, t; \
+                     t = fresh(); try { t[1].append(t[1], t[2]); } catch (e) { f++; } \
+                     ok = ok && f === 1 && t[0].childNodes.length === 1 && \
+                          t[0].childNodes[0] === t[1] && t[2].parentNode === null; \
+                     t = fresh(); try { t[1].append(t[2], t[1]); } catch (e) { f++; } \
+                     ok = ok && f === 2 && t[0].childNodes.length === 1 && \
+                          t[0].childNodes[0] === t[1]; \
+                     t = fresh(); try { t[1].prepend(t[1], t[2]); } catch (e) { f++; } \
+                     ok = ok && f === 3 && t[0].childNodes.length === 1 && \
+                          t[0].childNodes[0] === t[1]; \
+                     t = fresh(); try { t[1].prepend(t[2], t[1]); } catch (e) { f++; } \
+                     ok = ok && f === 4 && t[0].childNodes.length === 1 && \
+                          t[0].childNodes[0] === t[1]; \
+                     ok + ',' + f"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,4".to_owned()),
+            "the mixed self+node append/prepend shapes fail closed (the \n             leg-120 B1-B4 probe shapes: the browser also throws — DOMException \n             'The new child element contains the parent' — the plain-TypeError \n             taxonomy divergence is the recorded D76 posture; the tree rides \n             unchanged on every throw)"
+        );
+    }
+
+    #[test]
+    fn should_ride_the_realm_shape_on_the_mixed_self_and_node_shapes() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var fresh = function () { \
+                       var p = document.createElement('div'); \
+                       var el = document.createElement('i'); \
+                       p.appendChild(el); \
+                       var o = document.createElement('b'); \
+                       return [p, el, o]; \
+                     }; \
+                     var t; \
+                     t = fresh(); t[1].before(t[1], t[2]); \
+                     var b5 = t[0].childNodes.length === 2 && \
+                       t[0].childNodes[0] === t[2] && t[0].childNodes[1] === t[1]; \
+                     t = fresh(); t[1].after(t[1], t[2]); \
+                     var b6 = t[0].childNodes.length === 2 && \
+                       t[0].childNodes[0] === t[1] && t[0].childNodes[1] === t[2]; \
+                     t = fresh(); t[1].before(t[2], t[1]); \
+                     var b7 = t[0].childNodes.length === 2 && \
+                       t[0].childNodes[0] === t[2] && t[0].childNodes[1] === t[1]; \
+                     t = fresh(); t[1].after(t[2], t[1]); \
+                     var b8 = t[0].childNodes.length === 2 && \
+                       t[0].childNodes[0] === t[1] && t[0].childNodes[1] === t[2]; \
+                     t = fresh(); t[1].replaceWith(t[1], t[2]); \
+                     var b9 = t[0].childNodes.length === 1 && \
+                       t[0].childNodes[0] === t[2] && t[1].parentNode === null; \
+                     t = fresh(); t[1].replaceWith(t[2], t[1]); \
+                     var b10 = t[0].childNodes.length === 1 && \
+                       t[0].childNodes[0] === t[2] && t[1].parentNode === null; \
+                     [b5, b6, b7, b8, b9, b10].join(',')"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("true,true,true,true,true,true".to_owned()),
+            "the mixed self+node before/after/replaceWith shapes ride the \n             realm's filter-self + reference-insert shape (the D109 conservative \n             posture; the leg-120 B5-B10 probe shapes). The browser diverges on \n             B5/B8/B9/B10 (measured: the non-self node lands by argument order — \n             self-first after el, self-last before el, the before/after \n             distinction vanishing — and replaceWith mixed keeps the element in \n             the tree); B6/B7 align. The divergences record against the standing \n             posture (the D127 precedent — recorded, not modeled)."
+        );
+    }
+
+    #[test]
     fn should_fail_closed_when_the_family_receives_the_document() {
         let mut engine = JsEngine::new().expect("the engine builds");
         assert_eq!(

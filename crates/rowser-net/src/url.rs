@@ -928,6 +928,10 @@ mod userinfo_tests {
     fn should_serialize_userinfo_with_the_colon_only_when_the_password_is_present() {
         // The A/P/Q probe shapes: the colon rides only when the password
         // is non-empty (`user:@` serializes `user@`; `:pass` keeps it).
+        // The leg-120 U6 shape settles the empty-user + non-empty-password
+        // serialization: the browser keeps the colon (`:pass%3Aextra@`)
+        // — the realm's colon-only-with-password rule aligns (the D123
+        // `:@`-with-content flag closes).
         assert_eq!(
             parse("https://user:pass@example.com").to_string(),
             "https://user:pass@example.com/"
@@ -940,6 +944,28 @@ mod userinfo_tests {
             parse("https://:pass@example.com").to_string(),
             "https://:pass@example.com/"
         );
+        assert_eq!(
+            parse("https://:pass:extra@example.com").to_string(),
+            "https://:pass%3Aextra@example.com/"
+        );
+    }
+
+    #[test]
+    fn should_percent_encode_del_and_c1_userinfo_as_utf8() {
+        // The leg-120 D1–D4 probe shapes settle the DEL (U+007F) userinfo
+        // shape: the browser encodes DEL as `%7F` (uppercase hex) and the
+        // C1 0x80 as `%C2%80` (the UTF-8 encoding) — the realm's >0x7E
+        // UTF-8 rule aligns (the D123 DEL flag closes; the >0x7E gate
+        // covers every character above U+007E, DEL included).
+        let u = parse("https://us\u{7F}er@example.com/");
+        assert_eq!(u.username, "us%7Fer");
+        assert_eq!(u.to_string(), "https://us%7Fer@example.com/");
+        let u = parse("https://user:pa\u{7F}ss@example.com/");
+        assert_eq!(u.password, "pa%7Fss");
+        let u = parse("https://\u{7F}@example.com/");
+        assert_eq!(u.username, "%7F");
+        let u = parse("https://us\u{80}er@example.com/");
+        assert_eq!(u.username, "us%C2%80er");
     }
 
     #[test]
