@@ -56,7 +56,9 @@
 //! targets" item closes, D114), then registration dedup (the DOM "add"
 //! rule — an identical (event type, callback identity, capture)
 //! registration is not re-added; the D57/D61 recorded deduplication item
-//! closes, D116). The engine type never leaks past this
+//! closes, D116), then the `queueMicrotask` global (the callback rides
+//! the same microtask FIFO as the promise jobs — the D56 recorded
+//! item closes, D117). The engine type never leaks past this
 //! crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).

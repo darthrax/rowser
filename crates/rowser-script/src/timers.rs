@@ -12,12 +12,16 @@
 //! drain between callbacks (the event-loop order). A repeating timer
 //! (`setInterval`, leg 84/D92) re-arms its deadline (deadline + interval)
 //! instead of being consumed, so the same tick drives the repetition with
-//! no shell change. Every failure stays fail-closed on the
+//! no shell change. The `queueMicrotask` global (leg 109, D117) enqueues
+//! its callback onto the same microtask FIFO the promise jobs ride — the
+//! probe-measured browser interleave shape — with no new drain point. Every
+//! failure stays fail-closed on the
 //! [`ScriptError`](crate::ScriptError) taxonomy — nothing panics, and no
 //! vendored-engine type crosses this crate's API.
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    job::{Job, PromiseJob},
     object::ObjectInitializer,
     property::{Attribute, PropertyKey},
 };
@@ -79,6 +83,13 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
             JsString::from("clearInterval"),
             2,
             NativeFunction::from_fn_ptr(clear_timeout_shim),
+        )
+        .map_err(|error| ScriptError::Engine(error.to_string()))?;
+    context
+        .register_global_builtin_callable(
+            JsString::from("queueMicrotask"),
+            1,
+            NativeFunction::from_fn_ptr(queue_microtask_shim),
         )
         .map_err(|error| ScriptError::Engine(error.to_string()))?;
     Ok(())
@@ -404,6 +415,55 @@ fn set_interval_shim(
         context,
     )?;
     Ok(JsValue::from(id))
+}
+
+/// The `queueMicrotask(callback)` global (leg 109, D117): enqueues
+/// `callback` onto the realm's microtask queue — the same FIFO queue the
+/// promise jobs ride (the probe-measured browser interleave shape: the two
+/// job kinds drain in enqueue order). The callback runs at the next
+/// microtask checkpoint with `this` = undefined (the probe-measured browser
+/// shape — a sloppy callback coerces to the global object, a strict one
+/// reads undefined) and no arguments. A throwing callback is absorbed and
+/// the drain continues (the browser's report-and-continue shape; the realm
+/// carries no error-report surface — the same divergence promise
+/// rejections already carry). Fail-closed: a non-callable callback is a
+/// native `TypeError` (the D56 callable-only posture — the browser string
+/// form is a recorded refinement).
+fn queue_microtask_shim(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let callback = args.get_or_undefined(0).clone();
+    if !callback.is_callable() {
+        return Err(JsError::from_native(
+            JsNativeError::typ().with_message("queueMicrotask expects a callable callback"),
+        ));
+    }
+    // The job rides the promise-job FIFO (`Job::PromiseJob`) so the
+    // callback interleaves with the promise reactions in enqueue order
+    // (the probe-measured browser shape) — a separate generic-job queue
+    // would batch apart from the promise jobs and diverge.
+    let realm = context.realm().clone();
+    context.enqueue_job(Job::PromiseJob(PromiseJob::with_realm(
+        move |job_context: &mut Context| {
+            let callable = callback.as_callable().ok_or_else(|| {
+                JsError::from_native(
+                    JsNativeError::typ()
+                        .with_message("a queued microtask callback is no longer callable"),
+                )
+            })?;
+            // The probe-measured browser shape: the callback rides
+            // `this` = undefined and no arguments. A throw is absorbed —
+            // the browser reports-and-continues the drain, and the realm
+            // carries no error-report surface (the same divergence
+            // promise rejections already carry).
+            let _ = callable.call(&JsValue::undefined(), &[], job_context);
+            Ok(JsValue::undefined())
+        },
+        realm,
+    )));
+    Ok(JsValue::undefined())
 }
 
 /// The `clearTimeout(id)`/`clearInterval(id)` global (D56): removes the
@@ -974,6 +1034,204 @@ mod tests {
             engine.next_timer_deadline().expect("the scan resolves"),
             Some(20),
             "the re-armed deadline reports (the loop wakes for the next interval)"
+        );
+    }
+
+    // --- The microtask queue global (leg 109, D117) ----------------------------
+    //
+    // `queueMicrotask(callback)` enqueues the callback onto the realm's
+    // microtask queue — the same FIFO queue the promise jobs ride (the
+    // probe-measured browser interleave shape). The checkpoint drains it
+    // (the D56/D73/D115 postures); no new drain point rides.
+
+    #[test]
+    fn should_run_a_queued_microtask_at_the_job_checkpoint() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate("var ran = 0; queueMicrotask(function () { ran = 1; });")
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.evaluate("ran").expect("valid source"),
+            ScriptValue::Number(0.0),
+            "the callback is pending before the checkpoint"
+        );
+        engine.run_jobs().expect("the checkpoint drains");
+        assert_eq!(
+            engine.evaluate("ran").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the queued callback ran at the checkpoint"
+        );
+    }
+
+    #[test]
+    fn should_interleave_queue_microtask_and_promise_jobs_in_fifo_order() {
+        // The probe-measured browser shape (the B shape): one FIFO queue —
+        // `queueMicrotask` and promise jobs interleave in enqueue order.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var order = []; \
+                 queueMicrotask(function () { order.push('q1'); }); \
+                 Promise.resolve().then(function () { order.push('p1'); }); \
+                 queueMicrotask(function () { order.push('q2'); }); \
+                 Promise.resolve().then(function () { order.push('p2'); });",
+            )
+            .expect("valid source evaluates");
+        engine.run_jobs().expect("the checkpoint drains");
+        assert_eq!(
+            engine.evaluate("order.join(',')").expect("valid source"),
+            ScriptValue::String("q1,p1,q2,p2".to_owned()),
+            "the two job kinds interleave in FIFO enqueue order (the probe-measured browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_run_a_microtask_queued_inside_a_timer_callback_before_the_next_timer() {
+        // The probe-measured browser shape (the C shape): the checkpoint
+        // drains between timer callbacks (the D56 event-loop order).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var order = []; \
+                 setTimeout(function () { \
+                     queueMicrotask(function () { order.push('qm'); }); \
+                     order.push('t1'); \
+                 }, 0); \
+                 setTimeout(function () { order.push('t2'); }, 0);",
+            )
+            .expect("valid source evaluates");
+        assert_eq!(
+            engine.run_due_timers().expect("both timers are due"),
+            2,
+            "both timers fire"
+        );
+        assert_eq!(
+            engine.evaluate("order.join(',')").expect("valid source"),
+            ScriptValue::String("t1,qm,t2".to_owned()),
+            "the microtask queued inside the first callback drains before the second timer (the probe-measured C shape)"
+        );
+    }
+
+    #[test]
+    fn should_drain_a_reentrantly_queued_microtask_in_the_same_checkpoint() {
+        // The probe-measured browser shape (the D shape): the queue
+        // drains to exhaustion — a job queued during the drain runs in
+        // the same pass.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var order = []; \
+                 queueMicrotask(function () { \
+                     order.push('outer'); \
+                     queueMicrotask(function () { order.push('inner'); }); \
+                 });",
+            )
+            .expect("valid source evaluates");
+        engine.run_jobs().expect("the checkpoint drains");
+        assert_eq!(
+            engine.evaluate("order.join(',')").expect("valid source"),
+            ScriptValue::String("outer,inner".to_owned()),
+            "the reentrantly queued job runs in the same drain (the queue empties)"
+        );
+    }
+
+    #[test]
+    fn should_invoke_the_queued_callback_with_undefined_this() {
+        // The probe-measured browser shape (the E shape): the callback
+        // rides `this` = undefined — a strict callback reads undefined,
+        // a sloppy one coerces to the global object.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var strict_this; var sloppy_this; \
+                 queueMicrotask(function () { 'use strict'; strict_this = String(this); }); \
+                 queueMicrotask(function () { sloppy_this = (this === globalThis); });",
+            )
+            .expect("valid source evaluates");
+        engine.run_jobs().expect("the checkpoint drains");
+        assert_eq!(
+            engine.evaluate("strict_this").expect("valid source"),
+            ScriptValue::String("undefined".to_owned()),
+            "the strict callback reads undefined (the probe-measured browser shape)"
+        );
+        assert_eq!(
+            engine.evaluate("sloppy_this").expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the sloppy callback coerces to the global object"
+        );
+    }
+
+    #[test]
+    fn should_continue_the_drain_when_a_queued_microtask_throws() {
+        // The probe-measured browser shape: a throwing microtask is
+        // reported and the queue continues (the realm carries no
+        // error-report surface — the same divergence promise rejections
+        // already carry).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "var after = 0; \
+                 queueMicrotask(function () { throw new Error('boom'); }); \
+                 queueMicrotask(function () { after = 1; });",
+            )
+            .expect("valid source evaluates");
+        engine
+            .run_jobs()
+            .expect("the drain continues past the throwing job");
+        assert_eq!(
+            engine.evaluate("after").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the job after the throwing one still runs"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_with_a_runtime_error_when_the_microtask_callback_is_not_callable() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        for source in [
+            "queueMicrotask(42);",
+            "queueMicrotask('code');",
+            "queueMicrotask();",
+        ] {
+            let error = engine
+                .evaluate(source)
+                .expect_err("a non-callable callback fails closed");
+            assert!(
+                matches!(error, ScriptError::Runtime(_)),
+                "{source}: expected a runtime error, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_reject_constructing_queue_microtask_with_new() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("new queueMicrotask(function () {});")
+            .expect_err("the global is not a constructor");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_report_the_surface_shape_and_return_undefined() {
+        // The probe-measured browser shapes (the A + H shapes).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("typeof queueMicrotask + ':' + queueMicrotask.length")
+                .expect("valid source evaluates"),
+            ScriptValue::String("function:1".to_owned()),
+            "the global is a length-1 function (the probe-measured browser shape)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("queueMicrotask(function () {})")
+                .expect("valid source evaluates"),
+            ScriptValue::Undefined,
+            "the call returns undefined (the probe-measured browser shape)"
         );
     }
 
