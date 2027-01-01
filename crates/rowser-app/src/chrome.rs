@@ -16,13 +16,15 @@
 //! ride the geometry seam ([`BAND_HEIGHT_PX`], [`band_rect`],
 //! [`page_region_height`], [`paint_band`]): the nav controls (D157),
 //! the omnibox (D158), the suggestion panel (D159), the theme
-//! colors (D161 — [`Theme`] + the themed band/arrow paints), and the
-//! tab strip (D162 — features.md C1's core: the tabs + the new-tab
+//! colors (D161 — [`Theme`] + the themed band/arrow paints), the tab
+//! strip (D162 — features.md C1's core: the tabs + the new-tab
 //! button ride the band's right edge; the omnibox shrinks to the
-//! strip's left edge). The production window wires the constant; the
-//! test helpers ride a zero band (the injection-seam shape — the
-//! existing pins keep their geometry; the band pins ride the constant
-//! explicitly).
+//! strip's left edge), and the context menu (D164 — features.md
+//! C12's v0 shape: the right button's menu rides over the page
+//! region; the panel clamps inside the surface below the band). The
+//! production window wires the constant; the test helpers ride a zero
+//! band (the injection-seam shape — the existing pins keep their
+//! geometry; the band pins ride the constant explicitly).
 
 use rowser_render::{Color, Framebuffer, Rect};
 
@@ -817,6 +819,181 @@ pub(crate) fn paint_tab_strip(
             omnibox_text_color(),
             scale,
             (button.x + button.width as i32).max(0) as u32,
+        );
+    }
+}
+
+// --- The context menu (leg 156, D164) ------------------------------------------
+//
+// The band's last consumer (features.md C12's v0 shape): the right
+// button's menu rides over the page region. The panel clamps inside the
+// surface below the band (the menu never leaves the window and never
+// covers the band — the page region too short anchors the panel at the
+// band's bottom edge and the overflow clips — the D156 posture
+// extends); the rows tile the panel exactly (the hit + the draw share
+// the rects — the D159 row seam shape); the labels ride the band's
+// pixel-art glyph surface (the D158 ride). This module stays pure
+// geometry + paint; the window layer owns the item vocabulary (the hit
+// target + the session stack) + the action dispatch.
+
+/// The context menu row's height in px (the D164 design value — the
+/// D159 suggestion row's sibling: the scale-2 glyph (10 px) + the 3 px
+/// top/bottom padding).
+pub(crate) const CONTEXT_MENU_ROW_HEIGHT: u32 = 16;
+/// The context menu panel's width in px (the D164 design value — the
+/// longest v0 label ("Open Link In New Tab", 20 chars × the 8 px
+/// scale-2 advance = 160 px) + the 2 × 4 px insets + the slack).
+pub(crate) const CONTEXT_MENU_WIDTH: u32 = 176;
+/// The context menu label's horizontal inset in px (the D164 design
+/// value — the [`OMNIBOX_PAD_X`] sibling).
+pub(crate) const CONTEXT_MENU_PAD_X: u32 = 4;
+/// The context menu label's text scale (the D164 design value — the
+/// [`OMNIBOX_TEXT_SCALE`] sibling).
+pub(crate) const CONTEXT_MENU_TEXT_SCALE: u32 = 2;
+
+/// One context menu item's action (leg 156, D164): the vocabulary's
+/// dispatch token — the window layer matches it onto the established
+/// surfaces (the D157 session body + the D163 background open + the
+/// D152 download declaration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContextMenuAction {
+    /// The back session move (the D157 body — delta -1).
+    Back,
+    /// The reload of the current entry (the D157 body — delta 0: no
+    /// cursor move, no visit record).
+    Reload,
+    /// Opens the link's URL in a new background tab (the D163 shape).
+    OpenLinkInNewTab(String),
+    /// Downloads the link's URL under the suggested name (the D152
+    /// declaration shape — (href, suggested)).
+    SaveLink(String, String),
+}
+
+/// One context menu row (leg 156, D164): the label + the action token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContextMenuItem {
+    /// The row's label (the band glyph vocabulary — printable ASCII).
+    pub label: String,
+    /// The row's dispatch token.
+    pub action: ContextMenuAction,
+}
+
+/// The open context menu (leg 156, D164): the rows + the panel rect
+/// (window coordinates, clamped at the open — the window layer owns the
+/// dismissal; the rect rides the surface's geometry at the open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContextMenu {
+    /// The rows, top to bottom (the vocabulary's order).
+    pub items: Vec<ContextMenuItem>,
+    /// The panel's rect (the rows tile it exactly).
+    pub rect: Rect,
+}
+
+/// The unselected context menu row's fill color (the D164 design value —
+/// white; the [`suggestion_row_color`] sibling).
+#[must_use]
+pub(crate) fn context_menu_row_color() -> Color {
+    Color::new(255, 255, 255, 255)
+}
+
+/// The context menu panel's rect for `rows` rows anchored at the cursor
+/// (leg 156, D164): the panel clamps inside the surface (the menu never
+/// leaves the window) and never covers the band (the anchor floor rides
+/// the band's bottom edge; a page region shorter than the panel anchors
+/// the panel at the band edge and the overflow clips — the [`Rect`]'s
+/// paint clips). `None` on zero rows or a surface narrower than the
+/// panel (the degenerate guards — the D48 class extends).
+#[must_use]
+pub(crate) fn context_menu_rect(
+    anchor_x: f64,
+    anchor_y: f64,
+    surface_width: u32,
+    surface_height: u32,
+    band: u32,
+    rows: usize,
+) -> Option<Rect> {
+    if rows == 0 {
+        return None;
+    }
+    let width = CONTEXT_MENU_WIDTH;
+    if surface_width < width {
+        return None;
+    }
+    let rows_u32 = u32::try_from(rows).ok()?;
+    let height = rows_u32.checked_mul(CONTEXT_MENU_ROW_HEIGHT)?;
+    // The x clamp: the panel shifts inside the surface's right edge.
+    let x = anchor_x.min((surface_width - width) as f64).max(0.0) as i32;
+    // The y clamp: the anchor floor is the band's bottom edge (the menu
+    // never covers the band); the top clamp keeps the panel inside the
+    // surface when it fits; a short page region anchors at the floor
+    // (the overflow clips).
+    let band_floor = band as i32;
+    let top = (surface_height as i32) - height as i32;
+    let y = anchor_y
+        .min(top.max(band_floor) as f64)
+        .max(band_floor as f64) as i32;
+    Some(Rect::new(x, y, width, height))
+}
+
+/// One context menu row's rect over the panel: the rows tile the panel
+/// exactly (the hit + the draw share the shape — the [`Rect`] shape
+/// rides the panel's rect, not the menu: the window layer passes the
+/// stored rect).
+fn context_menu_row_rect(rect: &Rect, index: usize) -> Rect {
+    let y = rect.y + index as i32 * CONTEXT_MENU_ROW_HEIGHT as i32;
+    Rect::new(rect.x, y, rect.width, CONTEXT_MENU_ROW_HEIGHT)
+}
+
+/// Resolves a window point inside the context menu panel onto a row
+/// index (leg 156, D164): `None` outside the panel. The rows tile the
+/// panel exactly — the half-open shape + the fractional-dust fail-closed
+/// posture ride the [`suggestion_target_at`] sibling.
+#[must_use]
+pub(crate) fn context_menu_target_at(rect: &Rect, win_x: f64, win_y: f64) -> Option<usize> {
+    if win_x < rect.x as f64
+        || win_x >= (rect.x + rect.width as i32) as f64
+        || win_y < rect.y as f64
+        || win_y >= (rect.y + rect.height as i32) as f64
+    {
+        return None;
+    }
+    let rows = (rect.height / CONTEXT_MENU_ROW_HEIGHT).max(1) as usize;
+    // The rows tile the panel exactly — the index stays inside; the min
+    // keeps the fractional-dust shape fail-closed (the D130 class).
+    let index = ((win_y - rect.y as f64) / CONTEXT_MENU_ROW_HEIGHT as f64) as usize;
+    Some(index.min(rows - 1))
+}
+
+/// Paints the open context menu over the presented framebuffer (leg
+/// 156, D164): the rows tile the panel under the white fill, the labels
+/// ride the band's pixel-art glyph surface (the D158 ride) clipped to
+/// the row's inner width. An empty menu is a no-op (the injection-seam
+/// posture extends — the panel rect never rides zero rows).
+pub(crate) fn paint_context_menu(fb: &mut Framebuffer, menu: &ContextMenu) {
+    if menu.items.is_empty() {
+        return;
+    }
+    let scale = CONTEXT_MENU_TEXT_SCALE;
+    let text_height = crate::band_font::GLYPH_HEIGHT * scale;
+    let text_y_offset = CONTEXT_MENU_ROW_HEIGHT.saturating_sub(text_height) / 2;
+    for (index, item) in menu.items.iter().enumerate() {
+        let row = context_menu_row_rect(&menu.rect, index);
+        fb.fill_rect(row, context_menu_row_color());
+        let text_x = (row.x + CONTEXT_MENU_PAD_X as i32).max(row.x) as u32;
+        let clip_right =
+            (row.x + row.width as i32 - CONTEXT_MENU_PAD_X as i32).max(text_x as i32) as u32;
+        if clip_right <= text_x {
+            continue;
+        }
+        let text_y = (row.y + text_y_offset as i32) as u32;
+        crate::band_font::blit_text(
+            fb,
+            text_x,
+            text_y,
+            &item.label,
+            omnibox_text_color(),
+            scale,
+            clip_right,
         );
     }
 }
@@ -1728,6 +1905,201 @@ mod tests {
             zero.pixel(300, 2),
             Some(Color::TRANSPARENT),
             "an empty label list paints no strip"
+        );
+    }
+
+    // --- The context menu (leg 156, D164) ------------------------------------
+    //
+    // The band's last consumer (features.md C12's v0 shape): the right
+    // button's menu rides over the page region — the panel clamps inside
+    // the surface below the band, the rows tile the panel exactly (the
+    // hit + the draw share the rects — the D159 row seam shape), and the
+    // labels ride the band's pixel-art glyph surface (the D158 ride).
+    // This module stays pure geometry + paint; the window layer owns the
+    // item vocabulary + the action dispatch.
+
+    #[test]
+    fn should_carry_the_recorded_context_menu_geometry() {
+        // The D164 design values: the 16 px row (the D159 sibling), the
+        // 176 px panel width (the longest v0 label + the insets), the
+        // 4 px text inset (the omnibox sibling), the scale-2 text (the
+        // omnibox sibling).
+        assert_eq!(
+            CONTEXT_MENU_ROW_HEIGHT, 16,
+            "the row height is the design value"
+        );
+        assert_eq!(
+            CONTEXT_MENU_WIDTH, 176,
+            "the panel width is the design value"
+        );
+        assert_eq!(CONTEXT_MENU_PAD_X, 4, "the text inset is the design value");
+        assert_eq!(
+            CONTEXT_MENU_TEXT_SCALE, 2,
+            "the text scale is the design value"
+        );
+    }
+
+    #[test]
+    fn should_clamp_the_context_menu_panel_inside_the_surface() {
+        // The panel shifts inside near the right/bottom edges (the
+        // browser shape — the menu never leaves the window); an inside
+        // anchor rides as-is.
+        assert_eq!(
+            context_menu_rect(600.0, 340.0, 640, 360, 0, 2),
+            Some(Rect::new(464, 328, 176, 32)),
+            "the panel clamps inside the surface"
+        );
+        assert_eq!(
+            context_menu_rect(50.0, 50.0, 640, 360, 0, 2),
+            Some(Rect::new(50, 50, 176, 32)),
+            "an inside anchor rides as-is"
+        );
+    }
+
+    #[test]
+    fn should_anchor_the_panel_at_the_band_when_the_page_region_is_short() {
+        // The panel never covers the band: when the page region is
+        // shorter than the panel, the panel anchors at the band's
+        // bottom edge and overflows (the fill_rect clip — the D156
+        // posture extends).
+        assert_eq!(
+            context_menu_rect(10.0, 40.0, 640, 50, 28, 2),
+            Some(Rect::new(10, 28, 176, 32)),
+            "the band floor rides"
+        );
+    }
+
+    #[test]
+    fn should_resolve_none_on_a_too_narrow_surface_or_zero_rows() {
+        // The degenerate guards (the D48 class): a surface narrower
+        // than the panel carries no rect; zero rows carry no panel.
+        assert_eq!(
+            context_menu_rect(0.0, 0.0, 100, 360, 0, 2),
+            None,
+            "a too-narrow surface carries no rect"
+        );
+        assert_eq!(
+            context_menu_rect(0.0, 0.0, 640, 360, 0, 0),
+            None,
+            "zero rows carry no panel"
+        );
+    }
+
+    #[test]
+    fn should_resolve_the_context_menu_row_half_open() {
+        // The rows tile the panel exactly (the D159 row-seam shape —
+        // the fractional dust fails closed; the edges are half-open).
+        let rect = Rect::new(100, 50, 176, 32);
+        assert_eq!(
+            context_menu_target_at(&rect, 100.0, 50.0),
+            Some(0),
+            "the top-left corner rides row 0"
+        );
+        assert_eq!(
+            context_menu_target_at(&rect, 150.0, 65.0),
+            Some(0),
+            "the row 0 interior"
+        );
+        assert_eq!(
+            context_menu_target_at(&rect, 150.0, 66.0),
+            Some(1),
+            "row 1 starts at the row 0 end"
+        );
+        assert_eq!(
+            context_menu_target_at(&rect, 150.0, 82.0),
+            None,
+            "the bottom edge is half-open"
+        );
+        assert_eq!(
+            context_menu_target_at(&rect, 276.0, 60.0),
+            None,
+            "the right edge is half-open"
+        );
+        assert_eq!(
+            context_menu_target_at(&rect, 150.0, 49.0),
+            None,
+            "above the panel rides no row"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_context_menu_rows() {
+        // The row fills ride the panel, the labels the band glyph
+        // surface (the D158 ride), and the outside the panel keeps the
+        // background.
+        let mut fb = Framebuffer::new(640, 360);
+        let background = Color::new(10, 20, 30, 255);
+        fb.clear(background);
+        let menu = ContextMenu {
+            items: vec![
+                ContextMenuItem {
+                    label: "Back".to_owned(),
+                    action: ContextMenuAction::Back,
+                },
+                ContextMenuItem {
+                    label: "Reload".to_owned(),
+                    action: ContextMenuAction::Reload,
+                },
+            ],
+            rect: Rect::new(100, 50, 176, 32),
+        };
+        paint_context_menu(&mut fb, &menu);
+        // Row 0's fill (y 50..66): left of the text inset.
+        assert_eq!(
+            fb.pixel(101, 55),
+            Some(context_menu_row_color()),
+            "row 0 fills"
+        );
+        // Row 1's fill (y 66..82).
+        assert_eq!(
+            fb.pixel(101, 70),
+            Some(context_menu_row_color()),
+            "row 1 fills"
+        );
+        // Outside the panel: left + right + above keep the background.
+        assert_eq!(
+            fb.pixel(50, 55),
+            Some(background),
+            "left of the panel keeps the background"
+        );
+        assert_eq!(
+            fb.pixel(300, 55),
+            Some(background),
+            "past the panel's right edge keeps the background"
+        );
+        assert_eq!(
+            fb.pixel(150, 40),
+            Some(background),
+            "above the panel keeps the background"
+        );
+        // The label carries ink: the text region differs from the fill.
+        let mut inked = false;
+        for y in 53..63 {
+            for x in 104..160 {
+                if fb.pixel(x, y) != Some(context_menu_row_color()) {
+                    inked = true;
+                }
+            }
+        }
+        assert!(inked, "the label rides the row");
+    }
+
+    #[test]
+    fn should_paint_nothing_without_items() {
+        // The empty menu paints nothing (the no-op shape — the
+        // injection-seam posture extends).
+        let mut fb = Framebuffer::new(640, 360);
+        let background = Color::new(10, 20, 30, 255);
+        fb.clear(background);
+        let menu = ContextMenu {
+            items: Vec::new(),
+            rect: Rect::new(100, 50, 176, 0),
+        };
+        paint_context_menu(&mut fb, &menu);
+        assert_eq!(
+            fb.pixel(150, 55),
+            Some(background),
+            "an empty menu paints no rows"
         );
     }
 }

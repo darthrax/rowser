@@ -9,10 +9,12 @@
 //! GPU exists.
 //!
 //! The window carries the chrome band (leg 148, D156): the top
-//! [`crate::chrome::BAND_HEIGHT_PX`] rows are the window chrome — the band
-//! v0 is draw-only (the first consumer rides the next leg) — and the page
-//! viewport is the surface minus the band; a click inside the band is
-//! chrome (no document action — the [`crate::hit::window_to_document`]
+//! [`crate::chrome::BAND_HEIGHT_PX`] rows are the window chrome — the
+//! band's consumers ride the draw + hit + action pattern (the nav
+//! controls D157, the omnibox D158, the suggestion panel D159, the
+//! theme D161, the tab strip D162, the context menu D164) — and the
+//! page viewport is the surface minus the band; a click inside the band
+//! is chrome (no document action — the [`crate::hit::window_to_document`]
 //! mapping returns `None` there). The headless paths (the screenshot and
 //! real-content entries, the WPT runner) never ride the band — the
 //! byte-compared gate references stay identical.
@@ -54,7 +56,13 @@
 //! anchor carrying the `download` attribute downloads instead of
 //! navigating (leg 144 — the download transfer v0): the shell's download
 //! manager writes the raw body under the safe filename in the profile
-//! downloads directory and records the D142 row.
+//! downloads directory and records the D142 row. A right-click opens (or
+//! replaces) the context menu at the cursor (leg 156, D164 — features.md
+//! C12's v0 shape): the item vocabulary rides the hit target's anchor
+//! identity (the D163 background open + the D152 download declaration)
+//! and the active tab's session stack (the D157 back/reload shapes);
+//! every click/Escape/scroll/resize dismisses the menu (the D159
+//! panel-intercept posture extends).
 //!
 //! Event loop (leg 66, D74 + leg 67, D75 + leg 71, D79): the windowed
 //! app drives the realm's event loop. Each pass through
@@ -464,6 +472,14 @@ struct WindowApp {
     /// selection or submits the buffer with none). Resets on every
     /// recompute + the focus drop.
     omnibox_selected: Option<usize>,
+    /// The open context menu (leg 156, D164 — features.md C12's v0
+    /// shape): the right button's menu over the page region — the item
+    /// vocabulary (the hit target's link items + the session stack's
+    /// page items) + the panel rect (clamped at the open). `None` while
+    /// no menu is open; every click/Escape/scroll/resize/tab mutation
+    /// dismisses it (the recorded shape — the D159 panel-intercept
+    /// posture extends).
+    context_menu: Option<chrome::ContextMenu>,
     /// The page to present: the real content raster at the current scroll
     /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
     /// semantics).
@@ -490,8 +506,15 @@ impl WindowApp {
     /// Applies one scroll input: on a change, re-rasterizes the built page
     /// at the new offset and re-uploads (D37). No-op without a built page.
     fn apply_scroll(&mut self, input: ScrollInput) {
+        // An open context menu dismisses on scroll (leg 156, D164 — the
+        // browser shape: the menu anchors the window point; the page
+        // scrolls beneath it). The scroll rides the dismissal (the
+        // user's intent on the page survives).
+        let dismissed = self.context_menu.take().is_some();
         if self.scroll.apply(input) {
             self.present();
+        } else if dismissed {
+            self.repaint();
         }
     }
 
@@ -1339,6 +1362,13 @@ impl WindowApp {
                 self.tabs.len(),
             );
         }
+        // The context menu (leg 156, D164 — features.md C12's v0 shape):
+        // the open menu paints last — over the suggestion panel + the
+        // page (the browser shape — the menu rides over the content).
+        // The closed shape is a no-op.
+        if let Some(menu) = self.context_menu.as_ref() {
+            chrome::paint_context_menu(&mut self.framebuffer, menu);
+        }
     }
 
     /// The strip's labels (leg 154, D162): one per tab, left-to-right.
@@ -1434,6 +1464,10 @@ impl WindowApp {
     /// a failure signals an internal inconsistency, D35): keep the last
     /// frame.
     fn apply_resize(&mut self, width: u32, height: u32) {
+        // An open context menu dismisses on resize (leg 156, D164 — the
+        // panel rect anchors the old surface; the resize re-renders
+        // anyway).
+        self.context_menu = None;
         self.surface = (width, height);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.resize_surface(width, height);
@@ -1542,6 +1576,13 @@ impl WindowApp {
     /// tree through [`hit::run_at`], so the placeholder (no page) and plain
     /// text never capture.
     fn apply_key(&mut self, key: &Key) {
+        // The open context menu rides Escape as dismiss (leg 156,
+        // D164 — the menu's only keyboard vocabulary in v0; the row
+        // navigation rides a refinement).
+        if self.context_menu.is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
+            self.dismiss_context_menu();
+            return;
+        }
         // The omnibox captures the keyboard while focused (leg 150,
         // D158 — features.md C2's input slice): the page's key vocabulary
         // (form editing, scrolling, the bookmark key) never rides while
@@ -2891,6 +2932,33 @@ impl WindowApp {
         let Some(cursor) = self.cursor else {
             return;
         };
+        // The open context menu intercepts the clicks (leg 156, D164 —
+        // the D159 suggestion-panel shape): a click on a row rides the
+        // row's action (the menu dismisses with it); a click outside the
+        // menu dismisses it (the click is consumed — the page never
+        // rides through an open menu); a band click dismisses the menu
+        // and rides the band action (the browser shape — the tab bar
+        // stays live).
+        if self.context_menu.is_some() {
+            if self.band_height > 0 && cursor.y < self.band_height as f64 {
+                // The band click: dismiss + fall through to the band
+                // branch below (the click rides the band action).
+                self.context_menu = None;
+            } else {
+                let action = self.context_menu.as_ref().and_then(|menu| {
+                    chrome::context_menu_target_at(&menu.rect, cursor.x, cursor.y)
+                        .and_then(|index| menu.items.get(index).map(|item| item.action.clone()))
+                });
+                self.context_menu = None;
+                match action {
+                    Some(action) => self.apply_context_menu_action(action),
+                    // The miss dismisses; the click is consumed (the
+                    // page never rides — the D159 panel posture extends).
+                    None => self.repaint(),
+                }
+                return;
+            }
+        }
         // D157/D158/D162: the band's consumers — the nav controls + the
         // omnibox + the tab strip. A click inside the band resolves onto
         // a nav button (back/forward — the session cursor moves + the
@@ -3103,6 +3171,13 @@ impl WindowApp {
         let Some(cursor) = self.cursor else {
             return;
         };
+        // An open context menu intercepts the middle button (leg 156,
+        // D164 — any click dismisses; the background open never rides
+        // through an open menu).
+        if self.context_menu.is_some() {
+            self.dismiss_context_menu();
+            return;
+        }
         // The band is inert chrome for the middle button (the recorded
         // v0 posture — the band consumers ride the left button).
         if self.band_height > 0 && cursor.y < self.band_height as f64 {
@@ -3166,6 +3241,147 @@ impl WindowApp {
             Some(suggested) => self.download_link(&href, suggested),
             None => self.open_link_in_new_tab(&href),
         }
+    }
+
+    /// Handles a right-button press (leg 156, D164 — features.md C12's
+    /// context menu): opens (or replaces) the context menu at the
+    /// cursor — the item vocabulary rides the hit target (the link items
+    /// from the hit run's anchor identity — the D68/D144 extraction
+    /// shape; the page items from the active tab's session stack — the
+    /// D162 per-tab shape) and the panel clamps inside the surface below
+    /// the band (the [`chrome::context_menu_rect`] shape).
+    ///
+    /// The band is inert chrome for the right button (the recorded v0
+    /// posture — the band consumers ride the left button); the open
+    /// drops the omnibox focus + the suggestion panel (the browser shape
+    /// — a click away from the address bar drops the input, the
+    /// D158/D159 sibling). An empty vocabulary opens no menu (and
+    /// dismisses an open one — the right button replaces the menu); a
+    /// no-op without a known cursor position (the [`Self::apply_click`]
+    /// sibling guards).
+    fn apply_right_click(&mut self) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        // The band is inert chrome for the right button (the recorded
+        // v0 posture — the band consumers ride the left button).
+        if self.band_height > 0 && cursor.y < self.band_height as f64 {
+            return;
+        }
+        // The open drops the omnibox focus + the suggestion panel (the
+        // browser shape — the D158/D159 sibling).
+        self.unfocus_omnibox();
+        let items = self.context_menu_items();
+        let rect = if items.is_empty() {
+            None
+        } else {
+            chrome::context_menu_rect(
+                cursor.x,
+                cursor.y,
+                self.surface.0,
+                self.surface.1,
+                self.band_height,
+                items.len(),
+            )
+        };
+        let Some(rect) = rect else {
+            // An empty vocabulary (or a degenerate surface — the D48
+            // class) opens no menu; an open menu dismisses with it (the
+            // right button replaces the menu).
+            if self.context_menu.take().is_some() {
+                self.repaint();
+            }
+            return;
+        };
+        self.context_menu = Some(chrome::ContextMenu { items, rect });
+        self.repaint();
+    }
+
+    /// Builds the context menu's item vocabulary at the cursor (leg
+    /// 156, D164): the link items ride the hit run's anchor identity
+    /// (the D68 href + the D144 `download` extraction — an anchor
+    /// without an href is not a link target — the D39 posture), then the
+    /// page items ride the active tab's session stack (the D162 per-tab
+    /// shape): Back at index > 0, Reload at a non-empty stack (the
+    /// menu carries actionable items only — the recorded v0 posture).
+    /// An empty list opens no menu.
+    fn context_menu_items(&self) -> Vec<chrome::ContextMenuItem> {
+        let mut items = Vec::new();
+        if let Some(cursor) = self.cursor
+            && let Some((x, y)) = hit::window_to_document(
+                cursor.x,
+                cursor.y,
+                self.surface,
+                self.scroll.offset(),
+                self.canvas,
+                self.band_height,
+            )
+            && let Some(page) = self.page.as_ref()
+            && let Some(hit_result) = hit::hit_test(page.result(), x, y)
+            && let Some(identity) = hit_result
+                .run
+                .identity
+                .as_ref()
+                .filter(|identity| identity.tag == "a")
+            && let Some(href) = identity.href.clone()
+        {
+            items.push(chrome::ContextMenuItem {
+                label: "Open Link In New Tab".to_owned(),
+                action: chrome::ContextMenuAction::OpenLinkInNewTab(href.clone()),
+            });
+            if let Some(suggested) = identity.download.clone() {
+                items.push(chrome::ContextMenuItem {
+                    label: "Save Link".to_owned(),
+                    action: chrome::ContextMenuAction::SaveLink(href, suggested),
+                });
+            }
+        }
+        let tab = &self.tabs[self.active_tab];
+        if !tab.session_stack.is_empty() {
+            if tab.session_index > 0 {
+                items.push(chrome::ContextMenuItem {
+                    label: "Back".to_owned(),
+                    action: chrome::ContextMenuAction::Back,
+                });
+            }
+            items.push(chrome::ContextMenuItem {
+                label: "Reload".to_owned(),
+                action: chrome::ContextMenuAction::Reload,
+            });
+        }
+        items
+    }
+
+    /// Dismisses the open context menu (leg 156, D164) — the repaint
+    /// erases its rows from the frame (the navigating shapes ride their
+    /// own present; this covers the dismissing shapes that present
+    /// nothing).
+    fn dismiss_context_menu(&mut self) {
+        if self.context_menu.take().is_some() {
+            self.repaint();
+        }
+    }
+
+    /// Dispatches one context menu item's action (leg 156, D164): the
+    /// rows ride the established surfaces — Back rides the session move
+    /// (the D157 body, delta -1), Reload rides the session re-present at
+    /// delta 0 (no cursor move, no visit record — the D150/D157
+    /// posture; the D151 error page carries a failed reload), the link
+    /// items ride the D163 background open + the D152 download
+    /// declaration. The menu dismisses before the dispatch (the row's
+    /// click consumed it); the trailing repaint erases the rows for the
+    /// shapes that present nothing (the navigating shapes' present rides
+    /// — the double raster is idempotent).
+    fn apply_context_menu_action(&mut self, action: chrome::ContextMenuAction) {
+        match action {
+            chrome::ContextMenuAction::Back => self.navigate_session(-1),
+            chrome::ContextMenuAction::Reload => self.navigate_session(0),
+            chrome::ContextMenuAction::OpenLinkInNewTab(href) => self.open_link_in_new_tab(&href),
+            chrome::ContextMenuAction::SaveLink(href, suggested) => {
+                self.download_link(&href, suggested)
+            }
+        }
+        self.repaint();
     }
 
     /// Navigates to a clicked link (leg 60, D68): resolves the href
@@ -4653,6 +4869,10 @@ impl ApplicationHandler for WindowApp {
                         // open"): the middle button opens a clicked
                         // link in a new background tab.
                         MouseButton::Middle => self.apply_middle_click(),
+                        // Leg 156 (features.md C12's v0 shape): the
+                        // right button opens (or replaces) the context
+                        // menu at the cursor.
+                        MouseButton::Right => self.apply_right_click(),
                         _ => {}
                     }
                 }
@@ -6342,6 +6562,7 @@ pub(crate) fn run(
         omnibox_text: String::new(),
         omnibox_suggestions: Vec::new(),
         omnibox_selected: None,
+        context_menu: None,
         framebuffer,
         history_page: history,
         bookmarks_page: bookmarks,
@@ -6565,6 +6786,7 @@ pub(crate) fn run_wpt(
         omnibox_text: String::new(),
         omnibox_suggestions: Vec::new(),
         omnibox_selected: None,
+        context_menu: None,
         framebuffer: resolved.framebuffer,
         // D138: the WPT runner's page is never the internal history
         // listing — the form intercept stays off.
@@ -6777,6 +6999,7 @@ mod tests {
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
+            context_menu: None,
             framebuffer,
             // D138: the fixture pages are never the internal history
             // listing — the form intercept stays off.
@@ -7722,6 +7945,494 @@ mod tests {
         app.surface = (0, 0);
         app.apply_click();
         assert_eq!(app.focus.focused(), None, "degenerate surface: no hit");
+    }
+
+    // --- The context menu (leg 156 — features.md C12's v0 shape) -------------
+    //
+    // The right button opens (or replaces) the context menu at the
+    // cursor — the item vocabulary rides the hit target (the link items
+    // from the hit run's anchor identity — the D68/D144 extraction;
+    // the page items from the active tab's session stack — the D162
+    // per-tab shape). Every click/key/scroll/resize/tab mutation
+    // dismisses the menu; the row actions ride the established surfaces
+    // (the D163 background open + the D157 session body + the D152
+    // download declaration).
+
+    #[test]
+    fn should_open_the_context_menu_on_a_right_click_over_a_link() {
+        // The core shape: the right click on a link opens the menu with
+        // the link's open-in-new-tab item (the empty session stack
+        // carries no page items).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        assert_eq!(menu.items.len(), 1, "the link item is the only one");
+        assert_eq!(menu.items[0].label, "Open Link In New Tab");
+        assert_eq!(
+            menu.items[0].action,
+            chrome::ContextMenuAction::OpenLinkInNewTab("http://b.test/".to_owned())
+        );
+        // The panel anchors at the cursor (the clamp rides inside).
+        assert_eq!(menu.rect.x, 2, "the panel anchors at the cursor");
+        assert_eq!(menu.rect.y, 8, "the panel anchors at the cursor");
+        assert_eq!(
+            menu.rect.width,
+            chrome::CONTEXT_MENU_WIDTH,
+            "the panel rides the design width"
+        );
+        assert_eq!(menu.rect.height, 16, "one row tiles the panel");
+    }
+
+    #[test]
+    fn should_add_the_save_link_item_for_a_download_anchor() {
+        // The download anchor carries both link items (the D152
+        // declaration shape rides the menu — the browser shape: the open
+        // + the save).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/f.bin\" download=\"f.bin\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        assert_eq!(menu.items.len(), 2, "both link items ride");
+        assert_eq!(menu.items[1].label, "Save Link");
+        assert_eq!(
+            menu.items[1].action,
+            chrome::ContextMenuAction::SaveLink(
+                "http://b.test/f.bin".to_owned(),
+                "f.bin".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn should_offer_back_and_reload_over_the_session_stack() {
+        // The page items ride the active tab's session stack (the D162
+        // per-tab shape): Back at index > 0, Reload at a non-empty
+        // stack.
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, None);
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        assert_eq!(menu.items.len(), 2, "both page items ride");
+        assert_eq!(menu.items[0].label, "Back");
+        assert_eq!(menu.items[0].action, chrome::ContextMenuAction::Back);
+        assert_eq!(menu.items[1].label, "Reload");
+        assert_eq!(menu.items[1].action, chrome::ContextMenuAction::Reload);
+    }
+
+    #[test]
+    fn should_offer_reload_only_at_the_first_stack_entry() {
+        // The disabled-shape posture: Back hides at index 0 (the menu
+        // carries actionable items only — the recorded v0 shape).
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, None);
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 0);
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        assert_eq!(menu.items.len(), 1, "only Reload rides at index 0");
+        assert_eq!(menu.items[0].label, "Reload");
+    }
+
+    #[test]
+    fn should_open_no_menu_for_an_empty_vocabulary() {
+        // A non-link hit on a stack-less page carries no items — the
+        // empty vocabulary opens no menu.
+        let mut app = app_over("<b>START</b>");
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the empty vocabulary opens no menu"
+        );
+    }
+
+    #[test]
+    fn should_dismiss_an_open_menu_on_a_degenerate_right_click() {
+        // The degenerate surface (the D48 class): the panel resolves no
+        // rect — an open menu dismisses with it (the right button
+        // replaces the menu).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_some(), "the menu opens first");
+        // The too-narrow surface resolves no panel rect.
+        app.surface = (100, 360);
+        app.apply_right_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the degenerate right click dismisses the open menu"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_band_inert_for_a_right_click() {
+        // The band is inert chrome for the right button (the recorded
+        // v0 posture — the band consumers ride the left button): the
+        // back button's rect never rides the menu even with a
+        // non-empty vocabulary.
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        // The back button's rect (the D157 geometry — [4, 24) at the band).
+        app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_none(), "the band rides no context menu");
+    }
+
+    #[test]
+    fn should_open_no_menu_without_a_cursor() {
+        // The no-cursor guard (the apply_click sibling shape).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.cursor = None;
+        app.apply_right_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the cursor-less press opens no menu"
+        );
+    }
+
+    #[test]
+    fn should_rides_the_open_link_action_onto_a_new_background_tab() {
+        // The row action rides the D163 shape: the click on the link
+        // item fetches the target + pushes a background tab (the
+        // active tab never switches); the menu dismisses with it.
+        let (mock, captured) = NavMock::new(&[("http://b.test/", "<b>B</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        // The row 0's center (the rect anchors at the cursor).
+        app.cursor = Some(PhysicalPosition::new(
+            menu.rect.x as f64 + 10.0,
+            menu.rect.y as f64 + 8.0,
+        ));
+        app.apply_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the row's click dismisses the menu"
+        );
+        assert_eq!(app.tabs.len(), 2, "the strip grew");
+        assert_eq!(app.active_tab, 0, "the background open never switches");
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the target rode the wire once");
+        assert_eq!(requests[0].0, "http://b.test/");
+    }
+
+    #[test]
+    fn should_rides_the_back_action_onto_the_session_move() {
+        // The Back item rides the D157 session body: the cursor moves +
+        // the landed entry re-presents (no visit record — the D150/D157
+        // posture).
+        let (mock, captured) = NavMock::new(&[("http://a.test/", "<b>A</b>")]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        // The Back row (row 0).
+        app.cursor = Some(PhysicalPosition::new(
+            menu.rect.x as f64 + 10.0,
+            menu.rect.y as f64 + 8.0,
+        ));
+        app.apply_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the row's click dismisses the menu"
+        );
+        assert_eq!(
+            app.tabs[0].session_index, 0,
+            "the cursor moved back one entry"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the landed entry rode the wire once");
+        assert_eq!(requests[0].0, "http://a.test/");
+    }
+
+    #[test]
+    fn should_rides_the_reload_action_onto_the_current_entry() {
+        // The Reload item rides the session re-present at delta 0 (the
+        // D157 body — no cursor move, no visit record): the current
+        // entry re-fetches, the cursor stays put.
+        let (mock, captured) = NavMock::new(&[("http://b.test/", "<b>B</b>")]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        // The Reload row (row 1).
+        app.cursor = Some(PhysicalPosition::new(
+            menu.rect.x as f64 + 10.0,
+            menu.rect.y as f64 + chrome::CONTEXT_MENU_ROW_HEIGHT as f64 + 8.0,
+        ));
+        app.apply_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the row's click dismisses the menu"
+        );
+        assert_eq!(
+            app.tabs[0].session_index, 1,
+            "the cursor never moved (the reload rides delta 0)"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the current entry rode the wire once");
+        assert_eq!(requests[0].0, "http://b.test/");
+    }
+
+    #[test]
+    fn should_rides_the_save_link_action_onto_the_download_path() {
+        // The Save Link item rides the D152 declaration path: the
+        // directory-less gate fires before the manager (the FS-free unit
+        // posture — no fetch, no row, the window survives).
+        let (mock, captured) = NavMock::new(&[("http://dl.test/file.bin", "<b>FILE</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://dl.test/file.bin\" download=\"file.bin\">D</a></body>",
+            mock,
+            None,
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu opens");
+        // The Save Link row (row 1).
+        app.cursor = Some(PhysicalPosition::new(
+            menu.rect.x as f64 + 10.0,
+            menu.rect.y as f64 + chrome::CONTEXT_MENU_ROW_HEIGHT as f64 + 8.0,
+        ));
+        app.apply_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the row's click dismisses the menu"
+        );
+        assert!(
+            recorded(&captured).is_empty(),
+            "the directory-less gate fetches nothing"
+        );
+        assert_eq!(app.tabs.len(), 1, "the download path opens no tab");
+        assert!(
+            app.storage
+                .as_ref()
+                .expect("the injected store must be present")
+                .downloads(10)
+                .expect("the listing must land")
+                .is_empty(),
+            "the directory-less gate records no row"
+        );
+    }
+
+    #[test]
+    fn should_dismiss_the_menu_on_a_missed_click_without_riding_the_page() {
+        // The D159 panel shape extends: a click outside the menu
+        // dismisses it; the click is consumed (the page never rides
+        // through an open menu).
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_some(), "the menu opens first");
+        // A far-away point (the miss — outside the panel).
+        app.cursor = Some(PhysicalPosition::new(400.0, 300.0));
+        app.apply_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the missed click dismisses the menu"
+        );
+        assert!(
+            recorded(&captured).is_empty(),
+            "the consumed click fetches nothing"
+        );
+        assert_eq!(
+            document_text(app.page.expect("the presented page must exist").document()),
+            "D",
+            "the presented page survives the dismissal"
+        );
+    }
+
+    #[test]
+    fn should_dismiss_the_menu_on_escape() {
+        // Escape dismisses the menu (the v0 keyboard vocabulary — the
+        // row navigation rides a refinement).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_some(), "the menu opens first");
+        app.apply_key(&Key::Named(NamedKey::Escape));
+        assert!(app.context_menu.is_none(), "Escape dismisses the menu");
+    }
+
+    #[test]
+    fn should_dismiss_the_menu_on_scroll() {
+        // The scroll dismisses the menu (the browser shape — the menu
+        // anchors the window point; the page scrolls beneath it) and
+        // rides the dismissal (the scroll intent survives).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_some(), "the menu opens first");
+        app.apply_scroll(ScrollInput::WheelLines(-3.0));
+        assert!(app.context_menu.is_none(), "the scroll dismisses the menu");
+    }
+
+    #[test]
+    fn should_dismiss_the_menu_on_resize() {
+        // The resize dismisses the menu (the panel rect anchors the old
+        // surface — the D164 posture; the resize re-renders anyway).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_some(), "the menu opens first");
+        app.apply_resize(500, 300);
+        assert!(app.context_menu.is_none(), "the resize dismisses the menu");
+    }
+
+    #[test]
+    fn should_dismiss_the_menu_on_a_middle_click_without_opening_a_tab() {
+        // Any click dismisses the menu (the D164 posture): the
+        // middle-click open never rides through an open menu.
+        let (mock, captured) = NavMock::new(&[("http://b.test/", "<b>B</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_some(), "the menu opens first");
+        // The middle click on the link's point (the D163 shape would
+        // open a tab — the menu intercepts).
+        app.apply_middle_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the middle click dismisses the menu"
+        );
+        assert_eq!(app.tabs.len(), 1, "the menu intercepts the tab open");
+        assert!(
+            recorded(&captured).is_empty(),
+            "the menu intercepts the fetch"
+        );
+    }
+
+    #[test]
+    fn should_replace_the_menu_on_a_second_right_click() {
+        // The right button replaces the menu (the browser shape): the
+        // second open re-anchors the panel at the new cursor. The
+        // session stack seeds so the second anchor (off the link) still
+        // carries a non-empty vocabulary (the page items).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_right_click();
+        let first = app.context_menu.clone().expect("the menu opens").rect;
+        app.cursor = Some(PhysicalPosition::new(300.0, 200.0));
+        app.apply_right_click();
+        let menu = app.context_menu.clone().expect("the menu replaced");
+        assert_eq!(menu.rect.x, 300, "the panel re-anchored");
+        assert_eq!(menu.rect.y, 200, "the panel re-anchored");
+        assert_ne!(menu.rect.x, first.x, "the panel moved");
+        assert_eq!(menu.items.len(), 2, "the page items ride the second anchor");
+    }
+
+    #[test]
+    fn should_dismiss_the_menu_on_a_band_click_and_rides_the_band_action() {
+        // The band click dismisses the menu and rides the band action
+        // (the browser shape — the tab bar stays live): the new-tab
+        // button opens while the menu dismisses.
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        // The menu opens over the page region (the stack carries the
+        // page items).
+        app.cursor = Some(PhysicalPosition::new(300.0, 200.0));
+        app.apply_right_click();
+        assert!(app.context_menu.is_some(), "the menu opens over the page");
+        // The new-tab button's click (the button rides [616, 636)).
+        app.cursor = Some(PhysicalPosition::new(620.0, 14.0));
+        app.apply_click();
+        assert!(
+            app.context_menu.is_none(),
+            "the band click dismisses the menu"
+        );
+        assert_eq!(app.tabs.len(), 2, "the band action rode through");
+        assert_eq!(app.active_tab, 1, "the new tab is active");
+    }
+
+    #[test]
+    fn should_drop_the_omnibox_focus_when_the_menu_opens() {
+        // The menu's open drops the omnibox focus + the suggestion
+        // panel (the browser shape — a click away from the address bar
+        // drops the input — the D158/D159 sibling).
+        let mut app = app_navigating(
+            "<b>START</b>",
+            NavMock::new(&[]).0,
+            Some(Url::parse("http://example.test/").expect("the test URL parses")),
+        );
+        // A seeded visit gives the focused panel a row to drop.
+        seed_visit(
+            app.storage.as_ref().expect("the store is injected"),
+            "http://example.test/c",
+            "example.test",
+            None,
+            1000,
+        );
+        // The stack seeds so the menu's vocabulary stays non-empty
+        // (the empty vocabulary opens no menu — the D164 posture).
+        seed_session_stack(&mut app, &["http://example.test/"], 0);
+        focus_omnibox_for_test(&mut app);
+        assert!(app.omnibox_focused, "the focus rides first");
+        assert!(
+            !app.omnibox_suggestions.is_empty(),
+            "the panel rides a row before the open"
+        );
+        app.cursor = Some(PhysicalPosition::new(300.0, 200.0));
+        app.apply_right_click();
+        assert!(
+            !app.omnibox_focused,
+            "the menu's open drops the input focus"
+        );
+        assert!(
+            app.omnibox_suggestions.is_empty(),
+            "the suggestion panel drops with the focus"
+        );
+        assert!(app.context_menu.is_some(), "the menu opened");
     }
 
     // --- Windowed click→dispatch wiring (leg 52, D60) -------------------------
@@ -12795,6 +13506,7 @@ mod tests {
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
+            context_menu: None,
             framebuffer,
         }
     }
@@ -13178,6 +13890,7 @@ mod tests {
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
+            context_menu: None,
             framebuffer,
         }
     }
@@ -13960,6 +14673,7 @@ mod tests {
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
+            context_menu: None,
             framebuffer,
         }
     }
@@ -15459,6 +16173,7 @@ mod tests {
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
+            context_menu: None,
             framebuffer,
         }
     }
