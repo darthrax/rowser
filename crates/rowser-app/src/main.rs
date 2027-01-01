@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use rowser_net::Url;
 
+mod band_font;
 mod chrome;
 mod content;
 mod default_page;

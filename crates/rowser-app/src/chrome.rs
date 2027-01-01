@@ -90,6 +90,10 @@ pub(crate) enum ChromeTarget {
     Back,
     /// The forward button — the session cursor moves forward.
     Forward,
+    /// The omnibox — the address-bar input surface (leg 150, D158 —
+    /// features.md C2's input slice): the click focuses the band's text
+    /// input over the window layer's omnibox state.
+    Omnibox,
 }
 
 /// The enabled arrow color (the dark toolbar gray — the D157 design value).
@@ -112,22 +116,32 @@ fn nav_button_rect(target: ChromeTarget, band: u32) -> Rect {
     let x = match target {
         ChromeTarget::Back => NAV_MARGIN,
         ChromeTarget::Forward => NAV_MARGIN + NAV_BUTTON_SIZE + NAV_GAP,
+        // The omnibox rides its own stretch rect (omnibox_rect) — the
+        // nav-button iteration in band_target_at never passes it here;
+        // the arm keeps the match exhaustive without a panic path.
+        ChromeTarget::Omnibox => NAV_MARGIN,
     };
     let y = band.saturating_sub(NAV_BUTTON_SIZE) / 2;
     Rect::new(x as i32, y as i32, NAV_BUTTON_SIZE, NAV_BUTTON_SIZE)
 }
 
 /// Resolves a window point inside the band onto a nav control (leg 149,
-/// D157): `None` outside the band's buttons (the gap, the margins, and
-/// the rows below the buttons — the document mapping rides those) or on a
-/// zero band (the injection-seam posture). The rects are half-open
+/// D157; the omnibox variant rides leg 150, D158): `None` outside the
+/// band's controls (the gap, the margins, and the rows below the controls
+/// — the document mapping rides those) or on a zero band (the
+/// injection-seam posture). The rects are half-open
 /// (`[x0, x1) × [y0, y1)`).
 #[must_use]
-pub(crate) fn band_target_at(win_x: f64, win_y: f64, band: u32) -> Option<ChromeTarget> {
+pub(crate) fn band_target_at(
+    win_x: f64,
+    win_y: f64,
+    band: u32,
+    surface_width: u32,
+) -> Option<ChromeTarget> {
     if band == 0 {
         return None;
     }
-    [ChromeTarget::Back, ChromeTarget::Forward]
+    if let Some(target) = [ChromeTarget::Back, ChromeTarget::Forward]
         .into_iter()
         .find(|target| {
             let rect = nav_button_rect(*target, band);
@@ -136,6 +150,20 @@ pub(crate) fn band_target_at(win_x: f64, win_y: f64, band: u32) -> Option<Chrome
                 && win_y >= rect.y as f64
                 && win_y < (rect.y + rect.height as i32) as f64
         })
+    {
+        return Some(target);
+    }
+    // The omnibox (leg 150, D158): the stretched address-bar rect — the
+    // click focuses the band's text input over the window layer.
+    if let Some(rect) = omnibox_rect(band, surface_width)
+        && win_x >= rect.x as f64
+        && win_x < (rect.x + rect.width as i32) as f64
+        && win_y >= rect.y as f64
+        && win_y < (rect.y + rect.height as i32) as f64
+    {
+        return Some(ChromeTarget::Omnibox);
+    }
+    None
 }
 
 /// Paints the nav controls over the presented framebuffer (leg 149,
@@ -185,6 +213,154 @@ fn paint_arrow(fb: &mut Framebuffer, x: u32, y: u32, enabled: bool, right: bool)
         let width = NAV_ARROW_SIZE - distance;
         let x0 = if right { x } else { x + distance };
         fb.fill_rect(Rect::new(x0 as i32, (y + row) as i32, width, 1), color);
+    }
+}
+
+// --- The omnibox (leg 150, D158) ----------------------------------------------
+//
+// The band's second consumer: the address-bar input surface
+// (features.md C2's input slice). The box stretches from the nav
+// buttons' right edge to the band's right margin (the browser shape —
+// the address bar fills the remaining band width); the entered text
+// paints over the box with the band's own pixel-art glyph surface
+// (`crate::band_font` — the from-scratch Tier-C shell-UI discipline;
+// the hermetic page font (D28) maps only A/B/C/ä and the band never
+// rides the headless gate references). The caret rides the focus state;
+// the window layer owns the text buffer + the focus state (this module
+// stays pure geometry + paint).
+
+/// The omnibox box's height in px (the D158 design value — the box rides
+/// the band's vertical center, 2 px shorter than the nav buttons).
+pub(crate) const OMNIBOX_HEIGHT: u32 = 18;
+/// The omnibox box's left edge: the nav controls' right edge + the gap
+/// (the D158 design value — 4 + 20 + 4 + 20 + 4 = 52).
+pub(crate) const OMNIBOX_LEFT: u32 = NAV_MARGIN + 2 * NAV_BUTTON_SIZE + 2 * NAV_GAP;
+/// The omnibox box's right margin (the D158 design value — the nav
+/// button's left margin rides; the box stops short of the window edge).
+pub(crate) const OMNIBOX_RIGHT_MARGIN: u32 = NAV_MARGIN;
+/// The omnibox text's inner padding on both sides (the D158 design
+/// value — the text + the caret inset from the box's borders).
+pub(crate) const OMNIBOX_PAD_X: u32 = 4;
+/// The omnibox text's paint scale (the D158 design value — the 3x5 grid
+/// at scale 2 is the 6x10 px readable shape inside the 18 px box).
+pub(crate) const OMNIBOX_TEXT_SCALE: u32 = 2;
+
+/// The omnibox box's fill color (the D158 design value — white; the
+/// browser address bar's shape over the light band).
+#[must_use]
+pub(crate) fn omnibox_fill() -> Color {
+    Color::new(255, 255, 255, 255)
+}
+
+/// The omnibox box's border color (the D158 design value — the mid
+/// toolbar gray; the focus highlight rides a recorded refinement).
+#[must_use]
+pub(crate) fn omnibox_border() -> Color {
+    Color::new(120, 120, 120, 255)
+}
+
+/// The omnibox text + the caret's color (the D158 design value — the
+/// dark toolbar gray; the enabled nav arrow's sibling).
+#[must_use]
+pub(crate) fn omnibox_text_color() -> Color {
+    Color::new(60, 60, 60, 255)
+}
+
+/// The omnibox box's rect over a `band`-tall band on a `surface_width`
+/// -wide window: the stretch rect from [`OMNIBOX_LEFT`] to the right
+/// margin, riding the band's vertical center. `None` on a zero band or
+/// when the window is too narrow to carry the box (the degenerate shape
+/// — the narrow window's band keeps the nav controls only).
+#[must_use]
+pub(crate) fn omnibox_rect(band: u32, surface_width: u32) -> Option<Rect> {
+    if band == 0 {
+        return None;
+    }
+    let width = surface_width.saturating_sub(OMNIBOX_LEFT + OMNIBOX_RIGHT_MARGIN);
+    if width == 0 {
+        return None;
+    }
+    let y = band.saturating_sub(OMNIBOX_HEIGHT) / 2;
+    Some(Rect::new(
+        OMNIBOX_LEFT as i32,
+        y as i32,
+        width,
+        OMNIBOX_HEIGHT,
+    ))
+}
+
+/// Paints the omnibox over the presented framebuffer (leg 150, D158):
+/// the white box + the border + `text` over the band's pixel-art glyph
+/// surface + the caret when `focused`. The text scrolls to keep the
+/// caret (the text end) visible — the leading glyphs scroll out when the
+/// text overflows the box (the browser shape — the caret stays visible).
+/// A zero band or a too-narrow window is a no-op (the degenerate shape
+/// rides the geometry guard).
+pub(crate) fn paint_omnibox(
+    fb: &mut Framebuffer,
+    band: u32,
+    surface_width: u32,
+    text: &str,
+    focused: bool,
+) {
+    let Some(rect) = omnibox_rect(band, surface_width) else {
+        return;
+    };
+    let fill = omnibox_fill();
+    fb.fill_rect(rect, fill);
+    // The 1 px border: the four edges ride the border color.
+    let border = omnibox_border();
+    let right_edge = rect.x + rect.width as i32 - 1;
+    let bottom_edge = rect.y + rect.height as i32 - 1;
+    fb.fill_rect(Rect::new(rect.x, rect.y, rect.width, 1), border);
+    fb.fill_rect(Rect::new(rect.x, bottom_edge, rect.width, 1), border);
+    fb.fill_rect(Rect::new(rect.x, rect.y, 1, rect.height), border);
+    fb.fill_rect(Rect::new(right_edge, rect.y, 1, rect.height), border);
+    // The text band: vertically centered in the box, inset by the
+    // padding; the clip rides the inner right edge.
+    let scale = OMNIBOX_TEXT_SCALE;
+    let text_height = crate::band_font::GLYPH_HEIGHT * scale;
+    let text_y = (rect.y + (OMNIBOX_HEIGHT.saturating_sub(text_height) / 2) as i32) as u32;
+    let text_x = (rect.x + OMNIBOX_PAD_X as i32) as u32;
+    let clip_right = (right_edge - OMNIBOX_PAD_X as i32) as u32;
+    if clip_right <= text_x {
+        return;
+    }
+    let advance = crate::band_font::advance(scale);
+    let total = text.chars().count() as u32;
+    let inner = clip_right - text_x;
+    // The tail view (the D158 design decision): the leading glyphs
+    // scroll out so the caret (the text end) stays visible.
+    // A zero advance (the degenerate scale) carries no glyphs — the
+    // checked division keeps the degenerate shape at zero.
+    let visible = inner.checked_div(advance).unwrap_or(0);
+    let skip = total.saturating_sub(visible) as usize;
+    let visible_text: String = text.chars().skip(skip).collect();
+    crate::band_font::blit_text(
+        fb,
+        text_x,
+        text_y,
+        &visible_text,
+        omnibox_text_color(),
+        scale,
+        clip_right,
+    );
+    // The caret (the focus shape): the 1-grid-px bar after the last
+    // visible glyph, clamped inside the clip.
+    if focused {
+        let visible_count = visible_text.chars().count() as u32;
+        let mut caret_x = if visible_count == 0 {
+            text_x
+        } else {
+            text_x + visible_count * advance - crate::band_font::GLYPH_GAP * scale
+        };
+        caret_x = caret_x.min(clip_right.saturating_sub(scale));
+        if caret_x >= text_x {
+            fb.fill_rect(
+                Rect::new(caret_x as i32, text_y as i32, scale, text_height),
+                omnibox_text_color(),
+            );
+        }
     }
 }
 
@@ -278,55 +454,135 @@ mod tests {
         // The button rects: back (4, 4, 20, 20), forward (28, 4, 20, 20)
         // — half-open intervals; the gap, the margins, and the rows below
         // the band resolve to nothing (the document mapping rides those).
+        // The surface width rides the omnibox rect (leg 150, D158); the
+        // nav points below resolve onto the nav buttons regardless.
         assert_eq!(
-            band_target_at(10.0, 10.0, BAND_HEIGHT_PX),
+            band_target_at(10.0, 10.0, BAND_HEIGHT_PX, 640),
             Some(ChromeTarget::Back),
             "the back button's rect"
         );
         assert_eq!(
-            band_target_at(35.0, 10.0, BAND_HEIGHT_PX),
+            band_target_at(35.0, 10.0, BAND_HEIGHT_PX, 640),
             Some(ChromeTarget::Forward),
             "the forward button's rect"
         );
         // The edges ride the half-open shape.
         assert_eq!(
-            band_target_at(4.0, 4.0, BAND_HEIGHT_PX),
+            band_target_at(4.0, 4.0, BAND_HEIGHT_PX, 640),
             Some(ChromeTarget::Back),
             "the back button's top-left edge"
         );
         assert_eq!(
-            band_target_at(28.0, 10.0, BAND_HEIGHT_PX),
+            band_target_at(28.0, 10.0, BAND_HEIGHT_PX, 640),
             Some(ChromeTarget::Forward),
             "the forward button's left edge"
         );
         assert_eq!(
-            band_target_at(24.0, 10.0, BAND_HEIGHT_PX),
+            band_target_at(24.0, 10.0, BAND_HEIGHT_PX, 640),
             None,
             "the back button's right edge is the gap"
         );
         // The gap + the margins + below the band resolve to nothing.
         assert_eq!(
-            band_target_at(26.0, 10.0, BAND_HEIGHT_PX),
+            band_target_at(26.0, 10.0, BAND_HEIGHT_PX, 640),
             None,
             "the gap between the buttons"
         );
         assert_eq!(
-            band_target_at(2.0, 10.0, BAND_HEIGHT_PX),
+            band_target_at(2.0, 10.0, BAND_HEIGHT_PX, 640),
             None,
             "the left margin"
         );
         assert_eq!(
-            band_target_at(100.0, 10.0, BAND_HEIGHT_PX),
-            None,
-            "right of the buttons"
-        );
-        assert_eq!(
-            band_target_at(10.0, 30.0, BAND_HEIGHT_PX),
+            band_target_at(100.0, 30.0, BAND_HEIGHT_PX, 640),
             None,
             "below the band"
         );
         // A zero band carries no controls (the injection-seam posture).
-        assert_eq!(band_target_at(10.0, 10.0, 0), None, "a zero band is inert");
+        assert_eq!(
+            band_target_at(10.0, 10.0, 0, 640),
+            None,
+            "a zero band is inert"
+        );
+    }
+
+    #[test]
+    fn should_carry_the_recorded_omnibox_geometry() {
+        // The D158 design values: the box stretches from x 52 (the nav
+        // controls' right edge + the gap) to the right margin, riding the
+        // band's vertical center at 18 px.
+        assert_eq!(OMNIBOX_LEFT, 52, "the omnibox's left edge");
+        assert_eq!(
+            omnibox_rect(BAND_HEIGHT_PX, 640),
+            Some(Rect::new(52, 5, 584, 18)),
+            "the stretch rect over a 640 px window"
+        );
+        assert_eq!(
+            omnibox_rect(BAND_HEIGHT_PX, 56),
+            None,
+            "a window exactly the left edge + the margin is degenerate"
+        );
+        assert_eq!(
+            omnibox_rect(BAND_HEIGHT_PX, 57),
+            Some(Rect::new(52, 5, 1, 18)),
+            "the one-px-wide box rides"
+        );
+        assert_eq!(omnibox_rect(0, 640), None, "a zero band is inert");
+    }
+
+    #[test]
+    fn should_resolve_omnibox_hits_and_keep_the_margins_inert() {
+        // The box rides (52, 5, 584, 18) — half-open; the right margin
+        // ([636, 640)) + the rows above/below the box stay inert, and the
+        // nav buttons keep their rects (the omnibox never eats them).
+        assert_eq!(
+            band_target_at(100.0, 14.0, BAND_HEIGHT_PX, 640),
+            Some(ChromeTarget::Omnibox),
+            "the box's interior"
+        );
+        assert_eq!(
+            band_target_at(52.0, 5.0, BAND_HEIGHT_PX, 640),
+            Some(ChromeTarget::Omnibox),
+            "the box's top-left edge"
+        );
+        assert_eq!(
+            band_target_at(635.0, 14.0, BAND_HEIGHT_PX, 640),
+            Some(ChromeTarget::Omnibox),
+            "the last in-box column"
+        );
+        assert_eq!(
+            band_target_at(636.0, 14.0, BAND_HEIGHT_PX, 640),
+            None,
+            "the right margin is inert"
+        );
+        assert_eq!(
+            band_target_at(100.0, 4.0, BAND_HEIGHT_PX, 640),
+            None,
+            "the row above the box is inert"
+        );
+        assert_eq!(
+            band_target_at(100.0, 23.0, BAND_HEIGHT_PX, 640),
+            None,
+            "the row below the box is inert"
+        );
+        assert_eq!(
+            band_target_at(100.0, 22.0, BAND_HEIGHT_PX, 640),
+            Some(ChromeTarget::Omnibox),
+            "the last in-box row"
+        );
+        // The nav buttons keep their hits (the omnibox never wins there).
+        assert_eq!(
+            band_target_at(10.0, 10.0, BAND_HEIGHT_PX, 640),
+            Some(ChromeTarget::Back),
+            "the back button keeps its rect"
+        );
+        // A too-narrow window carries no omnibox hit (the degenerate
+        // shape — the nav controls keep theirs).
+        assert_eq!(
+            band_target_at(100.0, 14.0, BAND_HEIGHT_PX, 50),
+            None,
+            "a too-narrow window carries no omnibox"
+        );
     }
 
     #[test]
@@ -380,6 +636,130 @@ mod tests {
             fb.pixel(14, 14),
             Some(Color::TRANSPARENT),
             "a zero band paints no controls"
+        );
+    }
+
+    // --- The omnibox (leg 150, D158) -----------------------------------------
+    //
+    // The band's second consumer: the address-bar input surface. The box
+    // stretches across the band; the text rides the band's pixel-art glyph
+    // surface; the caret rides the focus state. The window layer owns the
+    // text buffer + the focus state (the paint is pure).
+
+    #[test]
+    fn should_paint_the_omnibox_box_with_the_url_text() {
+        let mut fb = Framebuffer::new(640, 360);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", false);
+        // The border rides the box's edges.
+        assert_eq!(
+            fb.pixel(52, 5),
+            Some(omnibox_border()),
+            "the top-left corner"
+        );
+        assert_eq!(fb.pixel(300, 5), Some(omnibox_border()), "the top edge");
+        assert_eq!(fb.pixel(52, 14), Some(omnibox_border()), "the left edge");
+        assert_eq!(fb.pixel(635, 14), Some(omnibox_border()), "the right edge");
+        // The fill rides the box's interior (the text is short — the
+        // right side stays fill).
+        assert_eq!(fb.pixel(630, 14), Some(omnibox_fill()), "the interior fill");
+        // The band rides outside the box.
+        assert_eq!(fb.pixel(50, 14), Some(band_color()), "left of the box");
+        assert_eq!(fb.pixel(638, 14), Some(band_color()), "right of the box");
+        // The text rides the glyph surface: 'h' (the first char) at the
+        // text pen — the glyph's top row is #.. (the left column).
+        assert_eq!(
+            fb.pixel(56, 9),
+            Some(omnibox_text_color()),
+            "the first glyph's top-left pixel"
+        );
+        // No caret when unfocused: the pen after the last glyph ('/' —
+        // 14 chars in; the caret would ride at 166) stays fill.
+        assert_eq!(
+            fb.pixel(166, 9),
+            Some(omnibox_fill()),
+            "the unfocused box carries no caret"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_caret_only_when_focused() {
+        let mut fb = Framebuffer::new(640, 360);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", true);
+        // The caret rides one grid px (2 px at scale 2) after the last
+        // glyph's ink: 14 chars — the rect is
+        // (text_x + 14*8 - 2, 9, 2, 10) = (166, 9, 2, 10).
+        assert_eq!(
+            fb.pixel(166, 9),
+            Some(omnibox_text_color()),
+            "the caret's left column"
+        );
+        assert_eq!(
+            fb.pixel(167, 9),
+            Some(omnibox_text_color()),
+            "the caret's right column"
+        );
+        assert_eq!(
+            fb.pixel(166, 18),
+            Some(omnibox_text_color()),
+            "the caret rides the text height"
+        );
+    }
+
+    #[test]
+    fn should_scroll_the_text_to_keep_the_caret_visible() {
+        // The tail view (the D158 design decision): the text overflows
+        // the box (120 chars × 8 px > the 575 px inner width — 71 glyphs
+        // fit), so the leading 49 glyphs scroll out; the first visible
+        // glyph is text[49] = '9' and the caret clamps inside the clip.
+        let text = "0123456789".repeat(12);
+        let mut fb = Framebuffer::new(640, 360);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, &text, true);
+        // '9' row 0 is .#. (the center column) — the text pen's left
+        // column stays fill while the center rides the ink.
+        assert_eq!(
+            fb.pixel(56, 9),
+            Some(omnibox_fill()),
+            "the scrolled-out glyph leaves the pen's left column blank"
+        );
+        assert_eq!(
+            fb.pixel(58, 9),
+            Some(omnibox_text_color()),
+            "the first visible glyph ('9') rides the pen"
+        );
+        // No ink past the clip: the padding column right of the clip
+        // stays fill.
+        assert_eq!(
+            fb.pixel(633, 9),
+            Some(omnibox_fill()),
+            "the clip cuts the text at the inner edge"
+        );
+        // The caret clamps inside the clip: 71 glyphs × 8 px − the 2 px
+        // gap = the caret at x 622 (the text end is past the clip).
+        assert_eq!(
+            fb.pixel(622, 9),
+            Some(omnibox_text_color()),
+            "the caret rides after the last visible glyph"
+        );
+        assert_eq!(
+            fb.pixel(623, 9),
+            Some(omnibox_text_color()),
+            "the caret's right column"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_band_0_omnibox_as_a_no_op() {
+        // The band-0 shape (the test helpers + the headless-windowed
+        // state) paints no omnibox — the injection-seam posture extends.
+        let mut fb = Framebuffer::new(640, 360);
+        paint_omnibox(&mut fb, 0, 640, "http://a.test/", true);
+        assert_eq!(
+            fb.pixel(300, 14),
+            Some(Color::TRANSPARENT),
+            "a zero band paints no omnibox"
         );
     }
 }

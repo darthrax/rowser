@@ -409,6 +409,18 @@ struct WindowApp {
     /// window presents. Meaningful while the stack is non-empty (the
     /// back button enables at index > 0; the forward at index < len - 1).
     session_index: usize,
+    /// The omnibox's focus state (leg 150, D158 — features.md C2's input
+    /// slice): `true` while the band's address-bar input carries the
+    /// keyboard. The click on the band's omnibox rect focuses it (the
+    /// buffer seeds at the current URL — the browser shape); a click
+    /// outside the box, the Escape key, or a submitted entry unfocuses
+    /// (the buffer drops — the unfocused paint reads the base URL).
+    omnibox_focused: bool,
+    /// The omnibox's text buffer (leg 150, D158): the entered URL text
+    /// while focused. Meaningful only while [`Self::omnibox_focused`] —
+    /// the unfocused paint reads the base URL instead (the browser
+    /// shape: the address bar shows the presented page's URL at rest).
+    omnibox_text: String,
     /// The page to present: the real content raster at the current scroll
     /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
     /// semantics).
@@ -1230,6 +1242,24 @@ impl WindowApp {
             back_enabled,
             forward_enabled,
         );
+        // The omnibox (leg 150, D158): the focused buffer rides, the
+        // unfocused box reads the presented page's URL (the browser
+        // shape — the address bar shows the current page at rest).
+        let display = if self.omnibox_focused {
+            self.omnibox_text.clone()
+        } else {
+            self.base_url
+                .as_ref()
+                .map(|url| url.to_string())
+                .unwrap_or_default()
+        };
+        chrome::paint_omnibox(
+            &mut self.framebuffer,
+            self.band_height,
+            self.canvas.0,
+            &display,
+            self.omnibox_focused,
+        );
     }
 
     /// chrome band and re-presents it (upload + frame): the shared
@@ -1376,6 +1406,14 @@ impl WindowApp {
     /// tree through [`hit::run_at`], so the placeholder (no page) and plain
     /// text never capture.
     fn apply_key(&mut self, key: &Key) {
+        // The omnibox captures the keyboard while focused (leg 150,
+        // D158 — features.md C2's input slice): the page's key vocabulary
+        // (form editing, scrolling, the bookmark key) never rides while
+        // the address-bar input carries the focus.
+        if self.omnibox_focused {
+            self.apply_omnibox_key(key);
+            return;
+        }
         if self.focused_is_text_editable() {
             if matches!(key, Key::Named(NamedKey::Enter)) {
                 // Leg 63 (D71): implicit submission — Enter in a text-like
@@ -2553,24 +2591,40 @@ impl WindowApp {
         let Some(cursor) = self.cursor else {
             return;
         };
-        // D157: the band's first consumer — the nav controls. A click
-        // inside the band resolves onto a nav button (back/forward — the
-        // session cursor moves + the landed entry re-presents); a band
-        // click outside the buttons stays inert chrome (the D156 posture
-        // extends). The degenerate surface (the band-eaten resize — the
-        // D48 class) keeps the band inert too (window_to_document's guard
-        // rides the fall-through).
+        // D157/D158: the band's consumers — the nav controls + the
+        // omnibox. A click inside the band resolves onto a nav button
+        // (back/forward — the session cursor moves + the landed entry
+        // re-presents) or the omnibox (the address-bar input takes the
+        // keyboard); a band click outside the controls stays inert chrome
+        // (the D156 posture extends) — and drops the omnibox focus (the
+        // browser shape). The degenerate surface (the band-eaten resize —
+        // the D48 class) keeps the band inert too (window_to_document's
+        // guard rides the fall-through).
         if self.band_height > 0
             && cursor.y < self.band_height as f64
             && chrome::page_region_height(self.surface.1, self.band_height).is_some()
         {
-            match chrome::band_target_at(cursor.x, cursor.y, self.band_height) {
-                Some(chrome::ChromeTarget::Back) => self.navigate_session(-1),
-                Some(chrome::ChromeTarget::Forward) => self.navigate_session(1),
-                None => {}
+            match chrome::band_target_at(cursor.x, cursor.y, self.band_height, self.surface.0) {
+                Some(chrome::ChromeTarget::Back) => {
+                    self.unfocus_omnibox();
+                    self.navigate_session(-1);
+                }
+                Some(chrome::ChromeTarget::Forward) => {
+                    self.unfocus_omnibox();
+                    self.navigate_session(1);
+                }
+                Some(chrome::ChromeTarget::Omnibox) => self.focus_omnibox(),
+                // The band's gap/margins: inert chrome — the click
+                // unfocuses the omnibox (the browser shape: a click
+                // outside the box drops the input focus).
+                None => self.unfocus_omnibox(),
             }
             return;
         }
+        // A click on the page drops the omnibox focus (leg 150, D158 —
+        // the browser shape: the address bar's input never survives a
+        // click away from it).
+        self.unfocus_omnibox();
         let Some((x, y)) = hit::window_to_document(
             cursor.x,
             cursor.y,
@@ -3171,6 +3225,124 @@ impl WindowApp {
             Err(err) => {
                 eprintln!("rowser-app: the session move to {url} failed ({err})");
                 self.present_error_page(&url, &err);
+            }
+        }
+        // D80: the jar may have picked up Set-Cookie headers — the save
+        // gate decides whether the file writes (the D68 sibling shape).
+        self.persist_cookies();
+    }
+
+    /// Focuses the omnibox (leg 150, D158 — features.md C2's input slice):
+    /// the band's address-bar input takes the keyboard. The buffer seeds
+    /// at the presented page's URL (the browser shape — the user edits
+    /// from the current URL; the select-all-on-focus refinement rides
+    /// the list below). A second click while focused is a no-op (the
+    /// caret stays at the end).
+    fn focus_omnibox(&mut self) {
+        if self.omnibox_focused {
+            return;
+        }
+        self.omnibox_focused = true;
+        self.omnibox_text = self
+            .base_url
+            .as_ref()
+            .map(|url| url.to_string())
+            .unwrap_or_default();
+        self.repaint();
+    }
+
+    /// Unfocuses the omnibox (leg 150, D158): the buffer drops (the
+    /// unfocused paint reads the base URL — the browser shape). A no-op
+    /// while unfocused (the no-repaint posture — every page click rides
+    /// it).
+    fn unfocus_omnibox(&mut self) {
+        if !self.omnibox_focused {
+            return;
+        }
+        self.omnibox_focused = false;
+        self.omnibox_text.clear();
+        self.repaint();
+    }
+
+    /// Routes one key to the focused omnibox (leg 150, D158): printable
+    /// text appends, Backspace pops the last character, Enter submits
+    /// the entry, Escape unfocuses. Every other key is consumed without
+    /// acting (the caret-vocabulary refinement rides the list below —
+    /// the page's scroll/bookmark/form keys never ride while focused).
+    fn apply_omnibox_key(&mut self, key: &Key) {
+        match key {
+            Key::Character(text) => {
+                self.omnibox_text.push_str(text);
+                self.repaint();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.omnibox_text.pop();
+                self.repaint();
+            }
+            Key::Named(NamedKey::Enter) => self.submit_omnibox(),
+            Key::Named(NamedKey::Escape) => self.unfocus_omnibox(),
+            _ => {}
+        }
+    }
+
+    /// Submits the omnibox entry (leg 150, D158 — features.md C2's URL
+    /// entry): the trimmed buffer navigates as a fresh top-level
+    /// navigation — the link-navigation sibling's shape (the D85
+    /// top-level-safe site gate + the D80 cookie persist) + the
+    /// [`Self::apply_navigated_result`] convergence (the session-stack
+    /// push + the D137 visit record).
+    ///
+    /// Fail-open gates (the D26/D140 postures): an empty entry is a
+    /// silent no-op (the browser shape — the focus stays); an absent
+    /// navigation surface reports + survives (the explicit-action
+    /// shape — a file/default window navigates nowhere); an unparseable
+    /// entry reports + survives (the focus stays — the user corrects;
+    /// the scheme inference + the search fallback ride the refinement
+    /// list — the D65 parser requires the scheme). A failed fetch
+    /// presents the error page (the D151 shape) + unfocuses; a success
+    /// unfocuses (the buffer drops — the unfocused paint reads the new
+    /// base URL).
+    fn submit_omnibox(&mut self) {
+        let entry = self.omnibox_text.trim().to_string();
+        if entry.is_empty() {
+            return;
+        }
+        if self.navigation.is_none() {
+            eprintln!(
+                "rowser-app: the omnibox entry {entry} has no navigation surface; \
+                 the window survives"
+            );
+            return;
+        }
+        let url = match Url::parse(&entry) {
+            Ok(url) => url,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the omnibox entry {entry} did not parse ({err}); \
+                     the window survives"
+                );
+                return;
+            }
+        };
+        // The request-site context (the D85 shape — the link-navigation
+        // sibling): the omnibox entry is a top-level safe GET. Built
+        // before the navigation borrow.
+        let site = self.page_site(true, true);
+        let Some(navigation) = self.navigation.as_mut() else {
+            return;
+        };
+        match navigation.navigate_with_site(&url, &site) {
+            Ok(result) => {
+                // The fresh top-level navigation: the session-stack
+                // push + the visit record ride the convergence (the
+                // D157 shape).
+                self.apply_navigated_result(result);
+                self.unfocus_omnibox();
+            }
+            Err(err) => {
+                eprintln!("rowser-app: navigation to {url} failed ({err})");
+                self.present_error_page(&url, &err);
+                self.unfocus_omnibox();
             }
         }
         // D80: the jar may have picked up Set-Cookie headers — the save
@@ -4763,6 +4935,8 @@ pub(crate) fn run(
         band_height: chrome::BAND_HEIGHT_PX,
         session_stack: Vec::new(),
         session_index: 0,
+        omnibox_focused: false,
+        omnibox_text: String::new(),
         framebuffer,
         history_page: history,
         bookmarks_page: bookmarks,
@@ -4973,6 +5147,8 @@ pub(crate) fn run_wpt(
         band_height: 0,
         session_stack: Vec::new(),
         session_index: 0,
+        omnibox_focused: false,
+        omnibox_text: String::new(),
         framebuffer: resolved.framebuffer,
         // D138: the WPT runner's page is never the internal history
         // listing — the form intercept stays off.
@@ -5177,6 +5353,8 @@ mod tests {
             band_height: 0,
             session_stack: Vec::new(),
             session_index: 0,
+            omnibox_focused: false,
+            omnibox_text: String::new(),
             framebuffer,
             // D138: the fixture pages are never the internal history
             // listing — the form intercept stays off.
@@ -5243,10 +5421,13 @@ mod tests {
         // re-rasterizes with the band too — the pin rides both paths.
         app.present();
         let band = chrome::band_color();
+        // The band's top row left of the omnibox (leg 150, D158 — the
+        // box stretches across the band's middle; the margins + the nav
+        // controls' columns stay band).
         assert_eq!(
-            app.framebuffer.pixel(300, 5),
+            app.framebuffer.pixel(26, 5),
             Some(band),
-            "the band's top rows"
+            "the band's top rows (left of the omnibox)"
         );
         assert_eq!(
             app.framebuffer.pixel(300, 27),
@@ -10587,6 +10768,8 @@ mod tests {
             band_height: 0,
             session_stack: Vec::new(),
             session_index: 0,
+            omnibox_focused: false,
+            omnibox_text: String::new(),
             framebuffer,
         }
     }
@@ -10964,6 +11147,8 @@ mod tests {
             band_height: 0,
             session_stack: Vec::new(),
             session_index: 0,
+            omnibox_focused: false,
+            omnibox_text: String::new(),
             framebuffer,
         }
     }
@@ -11740,6 +11925,8 @@ mod tests {
             band_height: 0,
             session_stack: Vec::new(),
             session_index: 0,
+            omnibox_focused: false,
+            omnibox_text: String::new(),
             framebuffer,
         }
     }
@@ -12470,6 +12657,308 @@ mod tests {
             document_text(app.page.expect("the presented page must exist").document()),
             "D",
             "the presented page survives"
+        );
+    }
+    // --- The omnibox (leg 150, D158) -----------------------------------------
+    //
+    // The band's second consumer: the address-bar input (features.md C2's
+    // input slice). The click focuses the box (the buffer seeds at the
+    // presented page's URL); the keyboard routes to the buffer while
+    // focused; Enter submits the entry as a fresh top-level navigation
+    // (the link-navigation sibling's shape); the fail-open gates report +
+    // survive (the D26/D140 postures).
+
+    /// Focuses the omnibox over a banded window (the shared test shape:
+    /// the band rides, the resize re-lays out, the click lands on the
+    /// box's interior).
+    fn focus_omnibox_for_test(app: &mut WindowApp) {
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        app.cursor = Some(PhysicalPosition::new(300.0, 14.0));
+        app.apply_click();
+        assert!(app.omnibox_focused, "the band click focuses the box");
+    }
+
+    #[test]
+    fn should_focus_the_omnibox_on_a_band_click() {
+        // The click on the box's interior focuses the input; the buffer
+        // seeds at the presented page's URL (the browser shape — the
+        // user edits from the current URL).
+        let mut app = app_over("<b>START</b>");
+        app.base_url = Some(Url::parse("http://start.test/").expect("the test URL parses"));
+        focus_omnibox_for_test(&mut app);
+        assert_eq!(
+            app.omnibox_text, "http://start.test/",
+            "the buffer seeds at the base URL"
+        );
+        // A second click while focused is a no-op (the caret stays).
+        app.apply_click();
+        assert!(app.omnibox_focused, "the focused box stays focused");
+        assert_eq!(
+            app.omnibox_text, "http://start.test/",
+            "the buffer survives the second click"
+        );
+    }
+
+    #[test]
+    fn should_unfocus_the_omnibox_on_a_click_away() {
+        // The band's inert chrome (the gap) + the page region both drop
+        // the focus (the browser shape: a click outside the box ends the
+        // input); the buffer drops with it.
+        let mut app = app_over("<b>START</b>");
+        app.base_url = Some(Url::parse("http://start.test/").expect("the test URL parses"));
+        focus_omnibox_for_test(&mut app);
+        // The gap between the nav buttons (the band's inert chrome).
+        app.cursor = Some(PhysicalPosition::new(26.0, 10.0));
+        app.apply_click();
+        assert!(!app.omnibox_focused, "the gap click unfocuses");
+        assert!(app.omnibox_text.is_empty(), "the buffer drops");
+        // Refocus, then click the page region.
+        focus_omnibox_for_test(&mut app);
+        app.cursor = Some(PhysicalPosition::new(300.0, 100.0));
+        app.apply_click();
+        assert!(!app.omnibox_focused, "the page click unfocuses");
+        assert!(app.omnibox_text.is_empty(), "the buffer drops");
+    }
+
+    #[test]
+    fn should_append_and_erase_typed_text_in_the_omnibox() {
+        // Printable text appends; Backspace pops the last character
+        // (the v0 editing vocabulary — the caret movement rides the
+        // refinement list).
+        let mut app = app_over("<b>START</b>");
+        focus_omnibox_for_test(&mut app);
+        app.apply_key(&Key::Character("h".into()));
+        app.apply_key(&Key::Character("i".into()));
+        assert_eq!(app.omnibox_text, "hi", "the typed text appends");
+        app.apply_key(&Key::Named(NamedKey::Backspace));
+        assert_eq!(app.omnibox_text, "h", "Backspace pops the last character");
+    }
+
+    #[test]
+    fn should_unfocus_on_escape() {
+        // Escape drops the focus (the browser shape) — the buffer drops.
+        let mut app = app_over("<b>START</b>");
+        app.base_url = Some(Url::parse("http://start.test/").expect("the test URL parses"));
+        focus_omnibox_for_test(&mut app);
+        app.apply_key(&Key::Named(NamedKey::Escape));
+        assert!(!app.omnibox_focused, "Escape unfocuses");
+        assert!(app.omnibox_text.is_empty(), "the buffer drops");
+    }
+
+    #[test]
+    fn should_capture_the_keys_the_page_would_consume() {
+        // The focused omnibox swallows the page's key vocabulary: 'b'
+        // (the bookmark key) appends to the buffer instead of recording,
+        // and the scroll keys never move the page.
+        let mut app = app_over("<b>START</b>");
+        // No base URL — the focus seeds an empty buffer (the typing
+        // assertions read the buffer directly).
+        focus_omnibox_for_test(&mut app);
+        app.apply_key(&Key::Character("b".into()));
+        assert_eq!(
+            app.omnibox_text, "b",
+            "the bookmark key rides the buffer, not the bookmark"
+        );
+        let offset_before = app.scroll.offset();
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(
+            app.scroll.offset(),
+            offset_before,
+            "the scroll keys never ride while the omnibox is focused"
+        );
+    }
+
+    #[test]
+    fn should_navigate_to_the_typed_entry_on_enter() {
+        // The full entry shape: Enter submits the trimmed buffer as a
+        // fresh top-level navigation — the fetch rides the wire, the
+        // target presents, the session stack pushes, the visit records
+        // (the D137 site), and the focus drops (the unfocused paint
+        // reads the new base URL).
+        let (mock, captured) = NavMock::new(&[("http://target.test/", "<b>TARGET</b>")]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://start.test/").expect("the test URL parses")),
+        );
+        focus_omnibox_for_test(&mut app);
+        app.omnibox_text = "http://target.test/".to_string();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        // The focus drops + the buffer drops.
+        assert!(!app.omnibox_focused, "the submit unfocuses");
+        assert!(app.omnibox_text.is_empty(), "the buffer drops");
+        // The target presents.
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(
+            text.contains("TARGET"),
+            "the target page presents: {text:?}"
+        );
+        // The fetch rode the wire once.
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the entry rode the wire once");
+        assert_eq!(requests[0].0, "http://target.test/");
+        // The session stack pushed the final URL (the D157 shape — the
+        // empty stack starts, the navigation pushes its entry).
+        assert_eq!(app.session_stack.len(), 1, "the stack carries one entry");
+        assert_eq!(app.session_index, 0, "the cursor rides the entry");
+        // The visit records (the D137 site).
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the store is injected")
+            .visits(10)
+            .expect("the visits read");
+        assert_eq!(visits.len(), 1, "the navigation records one visit");
+        assert_eq!(visits[0].url, "http://target.test/");
+    }
+
+    #[test]
+    fn should_report_and_survive_on_an_unparseable_entry() {
+        // The D65 parser requires the scheme: an unparseable entry
+        // reports + survives — the focus stays (the user corrects), no
+        // fetch rides, the page never changes. (The scheme inference +
+        // the search fallback ride the refinement list.)
+        let (mock, captured) = NavMock::new(&[("http://target.test/", "<b>TARGET</b>")]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://start.test/").expect("the test URL parses")),
+        );
+        focus_omnibox_for_test(&mut app);
+        app.omnibox_text = "not a url".to_string();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(app.omnibox_focused, "the focus stays — the user corrects");
+        assert_eq!(app.omnibox_text, "not a url", "the buffer survives");
+        assert!(recorded(&captured).is_empty(), "no fetch rode the wire");
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(text.contains("START"), "the old page survives: {text:?}");
+    }
+
+    #[test]
+    fn should_noop_on_an_empty_entry() {
+        // An empty (or whitespace) entry is a silent no-op — the focus
+        // stays, no fetch rides (the browser shape: the user keeps
+        // typing).
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        focus_omnibox_for_test(&mut app);
+        app.omnibox_text = "   ".to_string();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(app.omnibox_focused, "the focus stays");
+        assert!(recorded(&captured).is_empty(), "no fetch rode the wire");
+    }
+
+    #[test]
+    fn should_report_and_survive_without_a_navigation_surface() {
+        // The explicit-action fail-open (the D26/D140 postures): a
+        // file/default window has no navigation surface — the entry
+        // reports + the window survives (the focus stays).
+        let mut app = app_over("<b>START</b>");
+        focus_omnibox_for_test(&mut app);
+        app.omnibox_text = "http://x.test/".to_string();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(app.omnibox_focused, "the window survives the submit");
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(text.contains("START"), "the old page survives: {text:?}");
+    }
+
+    #[test]
+    fn should_present_the_error_page_on_a_failed_entry() {
+        // The failed fetch presents the error page (the D151 shape) +
+        // unfocuses; the failed attempt records no visit (the D150
+        // posture — an error page is not a navigation).
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://start.test/").expect("the test URL parses")),
+        );
+        focus_omnibox_for_test(&mut app);
+        app.omnibox_text = "http://missing.test/".to_string();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(!app.omnibox_focused, "the failed submit unfocuses");
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the attempt rode the wire once");
+        // The error page presents over the failed URL.
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(
+            text.contains("http://missing.test/"),
+            "the failed URL rides the error page: {text:?}"
+        );
+        assert!(text.contains("ERROR"), "the error band rides: {text:?}");
+        // The failed attempt records no visit.
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the store is injected")
+            .visits(10)
+            .expect("the visits read");
+        assert!(visits.is_empty(), "the error page records no visit");
+    }
+
+    #[test]
+    fn should_paint_the_omnibox_with_the_page_url_at_rest() {
+        // The paint pin (the D158 shape): the unfocused box reads the
+        // presented page's URL; the focused box reads the buffer +
+        // rides the caret.
+        let mut app = app_over("<b>START</b>");
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        app.base_url = Some(Url::parse("http://start.test/").expect("the test URL parses"));
+        app.present();
+        // Unfocused: the URL's first glyph ('h' — the left stem) rides
+        // the pen; no caret.
+        assert_eq!(
+            app.framebuffer.pixel(56, 9),
+            Some(chrome::omnibox_text_color()),
+            "the URL rides at rest"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(166, 9),
+            Some(chrome::omnibox_fill()),
+            "the unfocused box carries no caret"
+        );
+        // Focused: the buffer rides ('A' — the center column at the pen)
+        // + the caret after it.
+        focus_omnibox_for_test(&mut app);
+        app.omnibox_text = "A".to_string();
+        app.repaint();
+        assert_eq!(
+            app.framebuffer.pixel(56, 9),
+            Some(chrome::omnibox_fill()),
+            "the focused box paints the buffer, not the URL"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(58, 9),
+            Some(chrome::omnibox_text_color()),
+            "the buffer's glyph rides the pen"
+        );
+        // The caret: one text + 1*8 - 2 = 62.
+        assert_eq!(
+            app.framebuffer.pixel(62, 9),
+            Some(chrome::omnibox_text_color()),
+            "the caret rides after the buffer"
         );
     }
 }
