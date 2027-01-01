@@ -91,6 +91,49 @@ fn should_persist_bookmarks_when_reopened_from_the_same_file() {
 }
 
 #[test]
+fn should_persist_downloads_when_reopened_from_the_same_file() {
+    // The D142 download store's persistence boundary: downloads written
+    // through one open database survive closing it and reopening the same
+    // file — the v4 schema's `downloads` table rides the same ladder.
+    let db = TempDatabase::new("persist-downloads");
+    {
+        let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database opens");
+        let first = storage
+            .add_download("https://example.test/a", "a", 1000)
+            .expect("the first download adds");
+        storage
+            .add_download("https://example.test/b", "b", 2000)
+            .expect("the second download adds");
+        storage
+            .update_download(
+                &first,
+                rowser_storage::DownloadState::Completed,
+                100,
+                Some(100),
+                Some(1500),
+            )
+            .expect("the completion records");
+    }
+    let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database reopens");
+    let downloads = storage.downloads(10).expect("the listing lands");
+    assert_eq!(downloads.len(), 2, "both downloads survive the reopen");
+    assert_eq!(
+        downloads[0].filename, "b",
+        "the newest-first order survives the reopen"
+    );
+    assert_eq!(downloads[0].created_at_ms, 2000);
+    assert_eq!(downloads[1].created_at_ms, 1000);
+    assert_eq!(
+        downloads[1].state,
+        rowser_storage::DownloadState::Completed,
+        "the completed state survives the reopen"
+    );
+    assert_eq!(downloads[1].bytes_received, 100);
+    assert_eq!(downloads[1].total_bytes, Some(100));
+    assert_eq!(downloads[1].completed_at_ms, Some(1500));
+}
+
+#[test]
 fn should_persist_entries_when_reopened_from_the_same_file() {
     let db = TempDatabase::new("persist");
     {

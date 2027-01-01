@@ -11,9 +11,10 @@
 //!
 //! The schema ladder (the D77 recorded shape — "the ladder lands with the
 //! first migration"): each rung is a `version < N` step; step 1 is the v0
-//! entries table, step 2 (D136) adds the history's `visits` table, and
-//! step 3 (D139) adds the bookmark store's `bookmarks` table. A database
-//! stamped newer than [`SCHEMA_VERSION`] fails closed.
+//! entries table, step 2 (D136) adds the history's `visits` table, step 3
+//! (D139) adds the bookmark store's `bookmarks` table, and step 4 (D142)
+//! adds the download store's `downloads` table. A database stamped newer
+//! than [`SCHEMA_VERSION`] fails closed.
 //!
 //! Tests: the unit tests at the bottom drive an in-memory database (no
 //! FS/IO — AGENTS.md); the persistence boundary (entries survive
@@ -29,7 +30,7 @@ use crate::StorageError;
 /// The schema version this build writes and understands. Bumped by a
 /// migration leg; a database stamped higher fails closed
 /// ([`StorageError::SchemaVersion`]).
-pub(crate) const SCHEMA_VERSION: u64 = 3;
+pub(crate) const SCHEMA_VERSION: u64 = 4;
 
 /// The v0 table: origin-scoped entries. The `(origin, key)` primary key
 /// doubles as the upsert's conflict target; the rowid keeps insertion
@@ -68,6 +69,26 @@ const CREATE_BOOKMARKS_TABLE: &str = "CREATE TABLE IF NOT EXISTS bookmarks (
     url        TEXT NOT NULL,
     title      TEXT,
     created_at INTEGER NOT NULL
+)";
+
+/// The v4 table (D142 — the third migration rung): one row per recorded
+/// download. The `id` is the download's ULID (D10 — the primary key);
+/// `url`/`filename` are opaque strings (the safe-filename handling (M14)
+/// belongs to the producer layer); `state` is the lifecycle state's TEXT
+/// shape (the D142 `DownloadState` mapping); `bytes_received`/`total_bytes`
+/// are the byte progress; `created_at`/`completed_at` are milliseconds
+/// since the Unix epoch (the host-driven wall-time shape, D68). The rowid
+/// keeps the insertion order observable (the same-millisecond tiebreak in
+/// the download listings).
+const CREATE_DOWNLOADS_TABLE: &str = "CREATE TABLE IF NOT EXISTS downloads (
+    id             TEXT PRIMARY KEY,
+    url            TEXT NOT NULL,
+    filename       TEXT NOT NULL,
+    state          TEXT NOT NULL,
+    bytes_received INTEGER NOT NULL,
+    total_bytes    INTEGER,
+    created_at     INTEGER NOT NULL,
+    completed_at   INTEGER
 )";
 
 /// A SQLite-backed store of origin-scoped key-value entries — the data
@@ -284,9 +305,10 @@ pub(crate) fn query_error(operation: &str, error: rusqlite::Error) -> StorageErr
 
 /// Brings `conn` to [`SCHEMA_VERSION`] along the migration ladder: each
 /// rung is a `version < N` step (step 1 — the v0 entries table; step 2 —
-/// the D136 visits table; step 3 — the D139 bookmarks table), fresh
-/// connections run every rung, current ones pass through, and a newer
-/// schema fails closed rather than risk writing under an unknown shape.
+/// the D136 visits table; step 3 — the D139 bookmarks table; step 4 — the
+/// D142 downloads table), fresh connections run every rung, current ones
+/// pass through, and a newer schema fails closed rather than risk writing
+/// under an unknown shape.
 fn migrate(conn: &Connection) -> Result<(), StorageError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", params![], |row| row.get(0))
@@ -308,6 +330,10 @@ fn migrate(conn: &Connection) -> Result<(), StorageError> {
     }
     if version < 3 {
         conn.execute_batch(CREATE_BOOKMARKS_TABLE)
+            .map_err(|error| StorageError::Open(format!("creating the schema: {error}")))?;
+    }
+    if version < 4 {
+        conn.execute_batch(CREATE_DOWNLOADS_TABLE)
             .map_err(|error| StorageError::Open(format!("creating the schema: {error}")))?;
     }
     if version < SCHEMA_VERSION as i64 {
@@ -665,6 +691,10 @@ mod tests {
             table_exists(&storage.conn, "bookmarks"),
             "the v3 bookmarks table lands on a fresh database"
         );
+        assert!(
+            table_exists(&storage.conn, "downloads"),
+            "the v4 downloads table lands on a fresh database"
+        );
     }
 
     #[test]
@@ -752,6 +782,72 @@ mod tests {
         assert_eq!(
             url, "https://example.test/a",
             "the v2 visit survives the migration"
+        );
+    }
+
+    #[test]
+    fn should_migrate_a_v3_database_when_migrating() {
+        // The third migration (the D142 rung): a v3-shaped database gains
+        // the downloads table; its entries, visits, and bookmarks survive
+        // untouched.
+        let conn = rusqlite::Connection::open_in_memory().expect("the raw connection opens");
+        conn.execute_batch(
+            "CREATE TABLE storage_entries (
+                origin TEXT NOT NULL,
+                key    TEXT NOT NULL,
+                value  TEXT NOT NULL,
+                PRIMARY KEY (origin, key)
+            );
+            CREATE TABLE visits (
+                id         TEXT PRIMARY KEY,
+                url        TEXT NOT NULL,
+                site       TEXT NOT NULL,
+                title      TEXT,
+                visited_at INTEGER NOT NULL
+            );
+            CREATE TABLE bookmarks (
+                id         TEXT PRIMARY KEY,
+                url        TEXT NOT NULL,
+                title      TEXT,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO storage_entries VALUES ('https://example.test', 'a', '1');
+            INSERT INTO visits VALUES ('id1', 'https://example.test/a', 'example.test', NULL, 1000);
+            INSERT INTO bookmarks VALUES ('id2', 'https://example.test/b', 'B', 2000);
+            PRAGMA user_version = 3",
+        )
+        .expect("the v3 shape stamps");
+        super::migrate(&conn).expect("the v3 database migrates");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", rusqlite::params![], |row| row.get(0))
+            .expect("the version reads");
+        assert_eq!(
+            version,
+            super::SCHEMA_VERSION as i64,
+            "the migrated database carries this build's version"
+        );
+        assert!(
+            table_exists(&conn, "downloads"),
+            "the migration adds the downloads table"
+        );
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM storage_entries WHERE origin = 'https://example.test'",
+                rusqlite::params![],
+                |row| row.get(0),
+            )
+            .expect("the entry reads");
+        assert_eq!(value, "1", "the v1 entry survives the migration");
+        let bookmark_url: String = conn
+            .query_row(
+                "SELECT url FROM bookmarks WHERE id = 'id2'",
+                rusqlite::params![],
+                |row| row.get(0),
+            )
+            .expect("the bookmark reads");
+        assert_eq!(
+            bookmark_url, "https://example.test/b",
+            "the v3 bookmark survives the migration"
         );
     }
 
