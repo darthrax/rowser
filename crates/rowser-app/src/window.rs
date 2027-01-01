@@ -8,6 +8,15 @@
 //! backend (D4, D26), with the D4 empty-window fallback when no usable
 //! GPU exists.
 //!
+//! The window carries the chrome band (leg 148, D156): the top
+//! [`crate::chrome::BAND_HEIGHT_PX`] rows are the window chrome — the band
+//! v0 is draw-only (the first consumer rides the next leg) — and the page
+//! viewport is the surface minus the band; a click inside the band is
+//! chrome (no document action — the [`crate::hit::window_to_document`]
+//! mapping returns `None` there). The headless paths (the screenshot and
+//! real-content entries, the WPT runner) never ride the band — the
+//! byte-compared gate references stay identical.
+//!
 //! Lifecycle (D26): [`GpuBackend::probe`] runs first and never touches the
 //! window — its failure means "no usable GPU" and the window stays as the
 //! plain empty window (the deterministic CPU path remains the screenshot
@@ -126,6 +135,7 @@ use rowser_ui::downloads::{
 };
 use rowser_ui::history::{CLEAR_FORM_ACTION, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD};
 
+use crate::chrome;
 use crate::content::{self, ContentError, Page};
 use crate::default_page;
 use crate::form::{FormKey, FormState, ToggleKind};
@@ -374,9 +384,16 @@ struct WindowApp {
     /// raster canvas ([`hit::window_to_document`], D48).
     surface: (u32, u32),
     /// The raster canvas size in physical px: the size a real content page
-    /// is laid out and rasterized at — the surface size (leg 40, D48), or
-    /// the fixed sample size for a degenerate resize.
+    /// is laid out and rasterized at — the surface size minus the chrome
+    /// band's height (leg 40, D48; leg 148, D156), or the fixed sample size
+    /// for a degenerate resize.
     canvas: (u32, u32),
+    /// The chrome band height in physical px (D156): the window's top rows
+    /// the chrome occupies; the page viewport is the surface minus the
+    /// band. The production window wires [`crate::chrome::BAND_HEIGHT_PX`];
+    /// the test helpers and the headless-windowed state ride a zero band
+    /// (the injection-seam shape — the existing pins keep their geometry).
+    band_height: u32,
     /// The page to present: the real content raster at the current scroll
     /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
     /// semantics).
@@ -1181,46 +1198,59 @@ impl WindowApp {
             .min()
     }
 
-    /// Rasterizes the built page at the current scroll offset and
-    /// re-presents it (upload + frame): the shared presentation tail of the
-    /// scroll (D37), focus (D40), form-edit (leg 24), and resize (leg 40)
-    /// seams. No-op without a built page, in fallback mode, or after
-    /// degrading.
+    /// Rasterizes the built page at the current scroll offset below the
+    /// chrome band and re-presents it (upload + frame): the shared
+    /// presentation tail of the scroll (D37), focus (D40), form-edit
+    /// (leg 24), and resize (leg 40) seams. No-op without a built page, in
+    /// fallback mode, or after degrading.
     fn present(&mut self) {
         let Some(page) = self.page.as_ref() else {
             return;
         };
-        self.framebuffer =
-            content::raster(page, self.scroll.offset(), self.canvas.0, self.canvas.1);
+        self.framebuffer = content::raster_band(
+            page,
+            self.scroll.offset(),
+            self.canvas.0,
+            self.canvas.1 + self.band_height,
+            self.band_height,
+        );
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.upload(&self.framebuffer);
         }
         self.render_frame();
     }
 
-    /// Applies one window resize (leg 40, D48): the single resize seam,
-    /// called from [`Self::resumed`] (the first frame matches the window's
-    /// actual size) and [`WindowEvent::Resized`]. Updates the surface and
-    /// the renderer's swapchain, then — for a real content page at a
-    /// non-degenerate size — re-layouts at the new width through the edit
-    /// seam ([`crate::content::Page::relayout`], carrying the form
+    /// Applies one window resize (leg 40, D48; leg 148, D156): the single
+    /// resize seam, called from [`Self::resumed`] (the first frame matches
+    /// the window's actual size) and [`WindowEvent::Resized`]. Updates the
+    /// surface and the renderer's swapchain, then — for a real content page
+    /// at a non-degenerate size — re-layouts at the new width through the
+    /// edit seam ([`crate::content::Page::relayout`], carrying the form
     /// values/checked/caret/focus overrides so the live state survives),
     /// re-clamps the scroll to the re-laid-out content and the new
-    /// viewport, and re-rasterizes at the new canvas. A degenerate size
-    /// (e.g. minimized) keeps the last frame and canvas — clicks map onto
-    /// nothing (the [`hit::window_to_document`] degenerate-surface guard).
-    /// The placeholder keeps its fixed sample raster (v0 stretch — it
-    /// remains the D24 reference until consciously replaced). A relayout
-    /// failure degrades once (D26 policy — the same content already
-    /// rasterized, so a failure signals an internal inconsistency, D35):
-    /// keep the last frame.
+    /// viewport — the page viewport is the surface minus the chrome band's
+    /// height (D156) — and re-rasterizes at the new canvas with the band
+    /// composited. A degenerate size (e.g. minimized, or a height at or
+    /// below the band — the D156 posture extends the D48 guard) keeps the
+    /// last frame and canvas — clicks map onto nothing (the
+    /// [`hit::window_to_document`] degenerate-surface guard). The
+    /// placeholder keeps its fixed sample raster (v0 stretch — it remains
+    /// the D24 reference until consciously replaced). A relayout failure
+    /// degrades once (D26 policy — the same content already rasterized, so
+    /// a failure signals an internal inconsistency, D35): keep the last
+    /// frame.
     fn apply_resize(&mut self, width: u32, height: u32) {
         self.surface = (width, height);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.resize_surface(width, height);
         }
-        if width == 0 || height == 0 {
-            // Degenerate: present the last frame stretched as before.
+        if width == 0
+            || height == 0
+            || chrome::page_region_height(height, self.band_height).is_none()
+        {
+            // Degenerate: present the last frame stretched as before. The
+            // band-eats-the-surface shape joins the degenerate class (the
+            // D156 posture extends the D48 guard).
             self.render_frame();
             return;
         }
@@ -1242,12 +1272,21 @@ impl WindowApp {
                     eprintln!("rowser-app: resize relayout failed ({err}); keeping the last frame");
                 }
             }
-            // The scroll seam follows the re-laid-out content and the new
-            // viewport height (the D37 clamp re-applies).
-            self.scroll.resize(page.content_height(), height as f32);
-            if (width, height) != self.canvas {
-                self.canvas = (width, height);
-                self.framebuffer = content::raster(page, self.scroll.offset(), width, height);
+            // The page viewport is the surface minus the chrome band
+            // (D156): the scroll seam follows the re-laid-out content and
+            // the band-shrunk viewport height (the D37 clamp re-applies).
+            let viewport_height = height - self.band_height;
+            self.scroll
+                .resize(page.content_height(), viewport_height as f32);
+            if (width, viewport_height) != self.canvas {
+                self.canvas = (width, viewport_height);
+                self.framebuffer = content::raster_band(
+                    page,
+                    self.scroll.offset(),
+                    width,
+                    height,
+                    self.band_height,
+                );
             }
         }
         if let Some(renderer) = self.renderer.as_mut() {
@@ -2485,7 +2524,11 @@ impl WindowApp {
             self.surface,
             self.scroll.offset(),
             self.canvas,
+            self.band_height,
         ) else {
+            // The chrome band occupies the window's top rows (D156): a
+            // click inside the band is chrome — the band v0 is draw-only,
+            // so the click is inert (no document action).
             return;
         };
         // The hit phase reads the kept tree; the mutation phase (focus,
@@ -3156,8 +3199,13 @@ impl WindowApp {
             eprintln!("rowser-app: repaint failed ({err}); keeping the last frame");
             return;
         }
-        self.framebuffer =
-            content::raster(page, self.scroll.offset(), self.canvas.0, self.canvas.1);
+        self.framebuffer = content::raster_band(
+            page,
+            self.scroll.offset(),
+            self.canvas.0,
+            self.canvas.1 + self.band_height,
+            self.band_height,
+        );
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.upload(&self.framebuffer);
         }
@@ -4568,6 +4616,7 @@ pub(crate) fn run(
         cursor: None,
         surface: (0, 0),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+        band_height: chrome::BAND_HEIGHT_PX,
         framebuffer,
         history_page: history,
         bookmarks_page: bookmarks,
@@ -4767,6 +4816,7 @@ pub(crate) fn run_wpt(
         cursor: None,
         surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+        band_height: 0,
         framebuffer: resolved.framebuffer,
         // D138: the WPT runner's page is never the internal history
         // listing — the form intercept stays off.
@@ -4968,6 +5018,7 @@ mod tests {
             cursor: None,
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            band_height: 0,
             framebuffer,
             // D138: the fixture pages are never the internal history
             // listing — the form intercept stays off.
@@ -5008,6 +5059,146 @@ mod tests {
         app.apply_click();
         assert_eq!(app.focus.focused(), None, "a miss blurs");
         assert_eq!(app.framebuffer.pixel(19, 19), Some(Color::WHITE));
+    }
+
+    // --- The chrome band (leg 148, D156) ------------------------------------
+    //
+    // The windowed presentation composites the chrome band over the top of
+    // the window: the band rows carry the band color, the page viewport is
+    // the surface minus the band, and a click inside the band is inert
+    // chrome. The test helpers ride a zero band by default — these pins set
+    // the production band height explicitly (the injection-seam shape).
+
+    #[test]
+    fn should_composite_the_band_into_the_presented_frame() {
+        let html = "<style>div { margin: 20px; background: #eef; width: 100px; height: 40px }</style>\
+                    <div></div>";
+        let mut app = app_over(html);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        assert_eq!(
+            app.canvas,
+            (640, 360 - chrome::BAND_HEIGHT_PX),
+            "the canvas is the surface minus the band"
+        );
+        // The shared presentation tail (the scroll/focus/repaint path)
+        // re-rasterizes with the band too — the pin rides both paths.
+        app.present();
+        let band = chrome::band_color();
+        assert_eq!(
+            app.framebuffer.pixel(300, 5),
+            Some(band),
+            "the band's top rows"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(300, 27),
+            Some(band),
+            "the band's last row"
+        );
+        // The fragment (20, 20, 100, 40) rides 28 px below the document
+        // origin: its background box lands at (20, 48).
+        assert_eq!(
+            app.framebuffer.pixel(50, 53),
+            Some(Color::new(238, 238, 255, 255)),
+            "the fragment rides below the band"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(300, 300),
+            Some(Color::WHITE),
+            "the page background below the fragment"
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_click_inside_the_band() {
+        // The band is inert in v0 (draw-only): a click inside it has no
+        // document mapping. A click below the band rides the shifted
+        // mapping — the ring fixture's fragment (20, 20, 17.6, 16.0).
+        let html = "<style>div { margin: 20px }</style><div><a href=\"basic.html\">AB</a></div>";
+        let mut app = app_over(html);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        app.cursor = Some(PhysicalPosition::new(25.0, 10.0));
+        app.apply_click();
+        assert_eq!(app.focus.focused(), None, "a band click is inert");
+        // The fragment's document rows (20, 36) ride at window rows
+        // (48, 64): the click at (25, 53) hits the link.
+        app.cursor = Some(PhysicalPosition::new(25.0, 53.0));
+        app.apply_click();
+        assert!(
+            app.focus.focused().is_some(),
+            "the click below the band hits the fragment"
+        );
+    }
+
+    #[test]
+    fn should_clamp_the_scroll_to_the_band_shrunk_viewport() {
+        // The scroll viewport is the surface minus the band (D156): the
+        // D37 clamp ranges over the page viewport only.
+        let html = "<style>body { margin: 0 } div { width: 640px; height: 200px; background: #cdf }</style>\
+                    <div></div><div></div><div></div><div></div>";
+        let mut app = app_over(html);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        // Content 800 px; viewport 360 - 28 = 332 -> max offset 468 (the
+        // band-less clamp would ride 440).
+        app.scroll.scroll_to(1000.0);
+        assert_eq!(
+            app.scroll.offset(),
+            468.0,
+            "the clamp ranges over the band-shrunk viewport"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_band_across_a_resize() {
+        let html = "<style>div { margin: 20px; background: #eef; width: 100px; height: 40px }</style>\
+                    <div></div>";
+        let mut app = app_over(html);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(800, 600);
+        assert_eq!(app.surface, (800, 600));
+        assert_eq!(
+            app.canvas,
+            (800, 600 - chrome::BAND_HEIGHT_PX),
+            "the canvas tracks the surface minus the band"
+        );
+        let band = chrome::band_color();
+        assert_eq!(
+            app.framebuffer.pixel(0, 0),
+            Some(band),
+            "the band's top-left rides"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(400, 27),
+            Some(band),
+            "the band's last row rides"
+        );
+    }
+
+    #[test]
+    fn should_treat_a_band_eaten_resize_as_degenerate() {
+        // A resize to a height at or below the band carries no page
+        // extent — the D48 degenerate posture extends (the last frame
+        // keeps, the canvas keeps its geometry).
+        let html = "<style>div { margin: 20px; background: #eef; width: 100px; height: 40px }</style>\
+                    <div></div>";
+        let mut app = app_over(html);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        let last = app.framebuffer.as_raw().to_vec();
+        app.apply_resize(640, 20);
+        assert_eq!(app.surface, (640, 20));
+        assert_eq!(
+            app.canvas,
+            (640, 360 - chrome::BAND_HEIGHT_PX),
+            "the canvas keeps the last page geometry"
+        );
+        assert_eq!(
+            app.framebuffer.as_raw(),
+            last.as_slice(),
+            "the last frame keeps"
+        );
     }
 
     #[test]
@@ -10035,6 +10226,7 @@ mod tests {
             cursor: None,
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            band_height: 0,
             framebuffer,
         }
     }
@@ -10409,6 +10601,7 @@ mod tests {
             cursor: None,
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            band_height: 0,
             framebuffer,
         }
     }
@@ -11182,6 +11375,7 @@ mod tests {
             cursor: None,
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            band_height: 0,
             framebuffer,
         }
     }

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use rowser_net::Url;
 
+mod chrome;
 mod content;
 mod default_page;
 mod form;

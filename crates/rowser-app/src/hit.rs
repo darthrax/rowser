@@ -78,10 +78,15 @@ pub(crate) fn run_at<'a>(result: &'a LayoutResult, path: &[usize]) -> Option<&'a
 }
 
 /// Maps a window position (physical px, window top-left origin — winit's
-/// [`CursorMoved`] space) onto document coordinates: the page is rasterized
-/// at `canvas` px and stretched to `surface` px (D26 v0 semantics), and the
-/// viewport is scrolled `scroll_y` px down the document (D37). Returns
-/// `None` for a degenerate surface (no extent to divide by).
+/// [`CursorMoved`] space) onto document coordinates: the chrome band
+/// occupies the window's top rows (D156 — the windowed path wires the
+/// production band height; the test helpers and the headless shapes ride a
+/// zero band), the page is rasterized at `canvas` px and stretched over
+/// the window rows below the band (D26 v0 semantics), and the viewport is
+/// scrolled `scroll_y` px down the document (D37). Returns `None` for a
+/// degenerate surface (no extent to divide by), for a window point inside
+/// the band (chrome — no document mapping), and for a degenerate page
+/// region (the surface height at or below the band).
 #[must_use = "the mapped point is the point of the call"]
 pub(crate) fn window_to_document(
     win_x: f64,
@@ -89,15 +94,27 @@ pub(crate) fn window_to_document(
     surface: (u32, u32),
     scroll_y: f32,
     canvas: (u32, u32),
+    band_height: u32,
 ) -> Option<(f32, f32)> {
     let (surface_w, surface_h) = (surface.0 as f64, surface.1 as f64);
     if surface_w <= 0.0 || surface_h <= 0.0 {
         return None;
     }
-    // The raster is stretched to the surface (D26 v0): window px scale
+    // The chrome band occupies the window's top rows (D156): a window
+    // point inside the band has no document mapping.
+    if win_y < band_height as f64 {
+        return None;
+    }
+    // The page region: the window rows below the band map onto the canvas
+    // (the band shrinks the region the canvas stretches over).
+    let page_region_h = surface_h - band_height as f64;
+    if page_region_h <= 0.0 {
+        return None;
+    }
+    // The raster is stretched to the page region (D26 v0): window px scale
     // onto canvas px, then the scroll offset shifts into document space.
     let x = (win_x * canvas.0 as f64 / surface_w) as f32;
-    let y = (win_y * canvas.1 as f64 / surface_h) as f32 + scroll_y;
+    let y = ((win_y - band_height as f64) * canvas.1 as f64 / page_region_h) as f32 + scroll_y;
     Some((x, y))
 }
 
@@ -407,23 +424,61 @@ mod tests {
     fn should_map_window_coordinates_to_document_coordinates() {
         // The surface stretches the 640x360 canvas: 1280x720 doubles it.
         assert_eq!(
-            window_to_document(64.0, 36.0, (1280, 720), 0.0, (640, 360)),
+            window_to_document(64.0, 36.0, (1280, 720), 0.0, (640, 360), 0),
             Some((32.0, 18.0))
         );
         // A non-integer scale: 1000x360 surface over a 640x360 canvas.
         assert_eq!(
-            window_to_document(500.0, 0.0, (1000, 360), 0.0, (640, 360)),
+            window_to_document(500.0, 0.0, (1000, 360), 0.0, (640, 360), 0),
             Some((320.0, 0.0))
         );
         // The scroll offset shifts the y mapping (D37).
         assert_eq!(
-            window_to_document(0.0, 180.0, (640, 360), 100.0, (640, 360)),
+            window_to_document(0.0, 180.0, (640, 360), 100.0, (640, 360), 0),
             Some((0.0, 280.0))
         );
         // A degenerate surface has no extent to divide by.
         assert_eq!(
-            window_to_document(10.0, 10.0, (0, 0), 0.0, (640, 360)),
+            window_to_document(10.0, 10.0, (0, 0), 0.0, (640, 360), 0),
             None
+        );
+    }
+
+    #[test]
+    fn should_ignore_window_points_inside_the_chrome_band() {
+        // The chrome band occupies the window's top rows (D156): a window
+        // point inside the band has no document mapping — the click seam
+        // treats it as chrome (the band v0 is draw-only — no action).
+        assert_eq!(
+            window_to_document(320.0, 0.0, (640, 360), 0.0, (640, 332), 28),
+            None,
+            "the band's top row"
+        );
+        assert_eq!(
+            window_to_document(320.0, 27.0, (640, 360), 0.0, (640, 332), 28),
+            None,
+            "the band's last row"
+        );
+        // The first page row maps to the canvas top (the 1:1 geometry).
+        assert_eq!(
+            window_to_document(320.0, 28.0, (640, 360), 0.0, (640, 332), 28),
+            Some((320.0, 0.0)),
+            "the first page row maps to the canvas top"
+        );
+        // A window point below the band shifts into canvas space and the
+        // scroll offset rides (the D37 shape under the band).
+        assert_eq!(
+            window_to_document(100.0, 78.0, (640, 360), 50.0, (640, 332), 28),
+            Some((100.0, 100.0)),
+            "the band offset + the scroll shift the mapped y"
+        );
+        // A degenerate page region (the surface height at or below the
+        // band) has no mapping at all — the point rides below the band's
+        // rows but the surface carries no page extent.
+        assert_eq!(
+            window_to_document(320.0, 30.0, (640, 20), 0.0, (640, 0), 28),
+            None,
+            "the band eats the surface"
         );
     }
 
