@@ -306,6 +306,53 @@ impl JsEngine {
         Ok(())
     }
 
+    /// The number of realm media elements in tree order (the D172
+    /// host-feed enumeration — the decoder/output wiring leg loops it to
+    /// feed every pending element).
+    pub fn media_element_count(&mut self) -> Result<usize, ScriptError> {
+        crate::media::media_elements(&mut self.context)
+            .map(|elements| elements.len())
+            .map_err(|error| classify(&error))
+    }
+
+    /// Notes the metadata pass for the `which`-th media element (tree
+    /// order) — the host-feed seam mirroring the D167 `note_metadata`:
+    /// the loading posture only, fail closed elsewhere; a negative or
+    /// non-finite duration rides as unknown; autoplay starts playback.
+    /// The element's queued events drain after the transition (the D115
+    /// host-originated posture). An out-of-range index fails closed.
+    pub fn media_note_metadata(
+        &mut self,
+        which: usize,
+        duration: Option<f64>,
+    ) -> Result<(), ScriptError> {
+        let element = Self::media_element_at(&mut self.context, which)?;
+        crate::media::note_metadata(&element, duration, &mut self.context)
+            .map_err(|error| classify(&error))
+    }
+
+    /// Advances the clock of the `which`-th media element (tree order) by
+    /// `delta` seconds — the host-feed seam mirroring the D167
+    /// `advance_time`: only the playing posture advances; the advance is
+    /// rate-scaled; the end seam restarts at zero (loop) or enters ended.
+    /// The element's queued events drain after the transition. An
+    /// out-of-range index fails closed.
+    pub fn media_advance_time(&mut self, which: usize, delta: f64) -> Result<(), ScriptError> {
+        let element = Self::media_element_at(&mut self.context, which)?;
+        crate::media::advance_time(&element, delta, &mut self.context)
+            .map_err(|error| classify(&error))
+    }
+
+    /// Resolves the `which`-th media element in tree order (the host-feed
+    /// enumeration — fail closed on an out-of-range index).
+    fn media_element_at(context: &mut Context, which: usize) -> Result<JsObject, ScriptError> {
+        let elements = crate::media::media_elements(context).map_err(|error| classify(&error))?;
+        elements
+            .get(which)
+            .cloned()
+            .ok_or_else(|| ScriptError::Engine(format!("no media element at index {which}")))
+    }
+
     /// The canonical signature of the realm's current body content (D83):
     /// the equality key the windowed tick's sync step compares against the
     /// baseline the presented layout represents. An unchanged realm keeps

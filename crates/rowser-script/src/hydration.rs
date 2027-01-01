@@ -87,6 +87,12 @@ fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap
                 Node::Element(element) => {
                     let child = build_element(context, element.name.clone())?;
                     set_attributes(&child, &element.attributes, context)?;
+                    // The media seed (D172): the state-relevant attributes
+                    // seed the element state at hydration (the page-load
+                    // shape — the src attribute rides the load shape).
+                    if crate::media::is_media_tag(&element.name) {
+                        crate::media::seed_attributes(&child, context)?;
+                    }
                     link_child(&parent, &child, context)?;
                     map.insert(element.id, child.clone());
                     if !element.children.is_empty() {

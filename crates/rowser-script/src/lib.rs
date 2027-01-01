@@ -67,8 +67,12 @@
 //! attaches it, D121), then URL userinfo (the D93 recorded
 //! refinement-list gap closes — the D65 parser's userinfo components
 //! ride the last-`@` split + the first-`:` split + the userinfo
-//! percent-encode set; the realm exposes `username`/`password` — D123).
-//! The engine type never leaks past
+//! percent-encode set; the realm exposes `username`/`password` — D123),
+//! then the realm-side `HTMLMediaElement` surface (the `<audio>`/`<video>`
+//! element surface — the D167 state spine's binding-layer mirror: the
+//! hydration attribute seed + the property/method surface + the event
+//! vocabulary over the D57/D61 event model + the host-feed seams — the
+//! Phase 5 realm-surface leg, D172). The engine type never leaks past
 //! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
@@ -84,6 +88,7 @@ mod headers;
 mod history;
 mod hydration;
 mod location;
+mod media;
 mod query;
 mod scripts;
 mod search_params;

@@ -523,6 +523,15 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         native_function(context, "nextElementSibling", next_element_sibling_get_shim);
     let parent_element_get = native_function(context, "parentElement", parent_element_get_shim);
 
+    // The media surface (D172): `<audio>`/`<video>` carry the
+    // HTMLMediaElement surface — the handles are built before the
+    // initializer borrows the context (the events.rs precedent).
+    let media_surface = if crate::media::is_media_tag(&tag) {
+        Some(crate::media::build_surface(context)?)
+    } else {
+        None
+    };
+
     let mut initializer = ObjectInitializer::new(context);
     initializer
         .property(
@@ -745,6 +754,9 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
             None,
             Attribute::all(),
         );
+    if let Some(surface) = media_surface {
+        crate::media::attach_surface(&mut initializer, surface);
+    }
     let element = initializer.build();
     element.set(JsString::from(DOM_STATE_PROPERTY), state, true, context)?;
     let class_list = build_class_list(context, element.clone())?;
@@ -763,6 +775,11 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         true,
         context,
     )?;
+    // The media state (D172): the hidden state initializes at build so
+    // the hydration seed and every surface call find it ready.
+    if crate::media::is_media_tag(&tag) {
+        crate::media::init_state(&element, &tag, context)?;
+    }
     Ok(element)
 }
 

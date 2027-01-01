@@ -22,12 +22,14 @@
 //!   (bytes + mediatype) opened onto the decoder dispatch (v0: the WAV
 //!   family) and the element metadata/clock seams.
 //!
-//! What stands (the D167–D169 recorded refinement maps): the rest of the
-//! decoder/output leg (the host fetch/file resource loader + the D8/D9
-//! cpal output + the FLAC/MP3/Ogg/Opus decoders; video best-effort WebM
-//! per D9), the realm surface (`HTMLMediaElement` JS bindings), the
-//! layout/paint (the element rendering + the basic-controls UI —
-//! features.md M1), and the captions (features.md M2's `<track>`/WebVTT).
+//! What stands (the D167–D172 recorded refinement maps): the rest of the
+//! decoder/output leg (the D8/D9 cpal output + the FLAC/MP3/Ogg/Opus
+//! decoders; video best-effort WebM per D9), the layout/paint (the
+//! element rendering + the basic-controls UI — features.md M1), and the
+//! captions (features.md M2's `<track>`/WebVTT). The realm surface
+//! (`HTMLMediaElement` JS bindings) landed at D172 (rowser-script's
+//! `media.rs` — the D167 spine's binding-layer mirror); the host
+//! resource loader landed at D170 and the orchestration seam at D171.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md
 //! (tiers; the D8/D9 media-floor choices).
