@@ -12,16 +12,22 @@
 //!   decoder layer of the D8 list — the fail-closed format gate + the
 //!   PCM payload + the normalized `f32` sample view + the duration the
 //!   element's metadata seam takes.
+//! - [`source`] — the media resource source seam v0 (D169): the pure
+//!   resource-classification layer of the decoder/output leg — the
+//!   `src` reference split into empty / inline `data:` / absolute /
+//!   relative shapes, with the fail-closed RFC 2397 data-url decode
+//!   (mediatype + percent/base64 payload) the decoder legs consume.
 //!
-//! What stands (the D167/D168 recorded refinement maps): the rest of the
-//! decoder/output leg (the D8/D9 cpal output + the FLAC/MP3/Ogg/Opus
-//! decoders; video best-effort WebM per D9), the realm surface
-//! (`HTMLMediaElement` JS bindings), the layout/paint (the element
-//! rendering + the basic-controls UI — features.md M1), and the captions
-//! (features.md M2's `<track>`/WebVTT).
+//! What stands (the D167–D169 recorded refinement maps): the rest of the
+//! decoder/output leg (the host fetch/file resource loader + the D8/D9
+//! cpal output + the FLAC/MP3/Ogg/Opus decoders; video best-effort WebM
+//! per D9), the realm surface (`HTMLMediaElement` JS bindings), the
+//! layout/paint (the element rendering + the basic-controls UI —
+//! features.md M1), and the captions (features.md M2's `<track>`/WebVTT).
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md
 //! (tiers; the D8/D9 media-floor choices).
 
 pub mod element;
+pub mod source;
 pub mod wav;
