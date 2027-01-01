@@ -205,9 +205,10 @@ pub(crate) fn raster(page: &Page, scroll_y: f32, width: u32, height: u32) -> Fra
     fb
 }
 
-/// The windowed presentation raster (leg 148, D156): the page content
-/// shifts below the chrome band and the band rows paint over the window's
-/// top. The display list translates by `scroll_y - band` (the scroll moves
+/// The windowed presentation raster (leg 148, D156; the theme consumer
+/// rides leg 153, D161): the page content shifts below the chrome band
+/// and the band rows paint over the window's top in `theme`'s band color.
+/// The display list translates by `scroll_y - band` (the scroll moves
 /// content up; the band moves it back down below the chrome), the raster
 /// fills the whole `surface` (the band rows + the page region), and the
 /// band paints last — the page content scrolled above the viewport is
@@ -227,6 +228,7 @@ pub(crate) fn raster_band(
     surface_width: u32,
     surface_height: u32,
     band: u32,
+    theme: crate::chrome::Theme,
 ) -> Framebuffer {
     // The paint model is integer px (D23): floor the float offset so
     // fractional scroll positions snap deterministically; the band shifts
@@ -235,7 +237,7 @@ pub(crate) fn raster_band(
     let list = crate::page::translated(&page.list, dy);
     let mut fb = Framebuffer::new(surface_width, surface_height);
     list.rasterize(&mut fb);
-    crate::chrome::paint_band(&mut fb, surface_width, band);
+    crate::chrome::paint_band(&mut fb, surface_width, band, theme);
     fb
 }
 
@@ -342,7 +344,7 @@ mod tests {
         // helpers and the headless-windowed state ride it.
         let page = build(BAND_FRAGMENT, 640, &fixture_text()).expect("the pipeline must not fail");
         let plain = raster(&page, 0.0, 640, 360);
-        let banded = raster_band(&page, 0.0, 640, 360, 0);
+        let banded = raster_band(&page, 0.0, 640, 360, 0, crate::chrome::Theme::Light);
         assert_eq!(banded.width(), 640);
         assert_eq!(banded.height(), 360);
         assert_eq!(
@@ -355,8 +357,8 @@ mod tests {
     #[test]
     fn should_shift_the_page_content_below_the_band() {
         let page = build(BAND_FRAGMENT, 640, &fixture_text()).expect("the pipeline must not fail");
-        let fb = raster_band(&page, 0.0, 640, 360, 28);
-        let band = crate::chrome::band_color();
+        let fb = raster_band(&page, 0.0, 640, 360, 28, crate::chrome::Theme::Light);
+        let band = crate::chrome::band_color(crate::chrome::Theme::Light);
         // The band rows paint over the window's top.
         assert_eq!(fb.pixel(300, 5), Some(band), "the band's top rows");
         assert_eq!(fb.pixel(300, 27), Some(band), "the band's last row");
@@ -378,14 +380,29 @@ mod tests {
     }
 
     #[test]
+    fn should_raster_the_band_in_the_dark_theme_color() {
+        // The D161 theme consumer: the dark theme paints the band rows
+        // with the dark toolbar gray; the page content rides unchanged
+        // (the theme themes the chrome, not the document).
+        let page = build(BAND_FRAGMENT, 640, &fixture_text()).expect("the pipeline must not fail");
+        let fb = raster_band(&page, 0.0, 640, 360, 28, crate::chrome::Theme::Dark);
+        let band = crate::chrome::band_color(crate::chrome::Theme::Dark);
+        assert_eq!(fb.pixel(300, 5), Some(band), "the dark band's top rows");
+        assert_eq!(fb.pixel(300, 27), Some(band), "the dark band's last row");
+        // The page background below the fragment rides white (the
+        // document is untouched by the theme).
+        assert_eq!(fb.pixel(300, 328), Some(Color::WHITE));
+    }
+
+    #[test]
     fn should_shift_the_scrolled_content_below_the_band() {
         let page = build(BAND_FRAGMENT, 640, &fixture_text()).expect("the pipeline must not fail");
         // Scroll 50: document row d lands at window row d - 50 + 28 = d - 22.
         // The fragment's background rows [20, 60) land at window rows
         // [-2, 38): the visible slice below the band is [28, 38) — window
         // row 30 reads document row 52, inside the fragment.
-        let fb = raster_band(&page, 50.0, 640, 360, 28);
-        let band = crate::chrome::band_color();
+        let fb = raster_band(&page, 50.0, 640, 360, 28, crate::chrome::Theme::Light);
+        let band = crate::chrome::band_color(crate::chrome::Theme::Light);
         assert_eq!(fb.pixel(50, 10), Some(band), "the band rows ride first");
         assert_eq!(
             fb.pixel(50, 30),
@@ -406,8 +423,8 @@ mod tests {
         // the windowed path keeps the last frame instead (the D48 posture
         // extends), but the composite shape stays defined.
         let page = build(BAND_FRAGMENT, 640, &fixture_text()).expect("the pipeline must not fail");
-        let fb = raster_band(&page, 0.0, 640, 20, 28);
-        let band = crate::chrome::band_color();
+        let fb = raster_band(&page, 0.0, 640, 20, 28, crate::chrome::Theme::Light);
+        let band = crate::chrome::band_color(crate::chrome::Theme::Light);
         assert_eq!(fb.pixel(0, 0), Some(band));
         assert_eq!(fb.pixel(320, 19), Some(band));
         assert_eq!(

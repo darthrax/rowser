@@ -327,10 +327,15 @@ struct WindowApp {
     /// report but do not block (the `Content-Security-Policy-Report-Only`
     /// delivery); `None` when the document carries none.
     csp_report_only: Option<CspPolicy>,
-    /// The profile storage store (leg 71, D79): the `rowser-storage`
-    /// database the realm's `localStorage` writes drain into and the
-    /// hydration preload reads from. `None` when the presented page
-    /// carries no origin (file/default) or the store failed to open (the
+    /// The profile storage store (leg 71, D79; the D161 binding):
+    /// the `rowser-storage` database the realm's `localStorage` writes
+    /// drain into, the hydration preload reads from, and the app's
+    /// feature surfaces read (the internal pages' form intercepts +
+    /// the D161 settings consumers + the omnibox's profile-level
+    /// reads). The store rides every entry shape (the run hoists the
+    /// open — D161); the realm's binding stays origin-only (a
+    /// file/default/listing page binds no origin — `storage_origin`
+    /// rides `None`). `None` only when the store failed to open (the
     /// D26 degrade — reported, the run survives without storage).
     storage: Option<Storage>,
     /// The origin the current realm's storage surface is bound to (D79):
@@ -356,11 +361,15 @@ struct WindowApp {
     /// gate: the jar's `revision` counts inserts; the save points write
     /// only when it moved past this value).
     cookies_saved_revision: u64,
-    /// The profile downloads directory (leg 144 — the download transfer
-    /// v0): the shell's download manager writes under it. `None` when no
-    /// profile directory resolves (the download gate reports + survives
-    /// — the D26 posture) or for the headless WPT runner (test
-    /// infrastructure — the real profile never sees test writes).
+    /// The downloads directory (leg 144 — the download transfer v0;
+    /// the D161 settings consumer): the shell's download manager writes
+    /// under it — the settings store's `downloads_dir` value when set
+    /// (the absolute path; the relative fails closed —
+    /// [`read_downloads_dir`]), else the profile default
+    /// ([`profile_downloads_dir`]). `None` when neither resolves (the
+    /// download gate reports + survives — the D26 posture) or for the
+    /// headless WPT runner (test infrastructure — the real profile
+    /// never sees test writes).
     downloads_dir: Option<PathBuf>,
     /// The WebSocket connector (leg 92, D100): the D99 transport's
     /// connector for the realm's `WebSocket` opens — the URL entry shares
@@ -403,6 +412,15 @@ struct WindowApp {
     /// the test helpers and the headless-windowed state ride a zero band
     /// (the injection-seam shape — the existing pins keep their geometry).
     band_height: u32,
+    /// The chrome theme (leg 153, D161 — features.md C11's theme item):
+    /// the settings store's `theme` value decoded at the run's construction
+    /// ([`read_theme`] — the unset value rides [`crate::chrome::Theme::default`],
+    /// the unknown fails closed to it — the caller reports). The band +
+    /// the nav arrows ride it at every paint; the settings page's write
+    /// re-resolves it immediately (the browser shape — the theme change
+    /// never waits for the next launch). The test helpers ride the
+    /// default (the pre-theme posture).
+    theme: chrome::Theme,
     /// The session navigation stack (leg 149, D157 — features.md C3's
     /// back/forward half): the top-level pages this window session has
     /// presented, oldest first. A fresh navigation pushes its final URL
@@ -1264,6 +1282,7 @@ impl WindowApp {
             self.band_height,
             back_enabled,
             forward_enabled,
+            self.theme,
         );
         // The omnibox (leg 150, D158): the focused buffer rides, the
         // unfocused box reads the presented page's URL (the browser
@@ -1313,6 +1332,7 @@ impl WindowApp {
             self.canvas.0,
             self.canvas.1 + self.band_height,
             self.band_height,
+            self.theme,
         );
         self.paint_chrome_controls();
         if let Some(renderer) = self.renderer.as_mut() {
@@ -1392,6 +1412,7 @@ impl WindowApp {
                     width,
                     height,
                     self.band_height,
+                    self.theme,
                 );
                 self.paint_chrome_controls();
             }
@@ -2418,6 +2439,19 @@ impl WindowApp {
                                 );
                             }
                         }
+                        // D161: the settings consumers re-resolve after the
+                        // write — the theme (the chrome band + the nav
+                        // arrows) and the downloads directory (the download
+                        // path) ride immediately (the browser shape — the
+                        // change never waits for the next launch); the
+                        // homepage + the search engine ride at their
+                        // consumption sites (the bare launch + the omnibox
+                        // submit). The re-apply mirrors the run's
+                        // construction read (the store absent → the
+                        // defaults ride — the degraded posture).
+                        self.theme = read_theme(self.storage.as_ref());
+                        self.downloads_dir = read_downloads_dir(self.storage.as_ref())
+                            .or_else(profile_downloads_dir);
                         self.present_settings_listing();
                     }
                 } else {
@@ -3625,12 +3659,15 @@ impl WindowApp {
     /// silent no-op (the browser shape — the focus stays); an absent
     /// navigation surface reports + survives (the explicit-action
     /// shape — a file/default window navigates nowhere); an unparseable
-    /// entry reports + survives (the focus stays — the user corrects;
-    /// the scheme inference + the search fallback ride the refinement
-    /// list — the D65 parser requires the scheme). A failed fetch
-    /// presents the error page (the D151 shape) + unfocuses; a success
-    /// unfocuses (the buffer drops — the unfocused paint reads the new
-    /// base URL).
+    /// entry rides the search fallback (leg 153, D161 — features.md
+    /// C2's "search fallback (configurable search engine)": the
+    /// [`Self::search_fallback_url`] reads the settings store's
+    /// `search_engine`); the fallback's failure keeps the entry's
+    /// parse report + survives (the focus stays — the user corrects;
+    /// the scheme inference rides the refinement list — the D65 parser
+    /// requires the scheme). A failed fetch presents the error page
+    /// (the D151 shape) + unfocuses; a success unfocuses (the buffer
+    /// drops — the unfocused paint reads the new base URL).
     fn navigate_omnibox_entry(&mut self, entry: &str) {
         if entry.is_empty() {
             return;
@@ -3645,11 +3682,20 @@ impl WindowApp {
         let url = match Url::parse(entry) {
             Ok(url) => url,
             Err(err) => {
-                eprintln!(
-                    "rowser-app: the omnibox entry {entry} did not parse ({err}); \
-                     the window survives"
-                );
-                return;
+                // D161: the search fallback — an unparseable entry rides
+                // the settings store's search engine (the gates report
+                // inside the fallback; the parse report rides when the
+                // fallback produces nothing).
+                match self.search_fallback_url(entry) {
+                    Some(url) => url,
+                    None => {
+                        eprintln!(
+                            "rowser-app: the omnibox entry {entry} did not parse ({err}); \
+                             the window survives"
+                        );
+                        return;
+                    }
+                }
             }
         };
         // The request-site context (the D85 shape — the link-navigation
@@ -3676,6 +3722,64 @@ impl WindowApp {
         // D80: the jar may have picked up Set-Cookie headers — the save
         // gate decides whether the file writes (the D68 sibling shape).
         self.persist_cookies();
+    }
+
+    /// The omnibox search fallback (leg 153, D161 — features.md C2's
+    /// "search fallback (configurable search engine)"): an unparseable
+    /// omnibox entry rides the settings store's `search_engine` value
+    /// (the OpenSearch shape — a URL template carrying
+    /// [`SEARCH_TERMS_PLACEHOLDER`], replaced with the encoded query
+    /// — [`encode_search_query`]). The result parses as the search
+    /// navigation's target URL.
+    ///
+    /// Fail-open gates (the D26/D140 postures): an absent store is
+    /// silent (the open already reported — the suggestions' sibling
+    /// shape); a read failure reports + `None` rides; an unset setting
+    /// reports (the user typed a search but the engine is not
+    /// configured) + `None` rides; a template without the placeholder
+    /// fails closed (the query parameter's name is never guessed) +
+    /// reports; a malformed search URL reports + `None` rides. The
+    /// caller keeps the entry's parse report when `None` rides.
+    fn search_fallback_url(&self, query: &str) -> Option<Url> {
+        let store = self.storage.as_ref()?;
+        let template = match store.get_setting("search_engine") {
+            Ok(Some(template)) => template,
+            Ok(None) => {
+                eprintln!(
+                    "rowser-app: no search engine is configured; \
+                     the entry rides as a parse failure"
+                );
+                return None;
+            }
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the search_engine settings read failed ({err}); \
+                     the entry rides as a parse failure"
+                );
+                return None;
+            }
+        };
+        let template = template.trim();
+        if !template.contains(SEARCH_TERMS_PLACEHOLDER) {
+            eprintln!(
+                "rowser-app: the search_engine template {template:?} carries no \
+                 {SEARCH_TERMS_PLACEHOLDER} placeholder; the entry rides as a parse \
+                 failure"
+            );
+            return None;
+        }
+        let encoded = encode_search_query(query);
+        let search_url = template.replace(SEARCH_TERMS_PLACEHOLDER, &encoded);
+        match Url::parse(&search_url) {
+            Ok(url) => Some(url),
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the search URL {search_url:?} did not parse ({err}); \
+                     the entry rides as a parse failure"
+                );
+                None
+            }
+        }
     }
 
     /// Presents the error page over a failed navigation (leg 143, C13 —
@@ -3849,6 +3953,7 @@ impl WindowApp {
             self.canvas.0,
             self.canvas.1 + self.band_height,
             self.band_height,
+            self.theme,
         );
         self.paint_chrome_controls();
         if let Some(renderer) = self.renderer.as_mut() {
@@ -4056,7 +4161,8 @@ fn resolve_url_page(
     })
 }
 
-/// The session-restore attempt's outcome (leg 142, C9): the restored
+/// An implicit bare-launch entry's attempt outcome (leg 142, C9 — the
+/// session restore; leg 153, D161 — the homepage consumer): the fetched
 /// page's resolution + the surfaces the URL entry's tuple rides (the D69
 /// shape — the navigation surface, the D100 production connector, and the
 /// D80 cookie file's load posture).
@@ -4111,17 +4217,96 @@ fn session_restore_candidate(store: Option<&Storage>) -> Option<Url> {
 /// The session-restore attempt (leg 142, C9): the bare launch (no explicit
 /// document source) restores the session's newest recorded visit through
 /// the URL entry's fetch shape (the D69 surface + the D80 cookie jar + the
-/// D100 production connector). Any failure — no candidate, a failed fetch
+/// D100 production connector — [`attempt_entry_fetch`], shared with the
+/// D161 homepage consumer). Any failure — no candidate, a failed fetch
 /// — falls back to the default page (the D26 posture: an implicit entry
 /// never fail-fasts the run; the explicit `--url` entry's fail-fast
 /// posture stands). The restored presentation records no visit (the D79
 /// rationale extends — a restore is a continuation of the session, not a
 /// navigation; the session anchor stays the original visit's row).
-fn restore_session_page(initial_scroll: f32) -> Option<SessionRestore> {
-    let store = open_profile_storage();
-    let url = session_restore_candidate(store.as_ref())?;
+///
+/// The store rides the caller's read (the D161 hoisted profile store —
+/// the bare launch opens it once for the restore + the homepage + the
+/// construction-time settings reads).
+fn restore_session_page(store: Option<&Storage>, initial_scroll: f32) -> Option<SessionRestore> {
+    let url = session_restore_candidate(store)?;
+    attempt_entry_fetch(&url, "the session restore", initial_scroll)
+}
+
+/// The homepage decision (leg 153, D161 — features.md C11's homepage
+/// item): the settings store's `homepage` value is the bare launch's
+/// new-session candidate (the restore wins when a session exists — the
+/// D150 posture; the homepage rides when the session produced nothing).
+///
+/// Fail-closed gates (the D26/D56 postures): an absent store is silent
+/// (the open already reported — the restore candidate's sibling shape);
+/// a read failure reports and the default page presents; an unset
+/// setting is the normal shape (silent — the default page presents);
+/// a blank value never rides meaningful (the D160 write removes empty
+/// values — the defensive trim gate's sibling); a malformed url reports
+/// (the setting is user input — the D26 posture); an empty host is the
+/// defensive opaque gate (the D56 class).
+fn homepage_candidate(store: Option<&Storage>) -> Option<Url> {
+    let store = store?;
+    let value = match store.get_setting("homepage") {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            // The unset shape — the normal first-run posture (silent;
+            // the default page presents).
+            return None;
+        }
+        Err(err) => {
+            eprintln!(
+                "rowser-app: the homepage settings read failed ({err}); \
+                 the default page presents"
+            );
+            return None;
+        }
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        // The defensive gate — the D160 write removes empty values, so
+        // a blank row is corrupted-profile data (silent).
+        return None;
+    }
+    let Ok(url) = Url::parse(trimmed) else {
+        eprintln!(
+            "rowser-app: the homepage setting {trimmed:?} did not parse; \
+             the default page presents"
+        );
+        return None;
+    };
+    if url.host.is_empty() {
+        // The defensive opaque gate (the D56 class — the parser rejects
+        // empty hosts for http(s); an opaque scheme's empty host never
+        // fetches as a page).
+        return None;
+    }
+    Some(url)
+}
+
+/// The homepage attempt (leg 153, D161): the bare launch with no session
+/// restore rides the settings store's homepage through the shared entry
+/// fetch shape ([`attempt_entry_fetch`]). Any failure falls back to the
+/// default page (the D26 posture — the implicit entry never fail-fasts
+/// the run). The homepage presentation records its visit (a genuine
+/// navigation — the run's recording site rides it; the restore's skip
+/// posture does not extend — the homepage is not a session continuation).
+fn homepage_entry(store: Option<&Storage>, initial_scroll: f32) -> Option<SessionRestore> {
+    let url = homepage_candidate(store)?;
+    attempt_entry_fetch(&url, "the homepage fetch", initial_scroll)
+}
+
+/// The implicit bare-launch entry's fetch attempt (leg 142, C9 — the
+/// session restore; leg 153, D161 — the homepage consumer): the URL
+/// entry's fetch shape (the D69 surface + the D80 cookie jar + the D100
+/// production connector). `context` names the attempt in the failure
+/// report (the restore vs. the homepage). A failed fetch reports and
+/// returns `None` — the caller falls back to the default page (the D26
+/// posture).
+fn attempt_entry_fetch(url: &Url, context: &str, initial_scroll: f32) -> Option<SessionRestore> {
     // D80: the profile cookie file loads before the first fetch — the
-    // same posture the URL entry rides (the restore is a navigation
+    // same posture the URL entry rides (the attempt is a navigation
     // across the jar).
     let cookie_path = profile_cookies_path();
     let jar = load_profile_cookies(cookie_path.as_deref());
@@ -4130,7 +4315,7 @@ fn restore_session_page(initial_scroll: f32) -> Option<SessionRestore> {
     // and the WebSocket drain (the URL entry's shape).
     let connector = Arc::new(SocketConnector::new(bundled_roots()));
     let mut navigation = Navigation::with_jar(connector.clone(), jar);
-    match resolve_url_page(&url, &mut navigation, initial_scroll) {
+    match resolve_url_page(url, &mut navigation, initial_scroll) {
         Ok(resolved) => Some(SessionRestore {
             resolved,
             navigation,
@@ -4140,8 +4325,8 @@ fn restore_session_page(initial_scroll: f32) -> Option<SessionRestore> {
         }),
         Err(err) => {
             eprintln!(
-                "rowser-app: the session restore of {url} failed ({err}); \
-                 the default page presents"
+                "rowser-app: {context} of {url} failed ({err}); \
+                     the default page presents"
             );
             None
         }
@@ -4375,9 +4560,97 @@ fn profile_cookies_path() -> Option<PathBuf> {
 /// transfer v0): beside the profile directory's resolution
 /// ([`profile_storage_dir`]); `None` when no profile directory resolves
 /// (the download gate reports + survives — the D26 posture). The
-/// manager creates the directory on the first download.
+/// manager creates the directory on the first download. The settings
+/// store's `downloads_dir` value overrides it when set (the D161
+/// consumer — [`read_downloads_dir`]).
 fn profile_downloads_dir() -> Option<PathBuf> {
     profile_storage_dir().map(|dir| dir.join(PROFILE_DOWNLOADS_DIR))
+}
+
+/// The theme settings consumer (leg 153, D161 — features.md C11's theme
+/// item): decodes the settings store's `theme` value into the chrome
+/// theme ([`chrome::Theme::parse`] — the D160 posture: the typed
+/// consumer decodes at its wiring). The band + the nav arrows ride it
+/// at every paint; the settings page's write re-resolves it immediately.
+///
+/// Fail-closed gates (the D26 postures): an absent store is silent (the
+/// open already reported — the restore candidate's sibling shape); a
+/// read failure reports and the light theme rides; an unset setting is
+/// the normal shape (silent — [`chrome::Theme::default`] rides); an
+/// unknown value reports and the light theme rides (the vocabulary is
+/// curated — `light`/`dark`, case-insensitive).
+fn read_theme(store: Option<&Storage>) -> chrome::Theme {
+    let Some(store) = store else {
+        return chrome::Theme::default();
+    };
+    match store.get_setting("theme") {
+        Ok(Some(value)) => match chrome::Theme::parse(&value) {
+            Some(theme) => theme,
+            None => {
+                eprintln!(
+                    "rowser-app: the theme setting {value:?} is not in the \
+                     vocabulary (light/dark); the light theme rides"
+                );
+                chrome::Theme::default()
+            }
+        },
+        Ok(None) => chrome::Theme::default(),
+        Err(err) => {
+            eprintln!(
+                "rowser-app: the theme settings read failed ({err}); \
+                 the light theme rides"
+            );
+            chrome::Theme::default()
+        }
+    }
+}
+
+/// The downloads-directory settings consumer (leg 153, D161 —
+/// features.md C11's downloads-directory item): the settings store's
+/// `downloads_dir` value overrides the profile default when set (the
+/// download path writes under it). The value rides as a path: an
+/// absolute path rides as-is; a relative path fails closed (the report
+/// and the profile default ride — the download destination is never
+/// guessed; the browser shape rides an absolute-path picker — the
+/// relative resolution rides a recorded refinement). The manager
+/// creates the directory on the first download (the D152 posture — no
+/// existence check at read time).
+///
+/// Fail-closed gates (the D26 postures): an absent store is silent (the
+/// open already reported); a read failure reports and `None` rides (the
+/// caller falls back to the profile default); an unset or blank setting
+/// is the normal shape (silent — `None` rides).
+fn read_downloads_dir(store: Option<&Storage>) -> Option<PathBuf> {
+    let store = store?;
+    let value = match store.get_setting("downloads_dir") {
+        Ok(Some(value)) => value,
+        Ok(None) => return None,
+        Err(err) => {
+            eprintln!(
+                "rowser-app: the downloads_dir settings read failed ({err}); \
+                 the profile downloads directory rides"
+            );
+            return None;
+        }
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        // The defensive gate — the D160 write removes empty values, so
+        // a blank row is corrupted-profile data (silent; the profile
+        // default rides).
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        eprintln!(
+            "rowser-app: the downloads_dir setting {trimmed:?} is not an \
+             absolute path; the profile downloads directory rides (the \
+             download destination is never guessed)"
+        );
+        None
+    }
 }
 
 /// Loads the profile cookie jar (D80): `None` path — reported — an empty
@@ -4657,11 +4930,11 @@ fn download_listing_html(storage: Option<&Storage>, query: Option<&str>) -> Stri
 /// The settings page's known-keys vocabulary (D160 — the producer
 /// layer's grammar, the D141/D144 precedent): the (key, label) pairs
 /// the settings page renders + the set intercept accepts. The v0 set
-/// rides the four concrete C11 items with a consumer wiring target (the
-/// search engine — the omnibox fallback; the homepage — the bare
-/// launch; the theme — the chrome band; the downloads directory — the
-/// download path — the wiring rides the next leg); the privacy toggles
-/// and the experimental-features flag ride the recorded refinement list
+/// rides the four concrete C11 items, each with its consumer wiring
+/// landed (leg 153, D161 — the search engine — the omnibox fallback;
+/// the homepage — the bare launch; the theme — the chrome band; the
+/// downloads directory — the download path); the privacy toggles and
+/// the experimental-features flag ride the recorded refinement list
 /// (the semantics undecided).
 const SETTINGS_KEYS: &[(&str, &str)] = &[
     ("search_engine", "Search engine"),
@@ -4669,6 +4942,36 @@ const SETTINGS_KEYS: &[(&str, &str)] = &[
     ("theme", "Theme"),
     ("downloads_dir", "Downloads directory"),
 ];
+
+/// The search-engine template's query placeholder (leg 153, D161 —
+/// features.md C2's "search fallback (configurable search engine)"):
+/// the settings store's `search_engine` value rides the OpenSearch
+/// shape — a URL template carrying this placeholder, which the omnibox
+/// fallback replaces with the encoded query (the browser convention).
+/// A template without the placeholder fails closed (the caller reports
+/// — the query parameter's name is never guessed).
+const SEARCH_TERMS_PLACEHOLDER: &str = "{searchTerms}";
+
+/// Percent-encodes an omnibox search query for the search-engine
+/// template (leg 153, D161): the `application/x-www-form-urlencoded`
+/// shape — the space rides `+`, the unreserved set (`A-Z a-z 0-9` +
+/// `*-._`) rides as-is, and every other byte rides `%XX` over its
+/// UTF-8 encoding (the WHATWG urlencoded serializer's unreserved set).
+/// The encoder is pure (the D39 class — the pins ride the shape
+/// directly).
+fn encode_search_query(query: &str) -> String {
+    let mut encoded = String::with_capacity(query.len());
+    for byte in query.as_bytes() {
+        match byte {
+            b' ' => encoded.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                encoded.push(*byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
 
 /// Builds the windowed settings page's HTML from the store's current
 /// state (D160): the known-keys read — [`Storage::get_setting`] per
@@ -5058,6 +5361,25 @@ pub(crate) fn run(
     // surface bindings read it below); the recording site skips it (a
     // restore is not a navigation). `None` for every other entry shape.
     let mut restored_url: Option<Url> = None;
+    // D161: the bare launch's homepage outcome (leg 153 — the settings
+    // store's `homepage` consumer): the bare launch with no session
+    // restore rides the configured homepage (the implicit entry's
+    // posture — a failure falls back to the default page). The homepage
+    // presentation records its visit (a genuine navigation — the D137
+    // recording site rides it; the restore's skip posture does not
+    // extend). `None` for every other entry shape.
+    let mut homepage_url: Option<Url> = None;
+    // D161: the profile store opens once for every entry shape — the
+    // listing arms build their HTML from it, the realm binding reads it
+    // (`bind_page_storage` rides the present store; a URL-less page
+    // carries no realm binding but the store still rides the window —
+    // the internal pages' form intercepts + the settings consumers read
+    // it), and `WindowApp` carries it (the D137/D140/D143/D144
+    // intercepts + the D161 consumers). The open reports on failure and
+    // the run proceeds without the store (the D26 degrade — the
+    // intercepts' absent-store gates ride; the listing entries' prior
+    // per-arm opens collapse into this one).
+    let profile_store = open_profile_storage();
     let (
         page,
         scroll,
@@ -5084,8 +5406,7 @@ pub(crate) fn run(
         let saved_revision = jar.revision();
         let connector = Arc::new(SocketConnector::new(bundled_roots()));
         let nav = Navigation::with_jar(connector.clone(), jar);
-        let listing_store = open_profile_storage();
-        let listing_html = history_listing_html(listing_store.as_ref(), None);
+        let listing_html = history_listing_html(profile_store.as_ref(), None);
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -5114,8 +5435,7 @@ pub(crate) fn run(
         let saved_revision = jar.revision();
         let connector = Arc::new(SocketConnector::new(bundled_roots()));
         let nav = Navigation::with_jar(connector.clone(), jar);
-        let listing_store = open_profile_storage();
-        let listing_html = bookmark_listing_html(listing_store.as_ref(), None);
+        let listing_html = bookmark_listing_html(profile_store.as_ref(), None);
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -5146,8 +5466,7 @@ pub(crate) fn run(
         let saved_revision = jar.revision();
         let connector = Arc::new(SocketConnector::new(bundled_roots()));
         let nav = Navigation::with_jar(connector.clone(), jar);
-        let listing_store = open_profile_storage();
-        let listing_html = download_listing_html(listing_store.as_ref(), None);
+        let listing_html = download_listing_html(profile_store.as_ref(), None);
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -5175,8 +5494,7 @@ pub(crate) fn run(
         let saved_revision = jar.revision();
         let connector = Arc::new(SocketConnector::new(bundled_roots()));
         let nav = Navigation::with_jar(connector.clone(), jar);
-        let listing_store = open_profile_storage();
-        let listing_html = settings_listing_html(listing_store.as_ref());
+        let listing_html = settings_listing_html(profile_store.as_ref());
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -5230,24 +5548,48 @@ pub(crate) fn run(
                 // back to the default page (the D26 posture — the attempt
                 // reports).
                 let restored = if html.is_none() {
-                    restore_session_page(initial_scroll)
+                    restore_session_page(profile_store.as_ref(), initial_scroll)
                 } else {
                     None
                 };
-                match restored {
-                    Some(restore) => {
-                        restored_url = Some(restore.resolved.final_url.clone());
+                // D161: the homepage consumer — a bare launch with no
+                // session restore rides the settings store's `homepage`
+                // (the implicit entry's posture — a failure falls back to
+                // the default page). The homepage rides only when the
+                // restore produced nothing (the user's previous session
+                // wins — the D150 posture; the homepage is the
+                // new-session page — features.md C11's item).
+                let homepage = if restored.is_none() && html.is_none() {
+                    homepage_entry(profile_store.as_ref(), initial_scroll)
+                } else {
+                    None
+                };
+                let is_restore = restored.is_some();
+                match restored.or(homepage) {
+                    Some(entry) => {
+                        // The restore's URL rides the restore local (the
+                        // recording site skips it — a restore is a
+                        // continuation of the session); the homepage's
+                        // URL rides the homepage local (the recording
+                        // site records it — a genuine navigation; the
+                        // D137 shape).
+                        let entry_url = entry.resolved.final_url.clone();
+                        if is_restore {
+                            restored_url = Some(entry_url);
+                        } else {
+                            homepage_url = Some(entry_url);
+                        }
                         (
-                            restore.resolved.page,
-                            restore.resolved.scroll,
-                            restore.resolved.framebuffer,
-                            Some(restore.navigation),
-                            Some(restore.resolved.final_url),
-                            restore.cookie_path,
-                            restore.saved_revision,
-                            restore.resolved.csp,
-                            restore.resolved.csp_report_only,
-                            Some(restore.connector),
+                            entry.resolved.page,
+                            entry.resolved.scroll,
+                            entry.resolved.framebuffer,
+                            Some(entry.navigation),
+                            Some(entry.resolved.final_url),
+                            entry.cookie_path,
+                            entry.saved_revision,
+                            entry.resolved.csp,
+                            entry.resolved.csp_report_only,
+                            Some(entry.connector),
                         )
                     }
                     None => {
@@ -5270,16 +5612,19 @@ pub(crate) fn run(
             }
         }
     };
-    // C9: the restored page's document URL rides the origin label + the
-    // surface bindings (the storage/cookie/history/script-resolution
-    // sites read the entry URL — the restored page is an http(s) page
-    // like the URL entry's; the fallback/file shapes carry no URL).
-    let url = url.or(restored_url.as_ref());
-    // D60 + D73 + D79 + D84: the page's script surface — the fresh engine,
-    // the storage binding when the document URL carries an origin (the store
-    // opens on the first http(s) page — a file/default page binds
-    // nothing), the cookie binding (the jar's visible header preloads —
-    // the file/default page carries no URL and binds nothing), hydration,
+    // C9 + D161: the restored page's / the homepage's document URL ride
+    // the origin label + the surface bindings (the storage/cookie/history/
+    // script-resolution sites read the entry URL — both shapes are
+    // http(s) pages like the URL entry's; the fallback/file shapes carry
+    // no URL).
+    let url = url.or(restored_url.as_ref()).or(homepage_url.as_ref());
+    // D60 + D73 + D79 + D84 (+ D161): the page's script surface — the
+    // fresh engine, the storage binding when the document URL carries an
+    // origin (the profile store rides the window for every entry shape —
+    // D161 — but the realm's binding stays origin-only: a file/default/
+    // listing page binds nothing), the cookie binding (the jar's visible
+    // header preloads — the file/default page carries no URL and binds
+    // nothing), hydration,
     // the page-load script pass, and the page-load storage + cookie
     // drains ([`build_script_surface`]). Fail-fast (the D36
     // discipline): a page whose script surface cannot be built never
@@ -5309,7 +5654,21 @@ pub(crate) fn run(
             (None, None) => "the default page".to_owned(),
         }
     };
-    let mut storage = None;
+    // D161: the settings consumers resolved at construction — the theme
+    // (the chrome band's + the nav arrows' colors) and the downloads
+    // directory (the download path's write target; the profile default
+    // rides when the setting is unset or fails closed). Both re-resolve
+    // after a settings-page write (the browser shape — the change never
+    // waits for the next launch); the homepage + the search engine ride
+    // at their consumption sites (the bare launch + the omnibox submit).
+    let theme = read_theme(profile_store.as_ref());
+    let downloads_dir = read_downloads_dir(profile_store.as_ref()).or_else(profile_downloads_dir);
+    // D161: the profile store rides the window for every entry shape —
+    // the realm's storage binding stays origin-only (a file/default/
+    // listing page binds no origin), but the store itself carries the
+    // app's feature surfaces (the internal pages' form intercepts +
+    // the D161 consumers + the omnibox's profile-level reads).
+    let mut storage = profile_store;
     let mut session = BTreeMap::new();
     let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
         page.document(),
@@ -5344,7 +5703,7 @@ pub(crate) fn run(
         cookie_host,
         cookie_path,
         cookies_saved_revision,
-        downloads_dir: profile_downloads_dir(),
+        downloads_dir,
         ws_connector,
         ws_sessions: Vec::new(),
         scroll,
@@ -5354,6 +5713,7 @@ pub(crate) fn run(
         surface: (0, 0),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         band_height: chrome::BAND_HEIGHT_PX,
+        theme,
         session_stack: Vec::new(),
         session_index: 0,
         omnibox_focused: false,
@@ -5382,7 +5742,10 @@ pub(crate) fn run(
     // above, so the URL entry's store is already open here). The
     // restored presentation records no visit (the C9 v0 posture — a
     // restore is a continuation of the session, not a navigation; the
-    // session anchor stays the original visit's row).
+    // session anchor stays the original visit's row). The homepage
+    // presentation records its visit (the D161 posture — a genuine
+    // navigation, not a session continuation; the gate rides
+    // `restored_url`, which the homepage never sets).
     if restored_url.is_none() {
         let visit_title = app
             .page
@@ -5569,6 +5932,7 @@ pub(crate) fn run_wpt(
         surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         band_height: 0,
+        theme: chrome::Theme::default(),
         session_stack: Vec::new(),
         session_index: 0,
         omnibox_focused: false,
@@ -5780,6 +6144,7 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            theme: chrome::Theme::default(),
             session_stack: Vec::new(),
             session_index: 0,
             omnibox_focused: false,
@@ -5853,7 +6218,7 @@ mod tests {
         // The shared presentation tail (the scroll/focus/repaint path)
         // re-rasterizes with the band too — the pin rides both paths.
         app.present();
-        let band = chrome::band_color();
+        let band = chrome::band_color(chrome::Theme::Light);
         // The band's top row left of the omnibox (leg 150, D158 — the
         // box stretches across the band's middle; the margins + the nav
         // controls' columns stay band).
@@ -5878,6 +6243,42 @@ mod tests {
             app.framebuffer.pixel(300, 300),
             Some(Color::WHITE),
             "the page background below the fragment"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_band_and_the_arrows_in_the_window_theme() {
+        // The theme consumer (leg 153, D161 — features.md C11): the
+        // window's theme rides the band's color + the nav arrows'
+        // colors at every paint. The dark theme lightens the arrows so
+        // they stay readable over the dark band; the light theme keeps
+        // the D156/D157 palette (the guard).
+        let mut app = app_over("<b>START</b>");
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        // The dark theme: the band + the (disabled) arrows ride the
+        // dark palette. The shared presentation tail re-rasterizes
+        // (the apply_resize path keeps the canvas — the pin rides
+        // `present`).
+        app.theme = chrome::Theme::Dark;
+        app.present();
+        assert_eq!(
+            app.framebuffer.pixel(26, 5),
+            Some(chrome::band_color(chrome::Theme::Dark)),
+            "the dark band rides"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(14, 14),
+            Some(chrome::nav_arrow_disabled(chrome::Theme::Dark)),
+            "the disabled arrow rides the dark disabled color"
+        );
+        // The light theme keeps the light palette.
+        app.theme = chrome::Theme::Light;
+        app.present();
+        assert_eq!(
+            app.framebuffer.pixel(26, 5),
+            Some(chrome::band_color(chrome::Theme::Light)),
+            "the light band rides"
         );
     }
 
@@ -6080,12 +6481,12 @@ mod tests {
         app.present();
         assert_eq!(
             app.framebuffer.pixel(14, 14),
-            Some(chrome::nav_arrow_disabled()),
+            Some(chrome::nav_arrow_disabled(chrome::Theme::Light)),
             "the empty stack disables the back button"
         );
         assert_eq!(
             app.framebuffer.pixel(38, 14),
-            Some(chrome::nav_arrow_disabled()),
+            Some(chrome::nav_arrow_disabled(chrome::Theme::Light)),
             "the empty stack disables the forward button"
         );
         // The seeded stack at index 1: back enabled, forward disabled.
@@ -6093,12 +6494,12 @@ mod tests {
         app.present();
         assert_eq!(
             app.framebuffer.pixel(14, 14),
-            Some(chrome::nav_arrow_enabled()),
+            Some(chrome::nav_arrow_enabled(chrome::Theme::Light)),
             "the cursor past the bottom enables the back button"
         );
         assert_eq!(
             app.framebuffer.pixel(38, 14),
-            Some(chrome::nav_arrow_disabled()),
+            Some(chrome::nav_arrow_disabled(chrome::Theme::Light)),
             "the top entry disables the forward button"
         );
     }
@@ -6135,7 +6536,7 @@ mod tests {
             (800, 600 - chrome::BAND_HEIGHT_PX),
             "the canvas tracks the surface minus the band"
         );
-        let band = chrome::band_color();
+        let band = chrome::band_color(chrome::Theme::Light);
         assert_eq!(
             app.framebuffer.pixel(0, 0),
             Some(band),
@@ -10170,6 +10571,54 @@ mod tests {
         assert_eq!(resolved.final_url, url);
     }
 
+    #[test]
+    fn should_read_the_homepage_candidate_from_the_store() {
+        // The homepage decision (leg 153, D161 — features.md C11): the
+        // settings store's `homepage` value is the bare launch's
+        // new-session candidate (the restore wins when a session
+        // exists — the D150 posture; the homepage rides when the
+        // session produced nothing).
+        let store = memory_store();
+        seed_setting(&store, "homepage", "http://home.test/");
+        let url = homepage_candidate(Some(&store)).expect("the homepage must ride");
+        assert_eq!(url.to_string(), "http://home.test/");
+    }
+
+    #[test]
+    fn should_return_none_when_the_homepage_is_unset_or_absent() {
+        // The unset/absent gates (the D161 postures): the unset setting
+        // is the normal shape (silent — the default page presents); the
+        // absent store is silent (the open already reported).
+        let store = memory_store();
+        assert!(
+            homepage_candidate(Some(&store)).is_none(),
+            "the unset setting produces no candidate"
+        );
+        assert!(
+            homepage_candidate(None).is_none(),
+            "the absent store is silent"
+        );
+    }
+
+    #[test]
+    fn should_return_none_when_the_homepage_is_malformed_or_blank() {
+        // The malformed/blank gates (the D161 postures): the setting is
+        // user input — a malformed url reports (the D26 posture); the
+        // blank value is corrupted-profile data (the D160 write removes
+        // empty values — the defensive trim gate's sibling).
+        let store = memory_store();
+        seed_setting(&store, "homepage", "not a url");
+        assert!(
+            homepage_candidate(Some(&store)).is_none(),
+            "the malformed value produces no candidate"
+        );
+        seed_setting(&store, "homepage", "   ");
+        assert!(
+            homepage_candidate(Some(&store)).is_none(),
+            "the blank value produces no candidate"
+        );
+    }
+
     // --- Form submission (leg 63, D71) ---------------------------------------
     //
     // The windowed form path: implicit submission (Enter in a text input),
@@ -11202,6 +11651,7 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            theme: chrome::Theme::default(),
             session_stack: Vec::new(),
             session_index: 0,
             omnibox_focused: false,
@@ -11584,6 +12034,7 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            theme: chrome::Theme::default(),
             session_stack: Vec::new(),
             session_index: 0,
             omnibox_focused: false,
@@ -12365,6 +12816,7 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            theme: chrome::Theme::default(),
             session_stack: Vec::new(),
             session_index: 0,
             omnibox_focused: false,
@@ -13608,6 +14060,75 @@ mod tests {
     }
 
     #[test]
+    fn should_navigate_to_the_search_engine_on_an_unparseable_entry() {
+        // The search fallback (leg 153, D161 — features.md C2): an
+        // unparseable omnibox entry rides the settings store's search
+        // engine — the typed query + Enter build the template's URL
+        // (the encoded query) + the search navigates (the fetch rides +
+        // the target presents + the visit records; the focus + the
+        // panel drop — the D158 convergence shape).
+        let (mock, captured) = NavMock::new(&[("https://search.test/?q=hello+world", "<b>S</b>")]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        seed_setting(
+            app.storage.as_ref().expect("the store is injected"),
+            "search_engine",
+            "https://search.test/?q={searchTerms}",
+        );
+        focus_omnibox_for_test(&mut app);
+        for ch in "hello world".chars() {
+            app.apply_key(&Key::Character(ch.to_string().into()));
+        }
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(!app.omnibox_focused, "the search navigates unfocuses");
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(text.contains("S"), "the search target presents: {text:?}");
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the search rode the wire once");
+        assert_eq!(
+            requests[0].0, "https://search.test/?q=hello+world",
+            "the template's URL rode with the encoded query"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_parse_failure_posture_when_no_search_engine_is_configured() {
+        // The unset-engine posture (the D161 gate): an unparseable
+        // entry with no search engine configured keeps the parse-failure
+        // posture (no fetch rides; the focus stays — the user corrects;
+        // the presented page survives).
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        focus_omnibox_for_test(&mut app);
+        for ch in "hello".chars() {
+            app.apply_key(&Key::Character(ch.to_string().into()));
+        }
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(
+            recorded(&captured).is_empty(),
+            "the unset engine fetches nothing"
+        );
+        assert!(
+            app.omnibox_focused,
+            "the focus stays on the failed entry (the user corrects)"
+        );
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(
+            text.contains("START"),
+            "the presented page survives: {text:?}"
+        );
+    }
+
+    #[test]
     fn should_navigate_to_a_clicked_suggestion_row() {
         // The panel intercepts the page region's clicks (the browser
         // shape — the dropdown rides over the content): a click on a row
@@ -13790,6 +14311,7 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            theme: chrome::Theme::default(),
             session_stack: Vec::new(),
             session_index: 0,
             omnibox_focused: false,
@@ -14060,5 +14582,251 @@ mod tests {
         app.submit_settings_form(&facts);
         let text = document_text(app.page.expect("the page must survive").document());
         assert!(text.contains("SETTINGS"), "the page survives: {text}");
+    }
+
+    // --- The settings consumers (leg 153, D161) ------------------------------
+    //
+    // The D160 write spine's consumers: the omnibox search fallback
+    // (features.md C2's "search fallback"), the bare-launch homepage
+    // (C11), the chrome-band theme (C11), and the download-path
+    // downloads directory (C11). The typed consumers decode the store's
+    // opaque strings at their wiring (the D160 posture); the gates
+    // report + survive (the D26/D140 postures).
+
+    #[test]
+    fn should_encode_the_search_query_as_urlencoded() {
+        // The encoder (the D161 pure shape): the space rides `+`, the
+        // unreserved set rides as-is, and every other byte rides `%XX`
+        // over its UTF-8 encoding (the WHATWG urlencoded shape).
+        assert_eq!(encode_search_query("hello world"), "hello+world");
+        assert_eq!(encode_search_query("a&b=c"), "a%26b%3Dc");
+        assert_eq!(encode_search_query("100%+pure"), "100%25%2Bpure");
+        assert_eq!(encode_search_query("caf\u{e9}"), "caf%C3%A9");
+        assert_eq!(encode_search_query("a-b_c.d*e"), "a-b_c.d*e");
+        assert_eq!(encode_search_query(""), "");
+    }
+
+    #[test]
+    fn should_build_the_search_url_from_the_template() {
+        // The fallback (the D161 consumer): the template's placeholder
+        // rides the encoded query (the OpenSearch shape — the browser
+        // convention); the result parses as the search URL.
+        let store = memory_store();
+        seed_setting(
+            &store,
+            "search_engine",
+            "https://search.test/?q={searchTerms}",
+        );
+        let app = app_over_with("<b>START</b>", None, Some(store), BTreeMap::new());
+        let url = app
+            .search_fallback_url("hello world")
+            .expect("the template must build the search URL");
+        assert_eq!(
+            url.to_string(),
+            "https://search.test/?q=hello+world",
+            "the placeholder rides the encoded query"
+        );
+        let url = app
+            .search_fallback_url("caf\u{e9}")
+            .expect("the non-ASCII query must encode");
+        assert_eq!(
+            url.to_string(),
+            "https://search.test/?q=caf%C3%A9",
+            "the UTF-8 bytes ride %XX"
+        );
+    }
+
+    #[test]
+    fn should_return_none_when_the_search_engine_is_unset() {
+        // The unset gate (the D161 posture): the user typed a search
+        // but the engine is not configured — the fallback reports and
+        // `None` rides (the caller keeps the parse report).
+        let app = app_over_with("<b>START</b>", None, Some(memory_store()), BTreeMap::new());
+        assert!(
+            app.search_fallback_url("hello").is_none(),
+            "the unset engine produces no search URL"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_template_carries_no_placeholder() {
+        // The malformed-template gate (the D161 posture): the template
+        // lacks the placeholder — the query parameter's name is never
+        // guessed; the fallback fails closed.
+        let store = memory_store();
+        seed_setting(&store, "search_engine", "https://search.test/?q=");
+        let app = app_over_with("<b>START</b>", None, Some(store), BTreeMap::new());
+        assert!(
+            app.search_fallback_url("hello").is_none(),
+            "the placeholder-less template fails closed"
+        );
+    }
+
+    #[test]
+    fn should_return_none_when_the_search_fallback_has_no_store() {
+        // The absent-store gate (the D161 posture — the suggestions'
+        // sibling shape): no store — the fallback is silent (`None`
+        // rides; the open already reported).
+        let app = app_over_with("<b>START</b>", None, None, BTreeMap::new());
+        assert!(
+            app.search_fallback_url("hello").is_none(),
+            "the absent store produces no search URL"
+        );
+    }
+
+    #[test]
+    fn should_read_the_theme_from_the_store() {
+        // The theme consumer (the D161 decode): the store's opaque
+        // value decodes case-insensitively (the D160 posture — the
+        // typed consumer decodes at its wiring).
+        let store = memory_store();
+        seed_setting(&store, "theme", "dark");
+        assert_eq!(read_theme(Some(&store)), chrome::Theme::Dark);
+        seed_setting(&store, "theme", "LIGHT");
+        assert_eq!(read_theme(Some(&store)), chrome::Theme::Light);
+    }
+
+    #[test]
+    fn should_fall_back_to_the_light_theme_when_absent_or_unknown() {
+        // The theme fallbacks (the D26 postures): the unset setting is
+        // the normal shape (silent — the default rides); the unknown
+        // value fails closed to the default; the absent store is
+        // silent.
+        let store = memory_store();
+        assert_eq!(
+            read_theme(Some(&store)),
+            chrome::Theme::Light,
+            "the unset setting rides the default"
+        );
+        seed_setting(&store, "theme", "sepia");
+        assert_eq!(
+            read_theme(Some(&store)),
+            chrome::Theme::Light,
+            "the unknown value fails closed to the default"
+        );
+        assert_eq!(
+            read_theme(None),
+            chrome::Theme::Light,
+            "the absent store is silent"
+        );
+    }
+
+    #[test]
+    fn should_read_the_downloads_dir_from_the_store() {
+        // The downloads-directory consumer (the D161 decode): the
+        // absolute path rides as-is; the unset setting rides `None`
+        // (the caller falls back to the profile default).
+        let store = memory_store();
+        assert_eq!(
+            read_downloads_dir(Some(&store)),
+            None,
+            "the unset setting rides None"
+        );
+        seed_setting(&store, "downloads_dir", "/tmp/rowser-leg153");
+        assert_eq!(
+            read_downloads_dir(Some(&store)),
+            Some(PathBuf::from("/tmp/rowser-leg153")),
+            "the absolute path rides"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_relative_or_blank_downloads_dir() {
+        // The downloads-directory gates (the D161 postures): the
+        // relative path fails closed (the download destination is
+        // never guessed); the blank value is corrupted-profile data
+        // (silent — the profile default rides).
+        let store = memory_store();
+        seed_setting(&store, "downloads_dir", "relative/path");
+        assert_eq!(
+            read_downloads_dir(Some(&store)),
+            None,
+            "the relative path fails closed"
+        );
+        seed_setting(&store, "downloads_dir", "   ");
+        assert_eq!(
+            read_downloads_dir(Some(&store)),
+            None,
+            "the blank value rides None"
+        );
+        assert_eq!(read_downloads_dir(None), None, "the absent store is silent");
+    }
+
+    #[test]
+    fn should_re_apply_the_theme_after_a_settings_write() {
+        // The re-apply (the D161 browser shape): the settings write
+        // re-resolves the theme immediately — the band never waits for
+        // the next launch. The row-0 write triggers the re-apply; the
+        // theme field moves from the helper's default to the store's
+        // value.
+        let store = memory_store();
+        seed_setting(&store, "theme", "dark");
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = settings_app(store, Some(Navigation::new(mock)));
+        assert_eq!(
+            app.theme,
+            chrome::Theme::Light,
+            "the helper rides the default"
+        );
+        let (path, facts) =
+            settings_value_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        assert!(
+            app.form
+                .apply_key(&path, "", &FormKey::Character("x".into())),
+            "the row-0 write lands in the form state"
+        );
+        app.submit_settings_form(&facts);
+        assert_eq!(
+            app.theme,
+            chrome::Theme::Dark,
+            "the re-apply moved the theme from the store"
+        );
+    }
+
+    #[test]
+    fn should_re_apply_the_downloads_dir_after_a_settings_write() {
+        // The re-apply (the D161 browser shape): the downloads
+        // directory re-resolves after the write (the download path
+        // never waits for the next launch).
+        let store = memory_store();
+        seed_setting(&store, "downloads_dir", "/tmp/rowser-leg153");
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = settings_app(store, Some(Navigation::new(mock)));
+        let (path, facts) =
+            settings_value_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        assert!(
+            app.form
+                .apply_key(&path, "", &FormKey::Character("x".into())),
+            "the row-0 write lands in the form state"
+        );
+        app.submit_settings_form(&facts);
+        assert_eq!(
+            app.downloads_dir,
+            Some(PathBuf::from("/tmp/rowser-leg153")),
+            "the re-apply moved the downloads directory"
+        );
+    }
+
+    #[test]
+    fn should_reset_the_theme_to_the_default_when_the_setting_is_unset() {
+        // The re-apply's clear shape (the D161 posture): the theme
+        // setting unset — the re-apply resets the field to the default
+        // (the clear-the-field shape's consumer end).
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = settings_app(memory_store(), Some(Navigation::new(mock)));
+        app.theme = chrome::Theme::Dark;
+        let (path, facts) =
+            settings_value_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        assert!(
+            app.form
+                .apply_key(&path, "", &FormKey::Character("x".into())),
+            "the row-0 write lands in the form state"
+        );
+        app.submit_settings_form(&facts);
+        assert_eq!(
+            app.theme,
+            chrome::Theme::Light,
+            "the unset setting reset the theme to the default"
+        );
     }
 }

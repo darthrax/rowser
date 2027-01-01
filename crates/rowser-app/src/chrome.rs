@@ -11,14 +11,15 @@
 //! under the chrome and the scroll range would include the hidden region —
 //! semantically wrong).
 //!
-//! The band v0 is a **draw-only foundation**: a fixed-height strip of the
-//! band color — no interactive content. The first consumer (the tab strip /
-//! the navigation controls) rides the next leg; the geometry seam
-//! ([`BAND_HEIGHT_PX`], [`band_rect`], [`page_region_height`],
-//! [`paint_band`]) is the foundation every consumer rides. The production
-//! window wires the constant; the test helpers ride a zero band (the
-//! injection-seam shape — the existing pins keep their geometry; the band
-//! pins ride the constant explicitly).
+//! The band v0 is the **draw-only foundation**: a fixed-height strip of
+//! the band color — no interactive content of its own. The consumers
+//! ride the geometry seam ([`BAND_HEIGHT_PX`], [`band_rect`],
+//! [`page_region_height`], [`paint_band`]): the nav controls (D157),
+//! the omnibox (D158), the suggestion panel (D159), and the theme
+//! colors (D161 — [`Theme`] + the themed band/arrow paints). The
+//! production window wires the constant; the test helpers ride a zero
+//! band (the injection-seam shape — the existing pins keep their
+//! geometry; the band pins ride the constant explicitly).
 
 use rowser_render::{Color, Framebuffer, Rect};
 
@@ -26,11 +27,52 @@ use rowser_render::{Color, Framebuffer, Rect};
 /// D156 design value; the test helpers ride a zero band).
 pub(crate) const BAND_HEIGHT_PX: u32 = 28;
 
-/// The band color: the neutral light toolbar gray (the D156 design value —
-/// the light default posture; the dark-mode ride is a recorded refinement).
+/// The chrome theme vocabulary (leg 153, D161 — features.md C11's theme
+/// item): the settings store's opaque theme value decodes here (the
+/// D160 posture — the typed consumers decode at their wiring). [`Theme::Light`
+/// is the default (the pre-theme posture — the unset setting rides it;
+/// the unknown value fails closed to it — the caller reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Theme {
+    /// The light theme — the neutral light toolbar gray (the D156
+    /// design value; the default).
+    #[default]
+    Light,
+    /// The dark theme — the dark toolbar gray + the lightened control
+    /// colors (the D161 design values — the arrows stay readable over
+    /// the dark band; the omnibox + the suggestion panel keep the light
+    /// palette — the white input/panel reads against the dark band, and
+    /// their theming rides a recorded refinement).
+    Dark,
+}
+
+impl Theme {
+    /// Decodes the settings store's theme value (ASCII case-insensitive
+    /// `light`/`dark`; surrounding whitespace never rides meaningful —
+    /// the D160 posture's sibling). `None` for an unknown or empty
+    /// value (the caller reports + rides the default — the D26
+    /// posture).
+    #[must_use]
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("light") {
+            Some(Self::Light)
+        } else if trimmed.eq_ignore_ascii_case("dark") {
+            Some(Self::Dark)
+        } else {
+            None
+        }
+    }
+}
+
+/// The band color for `theme` (the D156/D161 design values — the light
+/// default posture; the dark theme rides the dark toolbar gray).
 #[must_use]
-pub(crate) fn band_color() -> Color {
-    Color::new(240, 240, 240, 255)
+pub(crate) fn band_color(theme: Theme) -> Color {
+    match theme {
+        Theme::Light => Color::new(240, 240, 240, 255),
+        Theme::Dark => Color::new(40, 40, 40, 255),
+    }
 }
 
 /// The band's rect over a `surface_width`-wide window: the top `band` rows.
@@ -50,13 +92,14 @@ pub(crate) fn page_region_height(surface_height: u32, band: u32) -> Option<u32> 
 }
 
 /// Paints the band rows over the presented framebuffer (the top `band`
-/// rows of a `surface_width`-wide buffer). A zero band is a no-op — the
-/// band-0 geometry is the pre-chrome shape exactly.
-pub(crate) fn paint_band(fb: &mut Framebuffer, surface_width: u32, band: u32) {
+/// rows of a `surface_width`-wide buffer) in `theme`'s band color (the
+/// D161 consumer). A zero band is a no-op — the band-0 geometry is the
+/// pre-chrome shape exactly.
+pub(crate) fn paint_band(fb: &mut Framebuffer, surface_width: u32, band: u32, theme: Theme) {
     if band == 0 {
         return;
     }
-    fb.fill_rect(band_rect(surface_width, band), band_color());
+    fb.fill_rect(band_rect(surface_width, band), band_color(theme));
 }
 
 // --- The nav controls (leg 149, D157) ---------------------------------------
@@ -96,17 +139,26 @@ pub(crate) enum ChromeTarget {
     Omnibox,
 }
 
-/// The enabled arrow color (the dark toolbar gray — the D157 design value).
+/// The enabled arrow color for `theme` (the D157/D161 design values —
+/// the dark toolbar gray on the light band; the light gray on the dark
+/// band, where the enabled arrow stays readable).
 #[must_use]
-pub(crate) fn nav_arrow_enabled() -> Color {
-    Color::new(60, 60, 60, 255)
+pub(crate) fn nav_arrow_enabled(theme: Theme) -> Color {
+    match theme {
+        Theme::Light => Color::new(60, 60, 60, 255),
+        Theme::Dark => Color::new(200, 200, 200, 255),
+    }
 }
 
-/// The disabled arrow color (the light toolbar gray — the D157 design
-/// value — the disabled button stays visible but recedes).
+/// The disabled arrow color for `theme` (the D157/D161 design values —
+/// the disabled button stays visible but recedes: the light toolbar gray
+/// on the light band, the mid gray on the dark band).
 #[must_use]
-pub(crate) fn nav_arrow_disabled() -> Color {
-    Color::new(190, 190, 190, 255)
+pub(crate) fn nav_arrow_disabled(theme: Theme) -> Color {
+    match theme {
+        Theme::Light => Color::new(190, 190, 190, 255),
+        Theme::Dark => Color::new(110, 110, 110, 255),
+    }
 }
 
 /// The nav button's rect for `target` over a `band`-tall band: the whole
@@ -167,14 +219,16 @@ pub(crate) fn band_target_at(
 }
 
 /// Paints the nav controls over the presented framebuffer (leg 149,
-/// D157): the back/forward arrows in the enabled/disabled colors. A zero
-/// band is a no-op — the band-0 geometry is the pre-chrome shape exactly
-/// (the injection-seam posture extends).
+/// D157): the back/forward arrows in the enabled/disabled colors for
+/// `theme` (the D161 consumer). A zero band is a no-op — the band-0
+/// geometry is the pre-chrome shape exactly (the injection-seam posture
+/// extends).
 pub(crate) fn paint_nav_controls(
     fb: &mut Framebuffer,
     band: u32,
     back_enabled: bool,
     forward_enabled: bool,
+    theme: Theme,
 ) {
     if band == 0 {
         return;
@@ -187,20 +241,21 @@ pub(crate) fn paint_nav_controls(
     let x_forward = NAV_MARGIN + NAV_BUTTON_SIZE + NAV_GAP + inset;
     // The back arrow points left; the forward arrow points right (the
     // browser convention).
-    paint_arrow(fb, x_back, y0, back_enabled, false);
-    paint_arrow(fb, x_forward, y0, forward_enabled, true);
+    paint_arrow(fb, x_back, y0, back_enabled, false, theme);
+    paint_arrow(fb, x_forward, y0, forward_enabled, true, theme);
 }
 
 /// Paints one pixel-art arrow triangle over the framebuffer (leg 149,
 /// D157): the rows' widths step 1 px per row from the tip rows to the
 /// center (the triangle's scanline shape — the tip row is 1 px wide, the
 /// center rows full width); `right` mirrors the apex (the left arrow's
-/// apex rides its right edge, the right arrow's its left edge).
-fn paint_arrow(fb: &mut Framebuffer, x: u32, y: u32, enabled: bool, right: bool) {
+/// apex rides its right edge, the right arrow's its left edge); the
+/// colors ride `theme` (the D161 consumer).
+fn paint_arrow(fb: &mut Framebuffer, x: u32, y: u32, enabled: bool, right: bool, theme: Theme) {
     let color = if enabled {
-        nav_arrow_enabled()
+        nav_arrow_enabled(theme)
     } else {
-        nav_arrow_disabled()
+        nav_arrow_disabled(theme)
     };
     for row in 0..NAV_ARROW_SIZE {
         // The scanline's distance from the arrow's vertical center — the
@@ -508,17 +563,64 @@ mod tests {
     #[test]
     fn should_carry_the_recorded_band_geometry() {
         // The D156 design values: the 28 px tab-strip-scale band + the
-        // neutral light toolbar gray.
+        // neutral light toolbar gray (the D161 theme's Light default).
         assert_eq!(BAND_HEIGHT_PX, 28, "the band height is the design value");
         assert_eq!(
-            band_color(),
+            band_color(Theme::Light),
             Color::new(240, 240, 240, 255),
-            "the band color is the design value"
+            "the light band color is the design value"
         );
         assert_eq!(
             band_rect(640, 28),
             Rect::new(0, 0, 640, 28),
             "the band rect spans the window's top rows"
+        );
+    }
+
+    #[test]
+    fn should_decode_the_theme_vocabulary_case_insensitively() {
+        // The D161 theme vocabulary: the settings store's opaque theme
+        // value decodes ASCII case-insensitively (the D160 posture — the
+        // typed consumers decode at their wiring); surrounding
+        // whitespace never rides meaningful.
+        assert_eq!(Theme::parse("light"), Some(Theme::Light));
+        assert_eq!(Theme::parse("dark"), Some(Theme::Dark));
+        assert_eq!(Theme::parse("DARK"), Some(Theme::Dark));
+        assert_eq!(Theme::parse("  Light  "), Some(Theme::Light));
+        assert_eq!(Theme::parse("sepia"), None, "an unknown theme fails closed");
+        assert_eq!(Theme::parse(""), None, "the empty value fails closed");
+    }
+
+    #[test]
+    fn should_carry_the_themed_control_colors() {
+        // The D161 design values: the dark theme lightens the nav
+        // arrows so they stay readable over the dark band (the enabled
+        // arrow recedes to a light gray, the disabled recedes further);
+        // the light theme keeps the D157 palette.
+        assert_eq!(
+            nav_arrow_enabled(Theme::Light),
+            Color::new(60, 60, 60, 255),
+            "the light enabled arrow"
+        );
+        assert_eq!(
+            nav_arrow_enabled(Theme::Dark),
+            Color::new(200, 200, 200, 255),
+            "the dark enabled arrow"
+        );
+        assert_eq!(
+            nav_arrow_disabled(Theme::Light),
+            Color::new(190, 190, 190, 255),
+            "the light disabled arrow"
+        );
+        assert_eq!(
+            nav_arrow_disabled(Theme::Dark),
+            Color::new(110, 110, 110, 255),
+            "the dark disabled arrow"
+        );
+        assert_eq!(
+            band_color(Theme::Dark),
+            Color::new(40, 40, 40, 255),
+            "the dark band color"
         );
     }
 
@@ -549,8 +651,8 @@ mod tests {
     #[test]
     fn should_paint_the_band_rows_with_the_band_color() {
         let mut fb = Framebuffer::new(640, 360);
-        paint_band(&mut fb, 640, 28);
-        let band = band_color();
+        paint_band(&mut fb, 640, 28, Theme::Light);
+        let band = band_color(Theme::Light);
         assert_eq!(fb.pixel(0, 0), Some(band), "the band's top-left row");
         assert_eq!(fb.pixel(320, 27), Some(band), "the band's last row");
         assert_eq!(
@@ -566,11 +668,23 @@ mod tests {
     }
 
     #[test]
+    fn should_paint_the_band_rows_with_the_dark_theme_color() {
+        // The D161 theme consumer: the dark theme paints the band with
+        // the dark toolbar gray (the settings store's theme value rides
+        // the window layer's read; the band paints it).
+        let mut fb = Framebuffer::new(640, 360);
+        paint_band(&mut fb, 640, 28, Theme::Dark);
+        let band = band_color(Theme::Dark);
+        assert_eq!(fb.pixel(0, 0), Some(band), "the dark band's top-left row");
+        assert_eq!(fb.pixel(320, 27), Some(band), "the dark band's last row");
+    }
+
+    #[test]
     fn should_keep_the_band_0_geometry_as_a_no_op() {
         // The band-0 shape is the pre-chrome geometry exactly — the test
         // helpers and the headless paths ride it.
         let mut fb = Framebuffer::new(640, 360);
-        paint_band(&mut fb, 640, 0);
+        paint_band(&mut fb, 640, 0, Theme::Light);
         assert_eq!(
             fb.pixel(320, 0),
             Some(Color::TRANSPARENT),
@@ -725,41 +839,66 @@ mod tests {
     #[test]
     fn should_paint_the_nav_arrows_with_the_enabled_and_disabled_colors() {
         let mut fb = Framebuffer::new(640, 360);
-        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
         // Back enabled (dark), forward disabled (light).
-        paint_nav_controls(&mut fb, BAND_HEIGHT_PX, true, false);
+        paint_nav_controls(&mut fb, BAND_HEIGHT_PX, true, false, Theme::Light);
         // The back arrow's wide center row (row 6 — the scanline's widest)
         // carries the enabled color; the forward arrow's carries the
         // disabled color.
         assert_eq!(
             fb.pixel(14, 14),
-            Some(nav_arrow_enabled()),
+            Some(nav_arrow_enabled(Theme::Light)),
             "the enabled back arrow"
         );
         assert_eq!(
             fb.pixel(38, 14),
-            Some(nav_arrow_disabled()),
+            Some(nav_arrow_disabled(Theme::Light)),
             "the disabled forward arrow"
         );
         // The tip row (row 0 — 1 px wide at the right edge for the back
         // arrow) rides the enabled color too.
         assert_eq!(
             fb.pixel(19, 8),
-            Some(nav_arrow_enabled()),
+            Some(nav_arrow_enabled(Theme::Light)),
             "the back arrow's tip row"
         );
         // The gap between the buttons keeps the band color.
         assert_eq!(
             fb.pixel(26, 14),
-            Some(band_color()),
+            Some(band_color(Theme::Light)),
             "the gap rides the band"
         );
         // The disabled arrow stays visible (the light color differs from
         // the enabled dark).
         assert_ne!(
-            nav_arrow_enabled(),
-            nav_arrow_disabled(),
+            nav_arrow_enabled(Theme::Light),
+            nav_arrow_disabled(Theme::Light),
             "the enabled/disabled colors differ"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_nav_arrows_in_the_dark_theme_colors() {
+        // The D161 theme consumer: the dark band paints the arrows in
+        // the dark-theme colors (the enabled arrow lightens so it stays
+        // readable over the dark band).
+        let mut fb = Framebuffer::new(640, 360);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Dark);
+        paint_nav_controls(&mut fb, BAND_HEIGHT_PX, true, false, Theme::Dark);
+        assert_eq!(
+            fb.pixel(14, 14),
+            Some(nav_arrow_enabled(Theme::Dark)),
+            "the enabled back arrow rides the dark enabled color"
+        );
+        assert_eq!(
+            fb.pixel(38, 14),
+            Some(nav_arrow_disabled(Theme::Dark)),
+            "the disabled forward arrow rides the dark disabled color"
+        );
+        assert_eq!(
+            fb.pixel(26, 14),
+            Some(band_color(Theme::Dark)),
+            "the gap rides the dark band"
         );
     }
 
@@ -768,7 +907,7 @@ mod tests {
         // The band-0 shape (the test helpers + the headless-windowed
         // state) paints no controls — the injection-seam posture extends.
         let mut fb = Framebuffer::new(640, 360);
-        paint_nav_controls(&mut fb, 0, true, true);
+        paint_nav_controls(&mut fb, 0, true, true, Theme::Light);
         assert_eq!(
             fb.pixel(14, 14),
             Some(Color::TRANSPARENT),
@@ -786,7 +925,7 @@ mod tests {
     #[test]
     fn should_paint_the_omnibox_box_with_the_url_text() {
         let mut fb = Framebuffer::new(640, 360);
-        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
         paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", false);
         // The border rides the box's edges.
         assert_eq!(
@@ -801,8 +940,16 @@ mod tests {
         // right side stays fill).
         assert_eq!(fb.pixel(630, 14), Some(omnibox_fill()), "the interior fill");
         // The band rides outside the box.
-        assert_eq!(fb.pixel(50, 14), Some(band_color()), "left of the box");
-        assert_eq!(fb.pixel(638, 14), Some(band_color()), "right of the box");
+        assert_eq!(
+            fb.pixel(50, 14),
+            Some(band_color(Theme::Light)),
+            "left of the box"
+        );
+        assert_eq!(
+            fb.pixel(638, 14),
+            Some(band_color(Theme::Light)),
+            "right of the box"
+        );
         // The text rides the glyph surface: 'h' (the first char) at the
         // text pen — the glyph's top row is #.. (the left column).
         assert_eq!(
@@ -822,7 +969,7 @@ mod tests {
     #[test]
     fn should_paint_the_caret_only_when_focused() {
         let mut fb = Framebuffer::new(640, 360);
-        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
         paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", true);
         // The caret rides one grid px (2 px at scale 2) after the last
         // glyph's ink: 14 chars — the rect is
@@ -852,7 +999,7 @@ mod tests {
         // glyph is text[49] = '9' and the caret clamps inside the clip.
         let text = "0123456789".repeat(12);
         let mut fb = Framebuffer::new(640, 360);
-        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
         paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, &text, true);
         // '9' row 0 is .#. (the center column) — the text pen's left
         // column stays fill while the center rides the ink.
@@ -1031,7 +1178,7 @@ mod tests {
     #[test]
     fn should_paint_the_suggestion_rows_with_the_selection() {
         let mut fb = Framebuffer::new(640, 360);
-        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
         let rows = vec!["http://a.test/".to_string(), "http://b.test/".to_string()];
         paint_suggestions(&mut fb, BAND_HEIGHT_PX, 640, &rows, Some(1));
         // The unselected row rides the plain fill; the selected row the
@@ -1061,7 +1208,7 @@ mod tests {
         // The band rides above the panel; the rows below stay untouched.
         assert_eq!(
             fb.pixel(300, 27),
-            Some(band_color()),
+            Some(band_color(Theme::Light)),
             "the band rides above the panel"
         );
         assert_eq!(
