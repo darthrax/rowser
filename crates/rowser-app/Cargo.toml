@@ -39,6 +39,10 @@ rowser-net = { path = "../rowser-net" }
 # windowed path opens the profile store and drains the realm's writes
 # into it (D79).
 rowser-storage = { path = "../rowser-storage" }
+# Our own UI crate (Tier-C surfaces): the history listing's display layer
+# (leg 131, D138 — features.md C4's listing half) the windowed history
+# page rides.
+rowser-ui = { path = "../rowser-ui" }
 
 [[bin]]
 name = "rowser-app"

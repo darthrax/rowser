@@ -2302,6 +2302,7 @@ dependencies = [
  "rowser-shell",
  "rowser-storage",
  "rowser-text",
+ "rowser-ui",
  "winit",
 ]
 
@@ -2402,6 +2403,9 @@ dependencies = [
 [[package]]
 name = "rowser-ui"
 version = "0.1.0"
+dependencies = [
+ "rowser-storage",
+]
 
 [[package]]
 name = "roxmltree"

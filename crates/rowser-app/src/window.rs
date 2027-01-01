@@ -103,6 +103,7 @@ use rowser_script::{
 };
 use rowser_shell::{NavError, Navigation, NavigationResult};
 use rowser_storage::{Storage, StorageError};
+use rowser_ui::history::{CLEAR_FORM_ACTION, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD};
 
 use crate::content::{self, ContentError, Page};
 use crate::default_page;
@@ -241,6 +242,14 @@ struct WindowApp {
     /// (the v0 file/default-page entries have none — a relative href
     /// fail-closes without one).
     base_url: Option<Url>,
+    /// Whether the window presents the internal history listing page (leg
+    /// 131, D138 — features.md C4's listing half): the page builds from
+    /// the D136 visit store and the form submissions intercept — the
+    /// search/clear forms re-render the listing instead of navigating
+    /// (the page is internal: no fetch target). `false` for every
+    /// document-source page; a navigation resets it (the listing never
+    /// outlives the page that built from it).
+    history_page: bool,
     /// The presented document's enforced Content Security Policy (leg 74,
     /// D82): delivered from the document's response headers, reset on
     /// every navigation (a policy never outlives the document that
@@ -1401,6 +1410,13 @@ impl WindowApp {
     /// the windowed state over the fetched document (the D68
     /// `apply_navigated_result` posture — form/focus/scroll reset).
     fn submit_form(&mut self, facts: &rowser_layout::FormFacts) {
+        // D138: the internal history page's forms never navigate — the
+        // search/clear intercept re-renders the listing (the page is
+        // internal: no fetch target, no base URL to submit to).
+        if self.history_page {
+            self.submit_history_form(facts);
+            return;
+        }
         if self.navigation.is_none() {
             return;
         }
@@ -1473,6 +1489,121 @@ impl WindowApp {
         }
         // D80: the submission's Set-Cookie headers ride the same gate.
         self.persist_cookies();
+    }
+
+    /// Handles one form submission on the internal history listing page
+    /// (D138): the search action re-renders the listing for the submitted
+    /// query; the clear action clears the store and re-renders. The
+    /// action token decides (the generated document's two forms carry
+    /// distinct tokens — the `rowser_ui::history` constants are the single
+    /// source); an unknown or missing token reports and the page survives
+    /// (the D26 posture). The query value rides the laid-out form data
+    /// (the seed value or the live edit — the D71 collection shape); the
+    /// listing re-render resets the interaction state (the D68 posture —
+    /// a re-rendered document invalidates every focus/form path).
+    fn submit_history_form(&mut self, facts: &rowser_layout::FormFacts) {
+        match facts.action.as_deref() {
+            Some(SEARCH_FORM_ACTION) => {
+                let query = self
+                    .page
+                    .as_ref()
+                    .map(|page| {
+                        submit::collect_form_data(&page.result().root, &self.form, facts.form_index)
+                    })
+                    .and_then(|pairs| {
+                        pairs
+                            .into_iter()
+                            .find(|(name, _)| name == SEARCH_QUERY_FIELD)
+                            .map(|(_, value)| value)
+                    });
+                self.present_history_listing(query.as_deref());
+            }
+            Some(CLEAR_FORM_ACTION) => {
+                match self.storage.as_ref() {
+                    Some(store) => {
+                        if let Err(err) = store.clear_all() {
+                            eprintln!(
+                                "rowser-app: clearing the visit history failed ({err}); \
+                                 the listing re-renders from the store's state"
+                            );
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "rowser-app: the visit history carries no store (the open \
+                             already reported); the listing re-renders"
+                        );
+                    }
+                }
+                self.present_history_listing(None);
+            }
+            Some(other) => eprintln!(
+                "rowser-app: the history page's form carried an unknown action ({other}); \
+                 the page survives"
+            ),
+            None => eprintln!(
+                "rowser-app: the history page's form carried no action; the page survives"
+            ),
+        }
+    }
+
+    /// Re-presents the internal history listing page (D138): rebuilds the
+    /// listing HTML (the query-aware read — the search when the query is
+    /// present, the plain listing otherwise), rebuilds the page + the
+    /// script surface, and resets the interaction state (the D68
+    /// navigation posture — a re-rendered document invalidates every
+    /// focus/form path, and the scroll returns to the top). The history
+    /// realm is unbound (no origin, no cookie, no history entry — the D79
+    /// rationale extends), so no writes drain before the swap. The
+    /// listing carries no scripts, but the surface keeps the
+    /// click-dispatch wiring uniform with every presented page. The
+    /// presentation rebuilds from the store's state — a clear rides the
+    /// store call above, a search the query-aware read.
+    fn present_history_listing(&mut self, query: Option<&str>) {
+        let html = history_listing_html(self.storage.as_ref(), query);
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, height) = self.canvas;
+        let page = match content::build(&html, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the history listing rebuild failed ({err}); the presented \
+                     page survives"
+                );
+                return;
+            }
+        };
+        let scroll = ScrollState::new(page.content_height(), height as f32);
+        let (script, bound_origin, cookie_host, realm_signature) = match build_script_surface(
+            page.document(),
+            "the history page",
+            None,
+            self.navigation.as_mut(),
+            &mut self.storage,
+            &mut self.session_storage,
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the history listing's script surface failed to build \
+                     ({err}); the presented page survives"
+                );
+                return;
+            }
+        };
+        self.page = Some(page);
+        self.script = Some(script);
+        self.script_epoch = Instant::now();
+        self.realm_signature = Some(realm_signature);
+        self.storage_origin = bound_origin;
+        self.cookie_host = cookie_host;
+        self.scroll = scroll;
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        self.present();
     }
 
     /// Activates a focused link (leg 62, D70): the keyboard shape of the
@@ -2066,6 +2197,10 @@ impl WindowApp {
         // document that delivered it).
         let (csp, csp_report_only) = csp_policies_from_headers(&result.headers);
         self.base_url = Some(result.final_url);
+        // D138: the navigation replaces the internal history listing —
+        // the form intercept never rides a document-source page (the
+        // listing never outlives the page that built from it).
+        self.history_page = false;
         self.csp = csp;
         self.csp_report_only = csp_report_only;
         self.page = Some(page);
@@ -2685,6 +2820,49 @@ fn document_title(document: &rowser_dom::Document) -> Option<String> {
     document.children.iter().find_map(walk)
 }
 
+/// The history listing's row cap (D138 v0 — the listing reads at most
+/// this many visits; pagination rides a measured need). The store's
+/// limit cuts at the query level (D136).
+const HISTORY_LISTING_LIMIT: usize = 200;
+
+/// Builds the windowed history listing's HTML from the store's current
+/// state (D138): the query-aware read — [`Storage::search`] when the
+/// query is present (the empty query matches every visit — the D136
+/// browser shape), [`Storage::visits`] otherwise — capped at
+/// [`HISTORY_LISTING_LIMIT`], mapped through the display layer
+/// (`rowser_ui::history` — the D138 pure surface). Report-and-continue
+/// (the D26 posture): a failed read reports and the listing renders
+/// empty; no store (the open already reported — the D26 degrade) renders
+/// the empty state without a second report.
+fn history_listing_html(storage: Option<&Storage>, query: Option<&str>) -> String {
+    let visits = match storage {
+        None => Vec::new(),
+        Some(store) => match query {
+            Some(query) => match store.search(query, HISTORY_LISTING_LIMIT) {
+                Ok(visits) => visits,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the history search failed ({err}); the listing renders \
+                         empty"
+                    );
+                    Vec::new()
+                }
+            },
+            None => match store.visits(HISTORY_LISTING_LIMIT) {
+                Ok(visits) => visits,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the history listing read failed ({err}); the listing \
+                         renders empty"
+                    );
+                    Vec::new()
+                }
+            },
+        },
+    };
+    rowser_ui::history::listing_html(&rowser_ui::history::entries_from_visits(&visits), query)
+}
+
 /// Records one visit of the presented page (D137 — the D136 history
 /// store's first consumer): the site key is the URL's host (the
 /// D136-recorded v0 producer shape — the eTLD+1/registrable-domain
@@ -2982,8 +3160,10 @@ fn wall_now_ms() -> u64 {
 }
 
 /// Presents the embedded default start page (D50), the real content of the
-/// HTML file at `html` when given (leg 17, D36), or the document fetched
-/// from `url` (leg 61, D69), through the wgpu
+/// HTML file at `html` when given (leg 17, D36), the document fetched
+/// from `url` (leg 61, D69), or the internal history listing built from
+/// the D136 visit store when `history` is set (leg 131, D138 — features.md
+/// C4's listing half), through the wgpu
 /// backend when a usable GPU exists; otherwise keeps the plain empty
 /// window (D4 fallback). The page's script surface (engine + hydration,
 /// D60) resolves with it — fail-fast. `initial_scroll` (px) is the starting
@@ -3005,6 +3185,7 @@ pub(crate) fn run(
     html: Option<&Path>,
     url: Option<&Url>,
     initial_scroll: f32,
+    history: bool,
 ) -> Result<(), WindowError> {
     // Resolve the document before the event loop starts (D36/D50/D69): a
     // missing, unreadable, unfetchable, or invalid page fails fast with a
@@ -3024,50 +3205,82 @@ pub(crate) fn run(
         csp,
         csp_report_only,
         ws_connector,
-    ) = match url {
-        Some(url) => {
-            // D80: the profile cookie file loads before the first
-            // fetch — persistent cookies ride across restarts; the
-            // revision the load left is the save gate's starting
-            // point (the first fetch's cookies save at the first save
-            // point or the exit flush).
-            let cookie_path = profile_cookies_path();
-            let jar = load_profile_cookies(cookie_path.as_deref());
-            let saved_revision = jar.revision();
-            // D100: one production connector rides both the navigation
-            // surface and the WebSocket drain (the D99 transport shares
-            // the D67 connect shape — one trust store, one timeout
-            // posture).
-            let connector = Arc::new(SocketConnector::new(bundled_roots()));
-            let mut nav = Navigation::with_jar(connector.clone(), jar);
-            let resolved = resolve_url_page(url, &mut nav, initial_scroll)?;
-            (
-                resolved.page,
-                resolved.scroll,
-                resolved.framebuffer,
-                Some(nav),
-                Some(resolved.final_url),
-                cookie_path,
-                saved_revision,
-                resolved.csp,
-                resolved.csp_report_only,
-                Some(connector),
-            )
-        }
-        None => {
-            let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
-            (
-                page,
-                scroll,
-                framebuffer,
-                None,
-                None,
-                None,
-                0,
-                None,
-                None,
-                None,
-            )
+    ) = if history {
+        // D138: the history entry — the windowed page presents the
+        // internal listing built from the D136 visit store. The profile
+        // store opens like the URL entry's (the open reports and the
+        // listing renders the empty state when it fails — the D26
+        // degrade); the navigation surface rides so the listing's row
+        // anchors navigate like any page's links (the D68 wiring). The
+        // listing itself carries no URL: no base URL (the recorded row
+        // hrefs are absolute), no cookie binding, no visit recorded for
+        // its own presentation.
+        let cookie_path = profile_cookies_path();
+        let jar = load_profile_cookies(cookie_path.as_deref());
+        let saved_revision = jar.revision();
+        let connector = Arc::new(SocketConnector::new(bundled_roots()));
+        let nav = Navigation::with_jar(connector.clone(), jar);
+        let listing_store = open_profile_storage();
+        let listing_html = history_listing_html(listing_store.as_ref(), None);
+        let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
+        (
+            page,
+            scroll,
+            framebuffer,
+            Some(nav),
+            None,
+            cookie_path,
+            saved_revision,
+            None,
+            None,
+            Some(connector),
+        )
+    } else {
+        match url {
+            Some(url) => {
+                // D80: the profile cookie file loads before the first
+                // fetch — persistent cookies ride across restarts; the
+                // revision the load left is the save gate's starting
+                // point (the first fetch's cookies save at the first save
+                // point or the exit flush).
+                let cookie_path = profile_cookies_path();
+                let jar = load_profile_cookies(cookie_path.as_deref());
+                let saved_revision = jar.revision();
+                // D100: one production connector rides both the navigation
+                // surface and the WebSocket drain (the D99 transport shares
+                // the D67 connect shape — one trust store, one timeout
+                // posture).
+                let connector = Arc::new(SocketConnector::new(bundled_roots()));
+                let mut nav = Navigation::with_jar(connector.clone(), jar);
+                let resolved = resolve_url_page(url, &mut nav, initial_scroll)?;
+                (
+                    resolved.page,
+                    resolved.scroll,
+                    resolved.framebuffer,
+                    Some(nav),
+                    Some(resolved.final_url),
+                    cookie_path,
+                    saved_revision,
+                    resolved.csp,
+                    resolved.csp_report_only,
+                    Some(connector),
+                )
+            }
+            None => {
+                let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
+                (
+                    page,
+                    scroll,
+                    framebuffer,
+                    None,
+                    None,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                )
+            }
         }
     };
     // D60 + D73 + D79 + D84: the page's script surface — the fresh engine,
@@ -3080,10 +3293,17 @@ pub(crate) fn run(
     // discipline): a page whose script surface cannot be built never
     // consumes a window; the storage and cookie sides degrade with a
     // report (D26).
-    let origin = match (url, html) {
-        (Some(url), _) => url.to_string(),
-        (None, Some(path)) => path.display().to_string(),
-        (None, None) => "the default page".to_owned(),
+    let origin = if history {
+        // D138: the history entry's label — the listing carries no URL
+        // (the internal page's origin label, the file/default shape's
+        // sibling).
+        "the history page".to_owned()
+    } else {
+        match (url, html) {
+            (Some(url), _) => url.to_string(),
+            (None, Some(path)) => path.display().to_string(),
+            (None, None) => "the default page".to_owned(),
+        }
     };
     let mut storage = None;
     let mut session = BTreeMap::new();
@@ -3129,6 +3349,7 @@ pub(crate) fn run(
         surface: (0, 0),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         framebuffer,
+        history_page: history,
     };
     // D137: the URL entry's initial page records its visit — the same
     // recording-site shape the in-window navigation rides (the
@@ -3318,6 +3539,9 @@ pub(crate) fn run_wpt(
         surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         framebuffer: resolved.framebuffer,
+        // D138: the WPT runner's page is never the internal history
+        // listing — the form intercept stays off.
+        history_page: false,
     };
     // 5. The bounded tick loop: probe → budget → tick → sleep until the
     //    next wake (capped by the remaining budget). The verdict probe
@@ -3384,6 +3608,7 @@ mod tests {
             Some(Path::new("/nonexistent/rowser-page.html")),
             None,
             0.0,
+            false,
         )
         .expect_err("a missing HTML file must fail the run");
         assert!(matches!(err, WindowError::Read(_)), "got {err:?}");
@@ -3505,6 +3730,9 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             framebuffer,
+            // D138: the fixture pages are never the internal history
+            // listing — the form intercept stays off.
+            history_page: false,
         }
     }
 
@@ -7257,8 +7485,8 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let err =
-            run(None, None, Some(&url), 0.0).expect_err("an unreachable URL must fail the run");
+        let err = run(None, None, Some(&url), 0.0, false)
+            .expect_err("an unreachable URL must fail the run");
         assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
     }
 
@@ -8257,5 +8485,274 @@ mod tests {
         assert_eq!(visits[0].url, "http://form.test/search?q=ada+lovelace");
         assert_eq!(visits[0].site, "form.test");
         assert_eq!(visits[0].title, None, "a titleless page records no title");
+    }
+
+    /// Seeds one visit into the store (the D138 test fixture shape — the
+    /// recording contract's fields, the D136 API).
+    fn seed_visit(store: &Storage, url: &str, site: &str, title: Option<&str>, visited_at_ms: u64) {
+        store
+            .record_visit(url, site, title, visited_at_ms)
+            .expect("the visit must record");
+    }
+
+    // The D39 probe coordinates (measure-before-derive — the scratch
+    // probe dump settled them; the probe retired before the commit):
+    // the search input's empty-value intrinsic box spans x 20..180 at
+    // y 98..114, and the first row's anchor run spans x 37.. at y
+    // 143..159 (the forms' parser-assigned ids: search 10, clear 20).
+    const PROBE_SEARCH_X: f64 = 30.0;
+    const PROBE_SEARCH_Y: f64 = 105.0;
+    const PROBE_LINK_X: f64 = 40.0;
+    const PROBE_LINK_Y: f64 = 150.0;
+
+    /// Builds a windowed app presenting the internal history listing page
+    /// (D138 — the test shape): the store seeds the listing (injected —
+    /// the real profile never rides, the D137 posture), the optional
+    /// navigation surface serves the row anchors' clicks, and the
+    /// `history_page` marker arms the form intercept. The listing builds
+    /// through the same `history_listing_html` + `build_script_surface`
+    /// shape the `--history` entry rides.
+    fn history_app(store: Storage, navigation: Option<Navigation>) -> WindowApp {
+        let listing = history_listing_html(Some(&store), None);
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let page =
+            content::build(&listing, SAMPLE_WIDTH, &text).expect("the pipeline must not fail");
+        let scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
+        let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        let mut storage = Some(store);
+        let mut session = BTreeMap::new();
+        let mut navigation = navigation;
+        let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
+            page.document(),
+            "the history page",
+            None,
+            navigation.as_mut(),
+            &mut storage,
+            &mut session,
+        )
+        .expect("the script surface builds");
+        WindowApp {
+            deadline: None,
+            failure: None,
+            window: None,
+            window_id: None,
+            renderer: None,
+            degraded: false,
+            page: Some(page),
+            script: Some(script),
+            script_epoch: Instant::now(),
+            realm_signature: Some(realm_signature),
+            navigation,
+            base_url: None,
+            history_page: true,
+            csp: None,
+            csp_report_only: None,
+            storage,
+            storage_origin: bound_origin,
+            session_storage: session,
+            cookie_host,
+            cookie_path: None,
+            cookies_saved_revision: 0,
+            ws_connector: None,
+            ws_sessions: Vec::new(),
+            scroll,
+            focus: FocusState::new(),
+            form: FormState::new(),
+            cursor: None,
+            surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            framebuffer,
+        }
+    }
+
+    #[test]
+    fn should_present_the_history_listing_from_the_store() {
+        // The listing presentation (D138): the store's visits ride as
+        // rows — the label (the title with the URL fallback), the
+        // formatted times — newest-first (the store's order, D136).
+        let store = memory_store();
+        seed_visit(
+            &store,
+            "https://example.test/a",
+            "example.test",
+            Some("A page"),
+            0,
+        );
+        seed_visit(&store, "https://example.test/b", "example.test", None, 1000);
+        let app = history_app(store, None);
+        assert!(app.history_page, "the marker arms the form intercept");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(text.contains("HISTORY"), "the header rides: {text}");
+        assert!(
+            text.contains("A page"),
+            "the titled row's label rides: {text}"
+        );
+        assert!(
+            text.contains("https://example.test/b"),
+            "the titleless row's label rides: {text}"
+        );
+        assert!(
+            text.contains("1970-01-01 00:00:00") && text.contains("1970-01-01 00:00:01"),
+            "the formatted times ride: {text}"
+        );
+        let newer = text
+            .find("https://example.test/b")
+            .expect("the newer row's label rides");
+        let older = text.find("A page").expect("the older row's label rides");
+        assert!(newer < older, "the newer visit lists first: {text}");
+    }
+
+    #[test]
+    fn should_present_the_empty_state_when_no_visits_are_recorded() {
+        // The empty state (D138): the empty band rides with the forms
+        // still reachable (the search/clear stay live on an empty
+        // history — the browser shape).
+        let app = history_app(memory_store(), None);
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO VISITS RECORDED"),
+            "the empty band: {text}"
+        );
+        assert!(text.contains("SEARCH"), "the search form rides: {text}");
+        assert!(text.contains("CLEAR ALL"), "the clear form rides: {text}");
+    }
+
+    #[test]
+    fn should_rerender_the_listing_for_a_typed_search() {
+        // The search intercept (D138): typing a query into the search
+        // input and pressing Enter re-renders the listing for the query
+        // — no fetch rides the form (the page is internal), the
+        // non-matching rows drop, and the query bakes into the
+        // re-rendered input's value.
+        // Geometry (the D39 measure-before-derive discipline — the probe
+        // dump settles it): the search input's empty-value box spans the
+        // probe coordinates below.
+        let store = memory_store();
+        seed_visit(
+            &store,
+            "https://example.test/a",
+            "example.test",
+            Some("A page"),
+            0,
+        );
+        seed_visit(&store, "https://other.test/b", "other.test", None, 1000);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = history_app(store, Some(Navigation::new(mock)));
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the search input focuses");
+        app.apply_key(&Key::Character("other".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            !text.contains("A page"),
+            "the non-matching row drops: {text}"
+        );
+        assert!(
+            text.contains("https://other.test/b"),
+            "the matching row rides: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("other"),
+            "the query bakes into the re-rendered input"
+        );
+    }
+
+    #[test]
+    fn should_clear_the_history_on_the_clear_action() {
+        // The clear intercept (D138): the clear form's action token
+        // clears the store and re-renders the empty listing — no fetch
+        // rides the form. The clear branch reads no form data, so the
+        // hand-built facts need no parser-assigned form id (the action
+        // token decides — the D138 shape).
+        let store = memory_store();
+        seed_visit(&store, "https://example.test/a", "example.test", None, 0);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = history_app(store, Some(Navigation::new(mock)));
+        app.submit_history_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(CLEAR_FORM_ACTION.to_owned()),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the listing must land");
+        assert!(visits.is_empty(), "the store cleared");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO VISITS RECORDED"),
+            "the empty state re-renders: {text}"
+        );
+    }
+
+    #[test]
+    fn should_navigate_to_a_history_row_link() {
+        // The row anchor's click (D138 over the D68 wiring): the link
+        // navigates through the navigation surface, the windowed state
+        // rebuilds over the fetched page, the listing marker resets (the
+        // form intercept never rides a document-source page), and the
+        // navigation records the visit (the D137 convergence rides — the
+        // injected store keeps the real profile out).
+        // Geometry (the D39 measure-before-derive discipline — the probe
+        // dump settles it): the first row's anchor run spans the probe
+        // coordinates below.
+        let store = memory_store();
+        seed_visit(&store, "https://example.test/a", "example.test", None, 0);
+        let (mock, captured) = NavMock::new(&[("https://example.test/a", "<b>ABC</b>")]);
+        let mut app = history_app(store, Some(Navigation::new(mock)));
+        app.cursor = Some(PhysicalPosition::new(PROBE_LINK_X, PROBE_LINK_Y));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the row anchor navigated");
+        assert_eq!(requests[0].0, "https://example.test/a");
+        assert!(
+            !app.history_page,
+            "the navigation resets the listing marker"
+        );
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("https://example.test/a"),
+            "the base URL tracks the navigated page"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(
+            document_text(page.document()),
+            "ABC",
+            "the fetched page presents"
+        );
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the listing must land");
+        assert_eq!(visits.len(), 2, "the seed visit + the navigated visit");
+        assert_eq!(visits[0].url, "https://example.test/a", "newest-first");
+        assert_eq!(visits[0].site, "example.test");
+        assert_eq!(visits[0].title, None, "a titleless page records no title");
+        assert!(
+            visits[0].visited_at_ms > visits[1].visited_at_ms,
+            "the navigated visit (host wall time) is newest"
+        );
     }
 }

@@ -6,3 +6,10 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# Our own storage crate (Tier-A rusqlite over SQLite): the visit history's
+# data shape (D136 — features.md C4) the history UI's display layer maps
+# (leg 131, D138). The UI rides [`Visit`] as plain data — no rusqlite type
+# crosses this crate's boundary (the D55 seam discipline).
+rowser-storage = { path = "../rowser-storage" }

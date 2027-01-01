@@ -1,4 +1,11 @@
 //! Browser UI surfaces: tabs, omnibox, panels, context menus, settings.
 //!
-//! Skeleton created during Phase 0 workspace bootstrap; no implementation yet.
-//! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
+//! The history listing's display layer landed with leg 131 (D138 —
+//! features.md C4's listing half): [`history`] maps the D136 visit store's
+//! rows onto the windowed history page's document — the UTC timestamp
+//! formatting, the label fallback, and the escaped listing HTML the
+//! windowed presentation rides. The rest of the crate stays the Phase 0
+//! skeleton — see docs/from-scratch-plan.md §2 (crate table) and
+//! docs/decisions.md (tiers).
+
+pub mod history;

@@ -4,10 +4,11 @@
 //! event loop (default mode) which presents the embedded default start page
 //! (leg 42, docs/decisions.md D50) — or the real content of an HTML file
 //! given as a positional argument (leg 17, D36) — or the document fetched
-//! from a `--url` URL (leg 61, D69) — through the wgpu backend
-//! when a usable GPU exists and falls back to the empty window otherwise
-//! (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run for
-//! headless/CI use, a headless screenshot of the placeholder page
+//! from a `--url` URL (leg 61, D69) — or the internal history listing built
+//! from the D136 visit store (`--history`, leg 131, D138) — through the
+//! wgpu backend when a usable GPU exists and falls back to the empty window
+//! otherwise (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run
+//! for headless/CI use, a headless screenshot of the placeholder page
 //! (`--screenshot <path>`, D24), and a headless real-content render of an
 //! HTML file (`--render <html> <png>`, D35).
 
@@ -50,6 +51,11 @@ enum Mode {
         /// production navigation entry: the document is fetched before the
         /// event loop starts (the D36 fail-fast posture).
         url: Option<Url>,
+        /// Present the internal history listing (leg 131, D138 — features.md
+        /// C4's listing half): the windowed page builds from the D136 visit
+        /// store instead of a document source. Mutually exclusive with the
+        /// positional page and `--url` (one document source per run).
+        history: bool,
         exit_after: Option<Duration>,
         /// Initial scroll offset in px (leg 18, D37), clamped to the page's
         /// scrollable range; 0 = top.
@@ -133,13 +139,16 @@ fn wpt_mode(args: &[String]) -> Option<Mode> {
 
 /// Parse the window-mode arguments: an optional HTML positional (the page
 /// to present), an optional `--url <url>` document source (leg 61, D69 —
-/// mutually exclusive with the positional), an optional `--exit-after <ms>`
-/// bound, and an optional `--scroll <px>` initial offset, in any order.
+/// mutually exclusive with the positional and `--history`), an optional
+/// `--history` internal listing source (leg 131, D138 — mutually exclusive
+/// with the other two), an optional `--exit-after <ms>` bound, and an
+/// optional `--scroll <px>` initial offset, in any order.
 /// Anything else — unknown flags, duplicate options, extra positionals,
 /// empty or non-positive values, an unparseable URL — is a usage error.
 fn window_mode(args: &[String]) -> Option<Mode> {
     let mut html: Option<PathBuf> = None;
     let mut url: Option<Url> = None;
+    let mut history = false;
     let mut exit_after: Option<Duration> = None;
     let mut scroll: Option<f32> = None;
     let mut index = 0;
@@ -164,7 +173,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 index += 2;
             }
             "--url" => {
-                if url.is_some() || html.is_some() {
+                if url.is_some() || html.is_some() || history {
                     return None;
                 }
                 let value = args.get(index + 1)?;
@@ -175,8 +184,15 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 url = Some(Url::parse(value).ok()?);
                 index += 2;
             }
+            "--history" => {
+                if history || html.is_some() || url.is_some() {
+                    return None;
+                }
+                history = true;
+                index += 1;
+            }
             value if !value.is_empty() && !value.starts_with('-') => {
-                if html.is_some() || url.is_some() {
+                if html.is_some() || url.is_some() || history {
                     return None;
                 }
                 html = Some(PathBuf::from(value));
@@ -188,6 +204,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
     Some(Mode::Window {
         html,
         url,
+        history,
         exit_after,
         scroll: scroll.unwrap_or(0.0),
     })
@@ -207,9 +224,10 @@ fn main() -> ExitCode {
         Mode::Window {
             html,
             url,
+            history,
             exit_after,
             scroll,
-        } => match window::run(exit_after, html.as_deref(), url.as_ref(), scroll) {
+        } => match window::run(exit_after, html.as_deref(), url.as_ref(), scroll, history) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("rowser-app: {err}");
@@ -252,8 +270,8 @@ fn main() -> ExitCode {
         Mode::Usage => {
             eprintln!(
                 "usage: rowser-app [--smoke | --version | [<html>] [--url <http-or-https-url>] \
-                 [--exit-after <ms>] [--scroll <px>] | --screenshot <path> | --render <html> <png> \
-                 | --wpt-run <http-or-https-url> [--budget <ms>]]"
+                 [--history] [--exit-after <ms>] [--scroll <px>] | --screenshot <path> \
+                 | --render <html> <png> | --wpt-run <http-or-https-url> [--budget <ms>]]"
             );
             ExitCode::from(2)
         }
@@ -286,6 +304,7 @@ mod tests {
                 url: None,
                 exit_after: None,
                 scroll: 0.0,
+                history: false,
             }
         );
     }
@@ -299,6 +318,7 @@ mod tests {
                 url: None,
                 exit_after: Some(Duration::from_millis(250)),
                 scroll: 0.0,
+                history: false,
             }
         );
     }
@@ -312,6 +332,7 @@ mod tests {
                 url: None,
                 exit_after: None,
                 scroll: 0.0,
+                history: false,
             }
         );
     }
@@ -329,6 +350,7 @@ mod tests {
                 url: None,
                 exit_after: Some(Duration::from_millis(250)),
                 scroll: 0.0,
+                history: false,
             }
         );
     }
@@ -346,6 +368,7 @@ mod tests {
                 url: None,
                 exit_after: Some(Duration::from_millis(250)),
                 scroll: 0.0,
+                history: false,
             }
         );
     }
@@ -417,6 +440,7 @@ mod tests {
                 url: None,
                 exit_after: None,
                 scroll: 250.0,
+                history: false,
             }
         );
     }
@@ -436,6 +460,7 @@ mod tests {
                 url: None,
                 exit_after: Some(Duration::from_millis(500)),
                 scroll: 0.0,
+                history: false,
             }
         );
     }
@@ -499,6 +524,7 @@ mod tests {
                 url: Some(Url::parse("http://example.test/").unwrap()),
                 exit_after: None,
                 scroll: 0.0,
+                history: false,
             }
         );
     }
@@ -566,6 +592,82 @@ mod tests {
                 url: Some(Url::parse("http://example.test/").unwrap()),
                 exit_after: Some(Duration::from_millis(250)),
                 scroll: 100.0,
+                history: false,
+            }
+        );
+    }
+
+    #[test]
+    fn should_accept_history_flag_in_window_mode() {
+        // The history entry (leg 131, D138): `--history` opens the window
+        // on the internal listing built from the D136 visit store — the
+        // third document source, mutually exclusive with the other two.
+        assert_eq!(
+            parse(&["--history".to_string()]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: None,
+                scroll: 0.0,
+                history: true,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_history_together_with_the_other_document_sources() {
+        // One document source per run: the history listing is mutually
+        // exclusive with the positional page and `--url`, in either order.
+        assert_eq!(
+            parse(&["--history".to_string(), "page.html".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["page.html".to_string(), "--history".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--history".to_string(),
+                "--url".to_string(),
+                "http://example.test/".to_string()
+            ]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--url".to_string(),
+                "http://example.test/".to_string(),
+                "--history".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_duplicate_history() {
+        assert_eq!(
+            parse(&["--history".to_string(), "--history".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_history_with_the_other_window_options() {
+        assert_eq!(
+            parse(&[
+                "--exit-after".to_string(),
+                "250".to_string(),
+                "--history".to_string(),
+                "--scroll".to_string(),
+                "100".to_string()
+            ]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: Some(Duration::from_millis(250)),
+                scroll: 100.0,
+                history: true,
             }
         );
     }
