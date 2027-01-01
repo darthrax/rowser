@@ -21,10 +21,13 @@
 //! Report-and-continue (the D26 posture): every failing step reports and
 //! the window survives.
 //!
-//! The fetched-resource mediatype seam has not landed (the D170/D171
-//! recorded refinement): http(s)/file: resources carry no mediatype and
-//! the pipeline fails them closed as `MissingMediaType` until it rides —
-//! the `data:` URL's inline mediatype is the v0 end-to-end proof shape.
+//! The mediatype seam rides (D174): the http(s) band carries the
+//! response's `Content-Type` verbatim and the `file:` band defaults the
+//! mediatype from the path's extension (the D8/D9 media-floor table —
+//! unknown extensions fail closed `None`). The v0 dispatch still opens
+//! the WAV family only, so the `bench/video.html` `test.webm` shape
+//! reaches the dispatch as `video/webm` and fails closed
+//! `UnsupportedMediaType` until the WebM demux leg rides.
 
 use std::fmt;
 

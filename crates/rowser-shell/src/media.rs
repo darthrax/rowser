@@ -18,8 +18,12 @@
 //!   (the D65 resolver) and then fetches like an absolute one.
 //!
 //! The status gate is the 2xx band; every other shape fails closed
-//! (the D56/D57 posture). The fetched resource carries no inline
-//! mediatype — the `Content-Type` seam rides a recorded refinement.
+//! (the D56/D57 posture). The mediatype seam (D174): the http(s) band
+//! rides the response's `Content-Type` verbatim (absent → `None` — the
+//! no-sniffing posture; the pipeline fails closed as `MissingMediaType`);
+//! the `file:` band defaults the mediatype from the path's extension
+//! (the D8/D9 media-floor table below — unknown extensions fail closed
+//! `None`). The inline `data:` band keeps the D169 verbatim shape.
 //!
 //! Tests: the unit tests at the bottom are FS-free + network-free
 //! (AGENTS.md) — the mock connector (the D66/D152 shape) serves canned
@@ -28,7 +32,7 @@
 //! (the D77/D142/D152 persistence-test precedent).
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rowser_media::source::MediaSource;
 use rowser_net::{Client, Method, NetError, Request, Url};
@@ -88,24 +92,55 @@ impl fmt::Display for MediaLoadError {
 impl std::error::Error for MediaLoadError {}
 
 /// A loaded media resource — the bytes the decoder stack consumes, plus
-/// the mediatype when the source carried one inline (the `data:` shape;
-/// fetched resources carry none in v0 — the `Content-Type` seam rides a
-/// recorded refinement).
+/// the mediatype when the source carried one (the `data:` URL's inline
+/// mediatype; the http(s) response's `Content-Type`; the `file:` path's
+/// extension default — [`default_media_type_for_path`]; `None` on the
+/// fail-closed shapes the pipeline gates as `MissingMediaType`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaResource {
     /// The resource bytes (the `data:` payload verbatim; the fetch body
     /// raw; the `file:` read verbatim).
     pub bytes: Vec<u8>,
-    /// The mediatype exactly as written on the `data:` URL, when present.
+    /// The mediatype the resource carries, when the source or its band
+    /// provides one (the D174 seam).
     pub media_type: Option<String>,
+}
+
+/// The file-extension defaulting table (the D8/D9 media-floor formats —
+/// the v0 set): the `file:` band has no protocol header to carry a
+/// mediatype, so the path's extension defaults it. Unknown extensions
+/// fail closed (`None` — the pipeline's `MissingMediaType` gate owns it);
+/// the table extends as the decoder legs land their formats.
+const MEDIA_FILE_TYPES: [(&str, &str); 7] = [
+    ("wav", "audio/wav"),
+    ("flac", "audio/flac"),
+    ("mp3", "audio/mpeg"),
+    ("ogg", "audio/ogg"),
+    ("oga", "audio/ogg"),
+    ("opus", "audio/ogg"),
+    ("webm", "video/webm"),
+];
+
+/// Defaults the `file:` resource's mediatype from the path's extension
+/// (the ASCII case-insensitive table lookup; a missing/non-UTF-8/
+/// unknown extension fails closed as `None`).
+fn default_media_type_for_path(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    MEDIA_FILE_TYPES
+        .iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(extension))
+        .map(|(_, media_type)| *media_type)
 }
 
 /// Loads a media resource from a parsed [`MediaSource`]: the inline
 /// `data:` shape rides its decoded bytes; absolute + relative references
 /// resolve through the D65 URL model (relative against `base`) and fetch
 /// by scheme — `http:`/`https:` over [`Client::fetch`] (a raw GET; the
-/// 2xx band gates; the body rides raw), `file:` reads the filesystem
-/// path (the v0 `localhost` host shape; the path rides as stored).
+/// 2xx band gates; the body rides raw; the `Content-Type` header rides
+/// as the mediatype — absent fails closed `None`), `file:` reads the
+/// filesystem path (the v0 `localhost` host shape; the path rides as
+/// stored; the extension defaults the mediatype — unknown fails closed
+/// `None`).
 /// `now_ms` is the host-driven wall time the fetch rides (the D56/D66
 /// posture). `client` is the fetch client — `None` for the windowless
 /// posture (the file/default entries carry no navigation surface — the
@@ -159,9 +194,14 @@ fn fetch_resolved(
             if !(200..=299).contains(&response.status) {
                 return Err(MediaLoadError::UnexpectedStatus(response.status));
             }
+            // The mediatype seam (D174): the response's `Content-Type`
+            // rides verbatim (the pipeline owns the token normalization —
+            // the parameter strip rides dispatch); absent stays `None`
+            // (the no-sniffing posture — the pipeline fails closed).
+            let media_type = response.header("Content-Type").map(str::to_owned);
             Ok(MediaResource {
                 bytes: response.body,
-                media_type: None,
+                media_type,
             })
         }
         "file" => {
@@ -172,11 +212,12 @@ fn fetch_resolved(
                 return Err(MediaLoadError::InvalidUrl);
             }
             let path = PathBuf::from(url.path.as_str());
+            // The mediatype defaulting (D174): the file: band has no
+            // protocol header — the path's extension defaults the
+            // mediatype (unknown extensions fail closed `None`).
+            let media_type = default_media_type_for_path(&path).map(str::to_owned);
             let bytes = std::fs::read(&path).map_err(MediaLoadError::FileRead)?;
-            Ok(MediaResource {
-                bytes,
-                media_type: None,
-            })
+            Ok(MediaResource { bytes, media_type })
         }
         other => Err(MediaLoadError::UnsupportedScheme(other.to_owned())),
     }
@@ -230,6 +271,16 @@ mod tests {
     /// `Content-Length` head + the body (the D66/D152 mock shape).
     fn response(status: u16, reason: &str, body: &[u8]) -> Vec<u8> {
         let mut out = format!("HTTP/1.1 {status} {reason}\r\n").into_bytes();
+        out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Builds one raw HTTP response carrying a `Content-Type` header
+    /// (the mediatype-seam test shape — the header value rides verbatim).
+    fn response_typed(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status} {reason}\r\n").into_bytes();
+        out.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
         out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
         out.extend_from_slice(body);
         out
@@ -414,6 +465,61 @@ mod tests {
         )
         .expect("https source fetches");
         assert_eq!(resource.bytes, b"SECURE");
+    }
+
+    #[test]
+    fn should_carry_the_response_content_type_as_the_media_type() {
+        let resource = load(
+            "http://example.test/tone.wav",
+            None,
+            &[(
+                "http://example.test/tone.wav",
+                response_typed(200, "OK", "audio/wav; codecs=1", b"TONE"),
+            )],
+        )
+        .expect("http source fetches");
+        assert_eq!(
+            resource.media_type.as_deref(),
+            Some("audio/wav; codecs=1"),
+            "the Content-Type header rides verbatim (the pipeline owns the \
+             token normalization — the parameter strip rides dispatch)"
+        );
+    }
+
+    #[test]
+    fn should_carry_no_media_type_when_the_response_omits_content_type() {
+        let resource = load(
+            "http://example.test/tone.wav",
+            None,
+            &[("http://example.test/tone.wav", response(200, "OK", b"TONE"))],
+        )
+        .expect("http source fetches");
+        assert_eq!(
+            resource.media_type, None,
+            "an absent Content-Type stays None (the no-sniffing posture — \
+             the pipeline fails closed as MissingMediaType)"
+        );
+    }
+
+    #[test]
+    fn should_open_a_fetched_wav_resource_through_the_content_type_seam() {
+        // The http-band wiring pin (the data-url wiring pin's sibling —
+        // the fetched resource's mediatype now reaches the dispatch).
+        let resource = load(
+            "http://example.test/tone.wav",
+            None,
+            &[(
+                "http://example.test/tone.wav",
+                response_typed(200, "OK", "audio/wav", &tiny_wav_bytes()),
+            )],
+        )
+        .expect("http source fetches");
+        let wav = WavDecoder::parse(&resource.bytes).expect("valid wav");
+        let mut element = MediaElement::new(MediaKind::Audio);
+        element.set_src("http://example.test/tone.wav");
+        element.note_metadata(Some(wav.duration()));
+
+        assert_eq!(element.duration(), Some(1.0 / 8_000.0));
     }
 
     #[test]

@@ -76,9 +76,10 @@ use crate::wav::{WavDecoder, WavError};
 /// playback session; the element stays in the loading posture).
 #[derive(Debug)]
 pub enum MediaPipelineError {
-    /// The resource carried no mediatype — the `data:` URL omitted it
-    /// and the fetched resource's `Content-Type` seam has not landed
-    /// (the D170 refinement stands).
+    /// The resource carried no mediatype — the `data:` URL omitted it,
+    /// the http(s) response carried no `Content-Type` (the D174 seam
+    /// rides verbatim; no sniffing), or the `file:` path carried no
+    /// defaultable extension (the D174 table).
     MissingMediaType,
     /// The mediatype names a media family the v0 decoder dispatch does
     /// not open (v0: the WAV family only — the FLAC/MP3/Ogg/Opus
