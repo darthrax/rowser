@@ -1,9 +1,9 @@
 //! The bookmark store (D139 — features.md C5's data layer): one row per
 //! saved bookmark — ULID id (D10), url, the optional title, and the
 //! creation time — over the v3 schema's `bookmarks` table. The
-//! add/list/search/remove surface is the data layer the bookmark UI (the
-//! add affordance + the listing) rides; folders and the bookmarks bar are
-//! optional (C5) and stand as recorded refinements.
+//! add/list/search/remove/clear surface is the data layer the bookmark
+//! UI (the add affordance + the listing) rides; folders and the
+//! bookmarks bar are optional (C5) and stand as recorded refinements.
 //!
 //! The store stays thin (the D77/D136 posture): urls are opaque strings —
 //! normalization and validation belong to the producer layer (the add
@@ -146,6 +146,17 @@ impl Storage {
         self.conn
             .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])
             .map_err(|error| query_error("removing the bookmark", error))?;
+        Ok(())
+    }
+
+    /// Removes every recorded bookmark. The key-value store, the visit
+    /// history, and the download store are untouched (the concerns stay
+    /// isolated — D77 vs D136 vs D139 vs D142; the D138 history-clear +
+    /// the D146 download-clear sibling shape).
+    pub fn clear_bookmarks(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM bookmarks", params![])
+            .map_err(|error| query_error("clearing the bookmarks", error))?;
         Ok(())
     }
 
@@ -395,6 +406,58 @@ mod tests {
         assert!(
             storage.bookmarks(10).expect("the listing lands").is_empty(),
             "the listing stays empty"
+        );
+    }
+
+    #[test]
+    fn should_clear_every_bookmark_when_clear_bookmarks() {
+        let storage = memory();
+        add(&storage, "https://example.test/a", None, 1000);
+        add(&storage, "https://other.test/b", None, 2000);
+        storage.clear_bookmarks().expect("the clear lands");
+        assert!(
+            storage.bookmarks(10).expect("the listing lands").is_empty(),
+            "every bookmark is gone"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_other_tables_unaffected_when_clear_bookmarks() {
+        // The concerns stay isolated (the D138 history-clear / D146
+        // download-clear sibling shape): the KV store + the visit history
+        // + the download store ride untouched by the bookmark clear.
+        let storage = memory();
+        storage
+            .set("https://example.test", "token", "abc")
+            .expect("the KV write lands");
+        storage
+            .record_visit("https://example.test/v", "example.test", None, 500)
+            .expect("the visit records");
+        storage
+            .add_download("https://example.test/d", "d.bin", 700)
+            .expect("the download adds");
+        add(&storage, "https://example.test/b", None, 1000);
+        storage.clear_bookmarks().expect("the clear lands");
+        assert!(
+            storage.bookmarks(10).expect("the listing lands").is_empty(),
+            "every bookmark is gone"
+        );
+        assert_eq!(
+            storage
+                .get("https://example.test", "token")
+                .expect("the read lands"),
+            Some("abc".to_owned()),
+            "the KV store survives the bookmark clear"
+        );
+        assert_eq!(
+            storage.visits(10).expect("the listing lands").len(),
+            1,
+            "the visit history survives the bookmark clear"
+        );
+        assert_eq!(
+            storage.downloads(10).expect("the listing lands").len(),
+            1,
+            "the download store survives the bookmark clear"
         );
     }
 

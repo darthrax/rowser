@@ -4,7 +4,11 @@
 //! ([`Bookmark`]) onto the document the windowed presentation builds —
 //! the row label (the title with the URL fallback) and the escaped
 //! listing HTML (the search form + the bookmark rows with their
-//! per-row delete forms + the empty state).
+//! per-row delete forms + the clear-all form + the empty state). The
+//! consumer wiring rides the D138/D140/D141 sibling shapes: the search
+//! form + the per-row delete form (the id rides the action token — the
+//! D71 hidden-input limit) + the clear-all form (the D138
+//! history-clear / D146 download-clear sibling shape, D147).
 //!
 //! The layer stays pure (the D86/D88/D138 pure-helper precedent): the
 //! store's rows in, strings out — no store handle, no FS/IO, no windowed
@@ -40,6 +44,13 @@ pub const SEARCH_QUERY_FIELD: &str = "q";
 /// visible id field). The app's intercept strips the prefix and removes
 /// the row by id (the D138 clear-form sibling shape).
 pub const DELETE_FORM_ACTION: &str = "rowser-bookmarks:delete";
+
+/// The clear-all form's action token (the D138 history-clear / D146
+/// download-clear sibling shape): the bookmark listing always carries
+/// the clear form (the rows listing and the empty state alike), and the
+/// app's intercept matches it and clears the store (the D147 bookmark
+/// clear-all surface).
+pub const CLEAR_FORM_ACTION: &str = "rowser-bookmarks:clear";
 
 /// One bookmark listing row: the display shape mapped from a D139
 /// [`Bookmark`] (the fields ride as-is — the D139 opaque posture
@@ -111,7 +122,10 @@ pub fn entries_from_bookmarks(bookmarks: &[Bookmark]) -> Vec<BookmarkEntry> {
 ///   title differs), the formatted time, and the per-row delete form
 ///   (the [`DELETE_FORM_ACTION`] token + the row's id — the app's
 ///   intercept removes the row by id) — or the empty-state band when
-///   there are none.
+///   there are none;
+/// - the clear-all form (the [`CLEAR_FORM_ACTION`] token — the D138
+///   history-clear / D146 download-clear sibling shape, riding the rows
+///   listing and the empty state alike).
 ///
 /// The URL, title, and query ride escaped (the `&`/`<`/`>`/`"` character
 /// references — the tokenizer decodes them back at parse time, so the
@@ -134,6 +148,7 @@ pub fn entries_from_bookmarks(bookmarks: &[Bookmark]) -> Vec<BookmarkEntry> {
 /// assert!(html.contains(
 ///     "action=\"rowser-bookmarks:delete:01JR0000000000000000000000\""
 /// ));
+/// assert!(html.contains("action=\"rowser-bookmarks:clear\""));
 /// ```
 #[must_use]
 pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
@@ -191,6 +206,7 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
   .delete {{ margin: 8px 0 0 }}
   .empty {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px }}
   .empty p {{ font-size: 14px; margin: 0 }}
+  .clear {{ margin-top: 16px }}
 </style>
 </head>
 <body>
@@ -203,7 +219,10 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
     <input type="text" name="{SEARCH_QUERY_FIELD}"{query_value}>
     <button type="submit">SEARCH</button>
   </form>
-{rows}</main>
+{rows}  <form class="clear" method="get" action="{CLEAR_FORM_ACTION}">
+    <button type="submit">CLEAR ALL</button>
+  </form>
+</main>
 </body>
 </html>
 "#
@@ -213,8 +232,8 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BookmarkEntry, DELETE_FORM_ACTION, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD,
-        entries_from_bookmarks, listing_html,
+        BookmarkEntry, CLEAR_FORM_ACTION, DELETE_FORM_ACTION, SEARCH_FORM_ACTION,
+        SEARCH_QUERY_FIELD, entries_from_bookmarks, listing_html,
     };
     use rowser_storage::Bookmark;
 
@@ -377,6 +396,35 @@ mod tests {
         assert!(
             html.contains(&format!("action=\"{SEARCH_FORM_ACTION}\"")),
             "the search form: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_the_clear_form() {
+        // The clear-all affordance (the D138 history-clear / D146
+        // download-clear sibling shape): the listing carries the clear
+        // form (the [`CLEAR_FORM_ACTION`] token + the CLEAR ALL submit
+        // button) on both the rows listing and the empty state (the
+        // D141 lesson: the assertion rides the form/button presence).
+        let entries =
+            entries_from_bookmarks(&[bookmark("https://example.test/a", Some("A page"), 0)]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!("action=\"{CLEAR_FORM_ACTION}\"")),
+            "the clear form rides the rows listing: {html}"
+        );
+        assert!(
+            html.contains(">CLEAR ALL</button>"),
+            "the CLEAR ALL submit button rides: {html}"
+        );
+        let html = listing_html(&[], None);
+        assert!(
+            html.contains(&format!("action=\"{CLEAR_FORM_ACTION}\"")),
+            "the clear form rides the empty listing: {html}"
+        );
+        assert!(
+            html.contains(">CLEAR ALL</button>"),
+            "the CLEAR ALL submit button rides the empty listing: {html}"
         );
     }
 

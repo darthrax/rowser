@@ -104,6 +104,7 @@ use rowser_script::{
 use rowser_shell::{NavError, Navigation, NavigationResult};
 use rowser_storage::{Storage, StorageError};
 use rowser_ui::bookmarks::{
+    CLEAR_FORM_ACTION as BOOKMARK_CLEAR_FORM_ACTION,
     DELETE_FORM_ACTION as BOOKMARK_DELETE_FORM_ACTION,
     SEARCH_FORM_ACTION as BOOKMARK_SEARCH_FORM_ACTION,
     SEARCH_QUERY_FIELD as BOOKMARK_SEARCH_QUERY_FIELD,
@@ -264,19 +265,20 @@ struct WindowApp {
     /// Whether the window presents the internal bookmark listing page
     /// (leg 133, D140 — features.md C5's listing half): the page builds
     /// from the D139 bookmark store and the form submissions intercept —
-    /// the search and the per-row delete forms re-render the listing
-    /// instead of navigating (the page is internal: no fetch target).
-    /// `false` for every document-source page; a navigation resets it
-    /// (the listing never outlives the page that built from it).
+    /// the search, the per-row delete, and the clear-all forms
+    /// re-render the listing instead of navigating (the page is
+    /// internal: no fetch target). `false` for every document-source
+    /// page; a navigation resets it (the listing never outlives the
+    /// page that built from it).
     bookmarks_page: bool,
     /// Whether the window presents the internal download shelf page
     /// (leg 137, D144 — features.md C6's consumer wiring): the page
     /// builds from the D142 download store and the form submissions
-    /// intercept — the search and the per-row delete forms re-render the
-    /// listing instead of navigating (the page is internal: no fetch
-    /// target). `false` for every document-source page; a navigation
-    /// resets it (the listing never outlives the page that built from
-    /// it).
+    /// intercept — the search, the per-row delete, and the clear-all
+    /// forms re-render the listing instead of navigating (the page is
+    /// internal: no fetch target). `false` for every document-source
+    /// page; a navigation resets it (the listing never outlives the
+    /// page that built from it).
     downloads_page: bool,
     /// The query the currently presented internal listing was rendered
     /// for (leg 138, D145): the search rides it, and the delete/clear
@@ -1509,16 +1511,17 @@ impl WindowApp {
             self.submit_history_form(facts);
             return;
         }
-        // D140/D141: the internal bookmark page's forms never navigate —
-        // the search/delete intercepts re-render the listing (the same
-        // internal-page posture as the history listing).
+        // D140/D141/D147: the internal bookmark page's forms never
+        // navigate — the search/delete/clear intercepts re-render the
+        // listing (the same internal-page posture as the history
+        // listing).
         if self.bookmarks_page {
             self.submit_bookmarks_form(facts);
             return;
         }
-        // D144: the internal download shelf's forms never navigate —
-        // the search/delete intercepts re-render the listing (the same
-        // internal-page posture as the bookmark listing).
+        // D144/D146: the internal download shelf's forms never navigate —
+        // the search/delete/clear intercepts re-render the listing (the
+        // same internal-page posture as the bookmark listing).
         if self.downloads_page {
             self.submit_downloads_form(facts);
             return;
@@ -1722,22 +1725,22 @@ impl WindowApp {
     }
 
     /// Handles one form submission on the internal bookmark listing page
-    /// (D140/D141): the search action re-renders the listing for the
-    /// submitted query; the per-row delete action (the
-    /// [`BOOKMARK_DELETE_FORM_ACTION`] token + `:` + the bookmark's
-    /// ULID id — the hidden input does not submit, the D71 v0 limit, so
-    /// the id rides the action itself) removes the row by id and
-    /// re-renders (the D138 clear-form sibling shape — fail-open on the
-    /// store call). Both re-renders preserve the presented query
-    /// (D145 — the search context survives the re-render; every
-    /// navigation resets it). The action token decides (the generated
-    /// document's forms carry the `rowser_ui::bookmarks` constants — the
-    /// single source); an unknown or missing token reports and the page
-    /// survives (the D26 posture — the D138 sibling shape). The listing
-    /// carries no clear form (the D139 store has no bookmark clear-all
-    /// surface).
-    /// The query value rides the laid-out form data (the seed value or
-    /// the live edit — the D71 collection shape).
+    /// (D140/D141 — the D146 download-clear sibling shape): the search
+    /// action re-renders the listing for the submitted query; the
+    /// per-row delete action (the [`BOOKMARK_DELETE_FORM_ACTION`] token +
+    /// `:` + the bookmark's ULID id — the hidden input does not submit,
+    /// the D71 v0 limit, so the id rides the action itself) removes the
+    /// row by id and re-renders; the clear action (the
+    /// [`BOOKMARK_CLEAR_FORM_ACTION`] token) clears the store and
+    /// re-renders (the D138 clear-form fail-open posture on both store
+    /// calls). Every re-render preserves the presented query (D145 —
+    /// the search context survives the re-render; every navigation
+    /// resets it). The action token decides (the generated document's
+    /// forms carry the `rowser_ui::bookmarks` constants — the single
+    /// source); an unknown or missing token reports and the page
+    /// survives (the D26 posture — the D138/D140 sibling shape). The
+    /// query value rides the laid-out form data (the seed value or the
+    /// live edit — the D71 collection shape).
     fn submit_bookmarks_form(&mut self, facts: &rowser_layout::FormFacts) {
         match facts.action.as_deref() {
             Some(BOOKMARK_SEARCH_FORM_ACTION) => {
@@ -1758,6 +1761,28 @@ impl WindowApp {
                 // it).
                 self.presented_query = query.clone();
                 self.present_bookmarks_listing(query.as_deref());
+            }
+            Some(BOOKMARK_CLEAR_FORM_ACTION) => {
+                match self.storage.as_ref() {
+                    Some(store) => {
+                        if let Err(err) = store.clear_bookmarks() {
+                            eprintln!(
+                                "rowser-app: clearing the bookmarks failed ({err}); \
+                                 the listing re-renders from the store's state"
+                            );
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "rowser-app: the bookmark listing carries no store (the \
+                             open already reported); the listing re-renders"
+                        );
+                    }
+                }
+                // D145: the clear re-render preserves the presented
+                // query (the search context survives the clear).
+                let presented = self.presented_query.clone();
+                self.present_bookmarks_listing(presented.as_deref());
             }
             Some(action) => {
                 if let Some(id) = action
@@ -9601,9 +9626,11 @@ mod tests {
 
     #[test]
     fn should_present_the_empty_state_when_no_bookmarks_are_saved() {
-        // The empty state (D140): the empty band rides with the search
-        // form still reachable (the D138 shape — the listing carries no
-        // clear form: the D139 store has no bookmark clear-all surface).
+        // The empty state (D140 + the D147 clear form): the empty band
+        // rides with the search form still reachable (the D138 shape —
+        // the search stays reachable on an empty bookmark listing) and
+        // the clear-all form rides the empty state alike (the D146
+        // download-clear sibling shape — the form rides both states).
         let app = bookmarks_app(memory_store(), None);
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
@@ -9613,8 +9640,8 @@ mod tests {
         );
         assert!(text.contains("SEARCH"), "the search form rides: {text}");
         assert!(
-            !text.contains("CLEAR"),
-            "the listing carries no clear form: {text}"
+            text.contains("CLEAR ALL"),
+            "the clear-all form rides the empty listing: {text}"
         );
     }
 
@@ -9911,6 +9938,89 @@ mod tests {
             input.attribute("value"),
             Some("test"),
             "the query survives the delete re-render"
+        );
+    }
+
+    #[test]
+    fn should_clear_the_bookmarks_on_the_clear_action() {
+        // The clear intercept (D147 — the D138 history-clear / D146
+        // download-clear sibling shape): the clear form's action token
+        // clears the store and re-renders the empty listing — the
+        // hand-built facts need no parser-assigned form id (the action
+        // token decides, the D138 shape).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        seed_bookmark(&store, "https://other.test/b", None, 1000);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        app.submit_bookmarks_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(BOOKMARK_CLEAR_FORM_ACTION.to_owned()),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert!(bookmarks.is_empty(), "the store cleared");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO BOOKMARKS SAVED"),
+            "the empty state re-renders: {text}"
+        );
+    }
+
+    #[test]
+    fn should_preserve_the_query_across_the_bookmark_clear() {
+        // The query preservation (D145 over the D147 clear arm): the
+        // clear re-render carries the presented query — the search
+        // context survives the clear (the empty state + the query
+        // baked into the search input).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        seed_bookmark(&store, "https://other.test/b", None, 1000);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        // The typed search — both rows match "test".
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        // The clear action (the hand-built facts — the D147 shape).
+        app.submit_bookmarks_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(BOOKMARK_CLEAR_FORM_ACTION.to_owned()),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert!(bookmarks.is_empty(), "the store cleared");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO BOOKMARKS SAVED"),
+            "the empty state re-renders: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("test"),
+            "the query survives the clear re-render"
         );
     }
 
