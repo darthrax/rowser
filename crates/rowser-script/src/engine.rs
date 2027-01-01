@@ -265,6 +265,47 @@ impl JsEngine {
         Ok(true)
     }
 
+    /// Dispatches the page's `load` event at the realm's global object
+    /// (the D134 G7 gap — the D131 measured gap map): the app's
+    /// page-load step calls this after the script pass, the shape
+    /// `testharness.js`'s `on_event(window, 'load', ...)` waits for.
+    ///
+    /// The event carries the probe-measured browser flags: type `load`,
+    /// `bubbles`/`cancelable`/`composed` all false. The dispatch is
+    /// host-originated (the app's page-load path — no JS frame is on the
+    /// stack), so the jobs drain between listeners (the D115 host shape —
+    /// the [`dispatch_click`](JsEngine::dispatch_click) precedent).
+    ///
+    /// The window's load listeners fire at-target in registration order
+    /// (capture and non-capture alike). The target reads the window —
+    /// the browser's window-load target reads the document (the
+    /// probe-measured divergence, recorded).
+    ///
+    /// Fail-closed on realm failure via the [`ScriptError`] taxonomy: a
+    /// throwing listener is [`ScriptError::Runtime`], a malformed realm
+    /// state is [`ScriptError::Engine`]. The caller reports and continues
+    /// (the D26 posture — the page survives a throwing load listener).
+    pub fn dispatch_page_load(&mut self) -> Result<(), ScriptError> {
+        let event = events::make_event(
+            &mut self.context,
+            "load".to_owned(),
+            false,
+            false,
+            false,
+            None,
+        )
+        .map_err(|error| classify(&error))?;
+        let target = self.context.global_object();
+        events::dispatch_event_object(
+            &mut self.context,
+            &target,
+            &event,
+            events::DispatchDrain::PerListener,
+        )
+        .map_err(|error| classify(&error))?;
+        Ok(())
+    }
+
     /// The canonical signature of the realm's current body content (D83):
     /// the equality key the windowed tick's sync step compares against the
     /// baseline the presented layout represents. An unchanged realm keeps
@@ -829,5 +870,150 @@ mod tests {
             ScriptValue::Number(1.0),
             "the body's listener fired on the way to the window"
         );
+    }
+
+    #[test]
+    fn should_fire_load_listeners_on_the_global_object_when_the_page_load_dispatches() {
+        // D134 (G7): the app's page-load step dispatches `load` at the
+        // realm's global object (the window) — the shape testharness.js's
+        // `on_event(window, 'load', ...)` waits for. The event carries the
+        // probe-measured browser flags (bubbles/cancelable/composed all
+        // false); the target reads the window (the browser's window-load
+        // target reads the document — the recorded divergence).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.addEventListener('load', function (e) { \
+                 window.__type = e.type; \
+                 window.__bubbles = e.bubbles; \
+                 window.__cancelable = e.cancelable; \
+                 window.__composed = e.composed; \
+                 window.__target_is_window = e.target === window; \
+                 window.__current_is_window = e.currentTarget === window; \
+                 window.__phase = e.eventPhase; });",
+            )
+            .expect("the registration evaluates");
+        engine
+            .dispatch_page_load()
+            .expect("the load dispatch resolves");
+        assert_eq!(
+            engine.evaluate("window.__type").expect("valid source"),
+            ScriptValue::String("load".to_owned())
+        );
+        assert_eq!(
+            engine.evaluate("window.__bubbles").expect("valid source"),
+            ScriptValue::Boolean(false),
+            "the browser's load event does not bubble (probe-measured)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__cancelable")
+                .expect("valid source"),
+            ScriptValue::Boolean(false),
+            "the browser's load event is not cancelable (probe-measured)"
+        );
+        assert_eq!(
+            engine.evaluate("window.__composed").expect("valid source"),
+            ScriptValue::Boolean(false),
+            "the browser's load event is not composed (probe-measured)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__target_is_window")
+                .expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the dispatch targets the window (the realm's shape — the browser reads the document)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.__current_is_window")
+                .expect("valid source"),
+            ScriptValue::Boolean(true),
+            "the window is the firing node"
+        );
+        assert_eq!(
+            engine.evaluate("window.__phase").expect("valid source"),
+            ScriptValue::Number(2.0),
+            "the window listeners fire at-target"
+        );
+    }
+
+    #[test]
+    fn should_fire_load_listeners_in_registration_order_when_both_kinds_register() {
+        // The at-target phase fires capture and non-capture registrations
+        // in registration order (the D61 at-target shape — the window's
+        // load listeners share the target with the event).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.__order = ''; \
+                 window.addEventListener('load', function () { window.__order += 'a'; }, false); \
+                 window.addEventListener('load', function () { window.__order += 'b'; }, true);",
+            )
+            .expect("the registrations evaluate");
+        engine
+            .dispatch_page_load()
+            .expect("the load dispatch resolves");
+        assert_eq!(
+            engine.evaluate("window.__order").expect("valid source"),
+            ScriptValue::String("ab".to_owned()),
+            "the at-target order is the registration order"
+        );
+    }
+
+    #[test]
+    fn should_drain_load_listener_jobs_between_listeners_when_a_listener_enqueues_a_job() {
+        // The host-originated drain (the D115 host shape — the
+        // dispatch_click precedent): the load dispatch empties the JS
+        // stack at every listener return, so a job the first listener
+        // enqueues has run by the time the second listener reads it.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.addEventListener('load', function () { \
+                 Promise.resolve().then(function () { window.__mid = 1; }); }); \
+                 window.addEventListener('load', function () { \
+                 window.__saw_mid = window.__mid; });",
+            )
+            .expect("the registrations evaluate");
+        engine
+            .dispatch_page_load()
+            .expect("the load dispatch resolves");
+        assert_eq!(
+            engine.evaluate("window.__saw_mid").expect("valid source"),
+            ScriptValue::Number(1.0),
+            "the first listener's job drained before the second listener ran"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_load_without_listeners_as_a_no_op() {
+        // A page without load listeners dispatches the event and nothing
+        // consumes it (the dispatch_click no-listener shape).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .dispatch_page_load()
+            .expect("the listener-less dispatch resolves");
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_load_listener_throws() {
+        // The app reports and continues (the D26 posture — the page
+        // survives a throwing load listener); the seam fails closed with
+        // the taxonomy (the dispatch_click throwing-listener shape).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine
+            .evaluate(
+                "window.addEventListener('load', function () { throw new TypeError('boom'); });",
+            )
+            .expect("the registration evaluates");
+        let error = engine
+            .dispatch_page_load()
+            .expect_err("the throwing listener fails the dispatch");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(!message(&error).is_empty(), "the error carries a message");
     }
 }

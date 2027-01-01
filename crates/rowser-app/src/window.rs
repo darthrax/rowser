@@ -2023,11 +2023,12 @@ impl WindowApp {
                 return;
             }
         };
-        // D73 + D133 (G1): the page-load script step over the fetched
-        // document — the new page's classic scripts execute (the external
-        // src slots fetch through the navigation surface, resolved against
-        // the final URL); failures report and the page survives
-        // (report-and-continue).
+        // D73 + D133 (G1) + D134 (G7): the page-load script step over
+        // the fetched document — the new page's classic scripts execute
+        // (the external src slots fetch through the navigation surface,
+        // resolved against the final URL); failures report and the page
+        // survives (report-and-continue); the step closes with the
+        // page's `load` dispatch.
         execute_page_scripts(
             &mut script,
             page.document(),
@@ -2308,17 +2309,21 @@ fn resolve_url_page(
     })
 }
 
-/// The page-load script step (D73; the D133 G1 external-script fetch):
-/// the presented page's classic scripts execute in document order over
-/// the hydrated realm — the D72 RAWTEXT inline bodies + the fetched
-/// external bodies. The fetch step resolves each `src` slot against the
-/// page URL and fills its body (a failed fetch leaves the slot bodyless
-/// — the pass skips it). Report-and-continue (the browser posture):
-/// each failure reports with its 1-based position and the page survives;
-/// the realm-level failures stay fail-closed at the hydrate step (D36).
+/// The page-load script step (D73; the D133 G1 external-script fetch;
+/// the D134 G7 load dispatch): the presented page's classic scripts
+/// execute in document order over the hydrated realm — the D72 RAWTEXT
+/// inline bodies + the fetched external bodies. The fetch step resolves
+/// each `src` slot against the page URL and fills its body (a failed
+/// fetch leaves the slot bodyless — the pass skips it).
+/// Report-and-continue (the browser posture): each failure reports with
+/// its 1-based position and the page survives; the realm-level failures
+/// stay fail-closed at the hydrate step (D36).
 /// The pass ends with its microtask checkpoint (leg 66, D74 — the
 /// D73-recorded drain policy, decided here): promise jobs the scripts
-/// scheduled run before the loop's first tick.
+/// scheduled run before the loop's first tick. The step closes with the
+/// page's `load` dispatch (the D134 G7 gap — the shape testharness.js
+/// waits for): a throwing load listener reports and the page survives
+/// (the same posture).
 fn execute_page_scripts(
     script: &mut JsEngine,
     document: &rowser_dom::Document,
@@ -2337,6 +2342,13 @@ fn execute_page_scripts(
     }
     if let Err(err) = script.run_jobs() {
         eprintln!("rowser-app: the page-load job checkpoint failed at {origin} ({err})");
+    }
+    // D134 (G7): the page-load `load` dispatch at the window — the
+    // scripts are done and the page's resources are loaded (the
+    // page-load model's approximation of the browser's load timing);
+    // report-and-continue — a throwing listener never kills the page.
+    if let Err(err) = script.dispatch_page_load() {
+        eprintln!("rowser-app: the page-load load dispatch failed at {origin} ({err})");
     }
 }
 
@@ -2814,9 +2826,10 @@ fn build_script_surface(
     // follow diverge from it, and the first tick's sync re-lays-out the
     // page from the realm snapshot.
     let realm_signature = script.realm_signature().map_err(WindowError::Script)?;
-    // D73 + D133 (G1): the page-load script pass — the external src slots
-    // fetch through the navigation surface, resolved against the document
-    // URL (the realm binding's url).
+    // D73 + D133 (G1) + D134 (G7): the page-load script pass — the
+    // external src slots fetch through the navigation surface, resolved
+    // against the document URL (the realm binding's url); the pass
+    // closes with the page's `load` dispatch.
     execute_page_scripts(
         &mut script,
         document,
@@ -3478,6 +3491,71 @@ mod tests {
             realm_flag(&mut app, "__from_b"),
             rowser_script::ScriptValue::Number(1.0),
             "the navigated page's external script ran"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_load_when_the_url_entry_page_loads() {
+        // D134 (G7): the URL-entry page-load step dispatches `load` at
+        // the window after the script pass — the page's load listener
+        // fires before any tick (the testharness.js `on_event(window,
+        // 'load', ...)` shape).
+        let mut app = app_over(
+            "<script>window.addEventListener('load', function () { \
+             window.__loaded = 1; });</script>",
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__loaded"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the load listener fired at page load"
+        );
+    }
+
+    #[test]
+    fn should_dispatch_load_when_a_click_navigation_presents_the_page() {
+        // D134 (G7) — the `apply_navigated_result` call site: page B
+        // carries a load listener; the click navigation presents it and
+        // the dispatch fires.
+        let (mock, _captured) = NavMock::new(&[(
+            "http://nav.test/b.html",
+            "<script>window.addEventListener('load', function () { \
+             window.__loaded_b = 1; });</script>",
+        )]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            realm_flag(&mut app, "__loaded_b"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the navigated page's load listener fired"
+        );
+    }
+
+    #[test]
+    fn should_fire_a_timer_scheduled_by_a_load_listener_on_the_next_tick() {
+        // D134 (G7) — the testharness.js sequence: the load listener
+        // schedules `setTimeout(..., 0)`; the timer fires at the next
+        // tick's timer pass (the harness's `all_loaded` step rides it).
+        let mut app = app_over(
+            "<script>window.addEventListener('load', function () { \
+             setTimeout(function () { window.__tick_done = 1; }, 0); });</script>",
+        );
+        let typeof_done = app
+            .script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate("typeof window.__tick_done")
+            .expect("valid source");
+        assert_eq!(
+            typeof_done,
+            rowser_script::ScriptValue::String("undefined".to_owned()),
+            "the load listener's timer has not fired before any tick"
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            realm_flag(&mut app, "__tick_done"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the due timer fired through the windowed tick"
         );
     }
 
