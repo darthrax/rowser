@@ -101,6 +101,34 @@ pub(crate) fn get_elements_by_class_name_shim(
     Ok(JsValue::from(array))
 }
 
+/// The `document.getElementsByTagName(name)` / `element.getElementsByTagName(
+/// name)` method (the D131 G5 gap): every element under the root whose tag
+/// matches `name`, in document order, as a static array (empty on a miss —
+/// the browser shape; a live `HTMLCollection` is a recorded refinement).
+/// `*` matches every element. The tag comparison is ASCII case-insensitive
+/// (the state carries the uppercased name — the D62 tag-match posture).
+///
+/// The document root seeds from the document's kids (html), so the walk
+/// reaches the **whole** tree (html, head, body, and every descendant) —
+/// the head lookups the testharness rides (meta/title/head) are found
+/// (the D107 hydration head mirror puts them under head). An element root
+/// seeds from its children — descendants only, the root itself never
+/// matches (the D62 query posture).
+pub(crate) fn get_elements_by_tag_name_shim(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let name = require_string(args.get_or_undefined(0), "getElementsByTagName")?;
+    let root = query_root(this, "getElementsByTagName", context)?;
+    let matches = collect_tag_matches(&root, &name, context)?;
+    let array = JsArray::new(context)?;
+    for element in matches {
+        array.push(JsValue::from(element), context)?;
+    }
+    Ok(JsValue::from(array))
+}
+
 /// The `element.matches(selector)` method: whether the element itself
 /// matches the selector list (self-inclusive; combinators reach its
 /// ancestors — the probe-measured browser shape). Invalid selectors drop
@@ -170,6 +198,53 @@ fn collect_class_matches(
         push_children_in_reverse(&kids, &mut stack, context)?;
     }
     Ok(out)
+}
+
+/// The tag-name collection walk: the [`collect_class_matches`] shape with
+/// an ASCII case-insensitive tag predicate. Both roots seed from their
+/// `kids` list — the document's kids carry the root element (html — the
+/// D107 tree), so the walk reaches the whole document; an element's kids
+/// are its children, so the walk stays within its descendants (the root
+/// itself is never a match).
+fn collect_tag_matches(
+    root: &JsObject,
+    name: &str,
+    context: &mut Context,
+) -> JsResult<Vec<JsObject>> {
+    let state = node_state(root, context)?;
+    let kids = state_kids(&state, context)?;
+    let mut stack = Vec::new();
+    push_children_in_reverse(&kids, &mut stack, context)?;
+    let mut out = Vec::new();
+    let mut steps = 0u64;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            return Err(type_error("the DOM tree walk hit its step cap"));
+        }
+        let state = node_state(&node, context)?;
+        if state_kind(&state, context)? != KIND_ELEMENT {
+            continue;
+        }
+        if tag_name_matches(&state, name, context)? {
+            out.push(node);
+        }
+        let kids = state_kids(&state, context)?;
+        push_children_in_reverse(&kids, &mut stack, context)?;
+    }
+    Ok(out)
+}
+
+/// Whether the element's tag matches `name`: `*` matches every element,
+/// otherwise an ASCII case-insensitive equality (the state carries the
+/// uppercased name — the D62 tag-match posture). Fail-closed on a
+/// malformed tag (the tampered-state class — the `state_tag` reader).
+fn tag_name_matches(state: &JsObject, name: &str, context: &mut Context) -> JsResult<bool> {
+    if name == "*" {
+        return Ok(true);
+    }
+    let tag = state_tag(state, context)?;
+    Ok(name.eq_ignore_ascii_case(&tag))
 }
 
 /// Whether the element's `class` attribute contains every token (exact
@@ -851,6 +926,156 @@ mod tests {
                 .expect("valid source evaluates"),
             ScriptValue::String("undefined".to_owned()),
             "the class query is not a text-node surface"
+        );
+    }
+
+    #[test]
+    fn should_find_elements_by_tag_name_in_document_order() {
+        let mut engine = engine_with_tree();
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByTagName('p').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(2.0),
+            "both p elements match"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.getElementsByTagName('p')[0] === first && \
+                     document.getElementsByTagName('p')[1] === second"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the matches land in document order and keep realm identity"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByTagName('div')[0] === outer")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "the div matches by tag name"
+        );
+    }
+
+    #[test]
+    fn should_find_the_tag_name_case_insensitively() {
+        let mut engine = engine_with_tree();
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByTagName('P').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(2.0),
+            "the tag comparison is ASCII case-insensitive (the state carries the uppercased name)"
+        );
+    }
+
+    #[test]
+    fn should_return_an_empty_array_when_the_tag_name_is_a_miss() {
+        let mut engine = engine_with_tree();
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByTagName('span').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(0.0),
+            "a miss is an empty array"
+        );
+    }
+
+    #[test]
+    fn should_match_every_element_when_the_tag_name_is_a_wildcard() {
+        let mut engine = engine_with_tree();
+        // The document walk reaches the whole tree: html > (head, body),
+        // body > (outer, second), outer > first — six elements.
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByTagName('*').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(6.0),
+            "the wildcard matches every element under the document (html + head + body + the fixture's three)"
+        );
+    }
+
+    #[test]
+    fn should_reach_the_head_elements_when_the_tag_name_searches_the_document() {
+        // The document walk seeds from the document's kids (html), so head
+        // content (mirrored by the D107 hydration head mirror) is reached —
+        // the testharness meta/title/head lookups ride it (the D131 G5 gap).
+        let document = rowser_dom::parse(
+            "<head><meta name=\"timeout\" content=\"long\"><title>t</title></head>\
+             <body><p>x</p></body>",
+        );
+        let mut engine = JsEngine::new().expect("the engine builds");
+        engine.hydrate(&document).expect("the document hydrates");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "document.getElementsByTagName('meta').length + ',' + \
+                     document.getElementsByTagName('meta')[0].getAttribute('name') + ',' + \
+                     document.getElementsByTagName('head').length + ',' + \
+                     document.getElementsByTagName('title')[0].textContent"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("1,timeout,1,t".to_owned()),
+            "the head's meta/head/title are reached by the document-wide tag search"
+        );
+    }
+
+    #[test]
+    fn should_scope_the_tag_name_search_to_the_subtree_when_called_on_an_element() {
+        let mut engine = engine_with_tree();
+        assert_eq!(
+            engine
+                .evaluate("outer.getElementsByTagName('p').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(1.0),
+            "the element search sees its subtree's p, not the body's second p"
+        );
+        assert_eq!(
+            engine
+                .evaluate("outer.getElementsByTagName('div').length")
+                .expect("valid source evaluates"),
+            ScriptValue::Number(0.0),
+            "the root element itself is not a match (descendants only)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_tag_name_argument_is_not_a_string() {
+        let mut engine = engine_with_tree();
+        let error = engine
+            .evaluate("document.getElementsByTagName(42)")
+            .expect_err("a non-string tag name fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("getElementsByTagName expects a string"),
+            "the failure names the binding, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_get_elements_by_tag_name_is_called_without_a_node_root() {
+        let mut engine = engine_with_tree();
+        let error = engine
+            .evaluate("var query = document.getElementsByTagName; query.call({}, 'p')")
+            .expect_err("a stateless this fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("getElementsByTagName requires a document or an element"),
+            "the root validation carries the message, got {error:?}"
+        );
+        assert_eq!(
+            engine
+                .evaluate("typeof document.createTextNode('x').getElementsByTagName")
+                .expect("valid source evaluates"),
+            ScriptValue::String("undefined".to_owned()),
+            "the tag query is not a text-node surface"
         );
     }
 

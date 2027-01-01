@@ -141,6 +141,46 @@ pub(crate) fn install(context: &mut Context) -> Result<(), ScriptError> {
         .set(JsString::from("window"), global.clone(), true, context)
         .map(|_| ())
         .map_err(engine_error)?;
+    // `self` aliases the global object too — the browser's
+    // `self === window === globalThis` identity (the D131 G2 gap:
+    // testharness.js reads `self`).
+    global
+        .set(JsString::from("self"), global.clone(), true, context)
+        .map(|_| ())
+        .map_err(engine_error)?;
+    // The top-level window-hierarchy globals (the D131 G3 gap: the
+    // testharness `_forEach_windows` walks `w.parent` and reads
+    // `window.opener`). A single top-level window is its own parent and
+    // top, has no opener, and carries no frames — the shapes the harness
+    // window walk reads on a frameless page. A distinct Window wrapper
+    // (frame trees, cross-window identity) stays the recorded D58
+    // companion; these are the top-level reads the harness needs.
+    global
+        .set(JsString::from("parent"), global.clone(), true, context)
+        .map(|_| ())
+        .map_err(engine_error)?;
+    global
+        .set(JsString::from("top"), global.clone(), true, context)
+        .map(|_| ())
+        .map_err(engine_error)?;
+    global
+        .set(JsString::from("opener"), JsValue::null(), true, context)
+        .map(|_| ())
+        .map_err(engine_error)?;
+    let frames = JsArray::new(context).map_err(engine_error)?;
+    global
+        .set(
+            JsString::from("frames"),
+            JsObject::from(frames),
+            true,
+            context,
+        )
+        .map(|_| ())
+        .map_err(engine_error)?;
+    global
+        .set(JsString::from("length"), 0u32, true, context)
+        .map(|_| ())
+        .map_err(engine_error)?;
     Ok(())
 }
 
@@ -449,6 +489,11 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         "getElementsByClassName",
         crate::query::get_elements_by_class_name_shim,
     );
+    let get_elements_by_tag_name = native_function(
+        context,
+        "getElementsByTagName",
+        crate::query::get_elements_by_tag_name_shim,
+    );
     let matches = native_function(context, "matches", crate::query::matches_shim);
     let closest = native_function(context, "closest", crate::query::closest_shim);
     let class_list_get = native_function(context, "classList", class_list_get_shim);
@@ -567,6 +612,11 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
         .property(
             JsString::from("getElementsByClassName"),
             get_elements_by_class_name,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("getElementsByTagName"),
+            get_elements_by_tag_name,
             Attribute::all(),
         )
         .property(JsString::from("matches"), matches, Attribute::all())
@@ -880,6 +930,7 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         )
         .build();
     let create_element = native_function(context, "createElement", create_element_shim);
+    let create_element_ns = native_function(context, "createElementNS", create_element_ns_shim);
     let create_text_node = native_function(context, "createTextNode", create_text_node_shim);
     let create_attribute = native_function(context, "createAttribute", create_attribute_shim);
     let get_element_by_id = native_function(context, "getElementById", get_element_by_id_shim);
@@ -894,6 +945,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         context,
         "getElementsByClassName",
         crate::query::get_elements_by_class_name_shim,
+    );
+    let get_elements_by_tag_name = native_function(
+        context,
+        "getElementsByTagName",
+        crate::query::get_elements_by_tag_name_shim,
     );
     let add_event_listener =
         native_function(context, "addEventListener", events::add_event_listener_shim);
@@ -912,6 +968,7 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
     let head_get = native_function(context, "head", document_head_get_shim);
     let title_get = native_function(context, "title", document_title_get_shim);
     let title_set = native_function(context, "title", document_title_set_shim);
+    let ready_state_get = native_function(context, "readyState", ready_state_get_shim);
     let node_value_get = native_function(context, "nodeValue", node_value_get_shim);
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -920,6 +977,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from("createElement"),
             create_element,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("createElementNS"),
+            create_element_ns,
             Attribute::all(),
         )
         .property(
@@ -950,6 +1012,11 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
         .property(
             JsString::from("getElementsByClassName"),
             get_elements_by_class_name,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from("getElementsByTagName"),
+            get_elements_by_tag_name,
             Attribute::all(),
         )
         .property(
@@ -996,6 +1063,12 @@ fn build_document(context: &mut Context) -> JsResult<JsObject> {
             JsString::from("title"),
             Some(title_get),
             Some(title_set),
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("readyState"),
+            Some(ready_state_get),
+            None,
             Attribute::all(),
         )
         .accessor(
@@ -1718,6 +1791,48 @@ fn create_element_shim(
         return Err(type_error("createElement expects a non-empty tag name"));
     }
     Ok(JsValue::from(build_element(context, tag)?))
+}
+
+/// The `document.createElementNS(namespace, qualifiedName)` method (the
+/// D131 G4 gap — testharness.js builds its output nodes with it). The
+/// namespace must be a string and the qualified name a non-empty string
+/// (the `createElement` gate shape); the element is built from the
+/// qualified name's **local part** — the segment after the last `:` (the
+/// whole name when unqualified). The v0 surface accepts and ignores the
+/// namespace: the realm keeps no namespace state, and the output pipeline
+/// (textContent/appendChild) renders the node regardless (the namespace
+/// modeling — `namespaceURI`/`localName` reads — is a recorded
+/// refinement).
+fn create_element_ns_shim(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let _namespace = require_string(args.get_or_undefined(0), "createElementNS")?;
+    let qualified = require_string(args.get_or_undefined(1), "createElementNS")?;
+    if qualified.is_empty() {
+        return Err(type_error(
+            "createElementNS expects a non-empty qualified name",
+        ));
+    }
+    let local = qualified.rsplit(':').next().unwrap_or(qualified.as_str());
+    Ok(JsValue::from(build_element(context, local.to_owned())?))
+}
+
+/// The `document.readyState` getter (the D131 G6 gap — testharness.js
+/// reads it to decide whether the output pass waits for the load event).
+/// The realm hydrates the whole document before the page-load script
+/// pass, so the document reports `complete` — there is no
+/// loading/interactive transition and no load event in the realm (the
+/// load event itself is the D131 G7 gap, a recorded refinement). The
+/// accessor is getter-only (the D93 accessor semantics: a sloppy-mode
+/// assignment is ignored, a strict-mode one a `TypeError`).
+fn ready_state_get_shim(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _context: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(JsString::from("complete")))
 }
 
 /// The `document.createTextNode(text)` method: builds one text node. The
@@ -2756,6 +2871,137 @@ mod tests {
                 .expect("valid source evaluates"),
             ScriptValue::Boolean(true),
             "window aliases the realm's global object"
+        );
+    }
+
+    #[test]
+    fn should_alias_self_to_the_global_object_when_installed() {
+        // The D131 G2 gap: testharness.js:5208 reads `self` — the browser's
+        // `self === window === globalThis` identity.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("self === window && self === globalThis")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "self aliases the realm's global object (the D131 G2 gap)"
+        );
+    }
+
+    #[test]
+    fn should_expose_the_top_level_window_hierarchy_globals_when_installed() {
+        // The D131 G3 gap: testharness.js `_forEach_windows` walks
+        // `w.parent` and reads `window.opener` — a top-level window is its
+        // own parent and top, with no opener and no frames.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("window.parent === window && window.top === window")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "a top-level window is its own parent and top (the D131 G3 gap)"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.opener === null")
+                .expect("valid source evaluates"),
+            ScriptValue::Boolean(true),
+            "a top-level window has no opener"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.frames.length + ',' + window.length")
+                .expect("valid source evaluates"),
+            ScriptValue::String("0,0".to_owned()),
+            "a top-level window has no frames"
+        );
+    }
+
+    #[test]
+    fn should_expose_the_document_ready_state_as_complete() {
+        // The D131 G6 gap: testharness.js reads `document.readyState` to
+        // decide whether the output pass waits for the load event. The
+        // realm hydrates the whole document before the script pass, so the
+        // document reports complete (the loading/interactive transitions
+        // are a recorded refinement; the load event itself is the D131 G7
+        // gap).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate("document.readyState")
+                .expect("valid source evaluates"),
+            ScriptValue::String("complete".to_owned()),
+            "the document reports its ready state"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.readyState = 'loading'; document.readyState")
+                .expect("valid source evaluates"),
+            ScriptValue::String("complete".to_owned()),
+            "the accessor is getter-only (the D93 accessor semantics — a sloppy-mode assignment is ignored)"
+        );
+    }
+
+    #[test]
+    fn should_create_an_element_when_create_element_ns_is_called() {
+        // The D131 G4 gap: testharness.js builds its output nodes with
+        // `createElementNS`. The v0 surface creates the element by its
+        // local name (the namespace is accepted and recorded, not modeled —
+        // the realm keeps no namespace state).
+        let mut engine = JsEngine::new().expect("the engine builds");
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var el = document.createElementNS('http://www.w3.org/1999/xhtml', 'div'); \
+                     el.tagName + ',' + el.nodeType"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("DIV,1".to_owned()),
+            "the created element carries the qualified name's local part as its tag"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var p = document.createElementNS('http://www.w3.org/1999/xhtml', 'p'); \
+                     p.textContent = 'x'; document.body.appendChild(p); \
+                     document.body.lastChild.textContent"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("x".to_owned()),
+            "the created element joins the tree like a createElement element"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var r = document.createElementNS('http://www.w3.org/2000/svg', 'svg:rect'); \
+                     r.tagName"
+                )
+                .expect("valid source evaluates"),
+            ScriptValue::String("RECT".to_owned()),
+            "a prefixed qualified name contributes its local part (after the colon)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_create_element_ns_receives_bad_arguments() {
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let error = engine
+            .evaluate("document.createElementNS(42, 'div')")
+            .expect_err("a non-string namespace fails closed");
+        assert!(
+            matches!(error, ScriptError::Runtime(_)),
+            "expected a runtime error, got {error:?}"
+        );
+        assert!(
+            message(&error).contains("createElementNS"),
+            "the failure names the binding, got {error:?}"
+        );
+        let error = engine
+            .evaluate("document.createElementNS('http://www.w3.org/1999/xhtml', '')")
+            .expect_err("an empty qualified name fails closed");
+        assert!(
+            message(&error).contains("createElementNS"),
+            "the empty-name gate names the binding, got {error:?}"
         );
     }
 
