@@ -2,10 +2,10 @@
 //! per recorded download — ULID id (D10), source url, the safe filename
 //! the producer layer computed, the lifecycle state, the byte progress,
 //! and the host-driven wall times — over the v4 schema's `downloads`
-//! table. The add/list/search/update/remove surface is the data layer the
-//! download manager + the shelf UI (the later Phase 4 consumer legs)
-//! ride; pause/resume, retry, and the open-containing-folder affordances
-//! are consumer concerns that stand as recorded refinements.
+//! table. The add/list/search/update/remove/clear surface is the data
+//! layer the download manager + the shelf UI (the later Phase 4 consumer
+//! legs) ride; pause/resume, retry, and the open-containing-folder
+//! affordances are consumer concerns that stand as recorded refinements.
 //!
 //! The store stays thin (the D77/D136/D139 posture): urls and filenames
 //! are opaque strings — normalization, validation, and the safe-filename
@@ -277,6 +277,17 @@ impl Storage {
         self.conn
             .execute("DELETE FROM downloads WHERE id = ?1", params![id])
             .map_err(|error| query_error("removing the download", error))?;
+        Ok(())
+    }
+
+    /// Removes every recorded download. The key-value store, the visit
+    /// history, and the bookmark store are untouched (the concerns stay
+    /// isolated — D77 vs D136 vs D139 vs D142; the D138 history-clear
+    /// sibling shape).
+    pub fn clear_downloads(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM downloads", params![])
+            .map_err(|error| query_error("clearing the download shelf", error))?;
         Ok(())
     }
 
@@ -660,6 +671,58 @@ mod tests {
         assert!(
             storage.downloads(10).expect("the listing lands").is_empty(),
             "the listing stays empty"
+        );
+    }
+
+    #[test]
+    fn should_clear_every_download_when_clear_downloads() {
+        let storage = memory();
+        add(&storage, "https://example.test/a", "a", 1000);
+        add(&storage, "https://other.test/b", "b", 2000);
+        storage.clear_downloads().expect("the clear lands");
+        assert!(
+            storage.downloads(10).expect("the listing lands").is_empty(),
+            "every download is gone"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_other_tables_unaffected_when_clear_downloads() {
+        // The concerns stay isolated (the D138 history-clear sibling
+        // shape): the KV store + the visit history + the bookmark store
+        // ride untouched by the download clear.
+        let storage = memory();
+        storage
+            .set("https://example.test", "token", "abc")
+            .expect("the KV write lands");
+        storage
+            .record_visit("https://example.test/v", "example.test", None, 500)
+            .expect("the visit records");
+        storage
+            .add_bookmark("https://example.test/b", None, 600)
+            .expect("the bookmark adds");
+        add(&storage, "https://example.test/a", "a", 1000);
+        storage.clear_downloads().expect("the clear lands");
+        assert!(
+            storage.downloads(10).expect("the listing lands").is_empty(),
+            "every download is gone"
+        );
+        assert_eq!(
+            storage
+                .get("https://example.test", "token")
+                .expect("the read lands"),
+            Some("abc".to_owned()),
+            "the KV store survives the download clear"
+        );
+        assert_eq!(
+            storage.visits(10).expect("the listing lands").len(),
+            1,
+            "the visit history survives the download clear"
+        );
+        assert_eq!(
+            storage.bookmarks(10).expect("the listing lands").len(),
+            1,
+            "the bookmark store survives the download clear"
         );
     }
 

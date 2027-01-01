@@ -109,6 +109,7 @@ use rowser_ui::bookmarks::{
     SEARCH_QUERY_FIELD as BOOKMARK_SEARCH_QUERY_FIELD,
 };
 use rowser_ui::downloads::{
+    CLEAR_FORM_ACTION as DOWNLOAD_CLEAR_FORM_ACTION,
     DELETE_FORM_ACTION as DOWNLOAD_DELETE_FORM_ACTION,
     SEARCH_FORM_ACTION as DOWNLOAD_SEARCH_FORM_ACTION,
     SEARCH_QUERY_FIELD as DOWNLOAD_SEARCH_QUERY_FIELD,
@@ -1860,21 +1861,22 @@ impl WindowApp {
     }
 
     /// Handles one form submission on the internal download shelf page
-    /// (D144 — the D140/D141 sibling shape): the search action re-renders
-    /// the listing for the submitted query; the per-row delete action
-    /// (the [`DOWNLOAD_DELETE_FORM_ACTION`] token + `:` + the download's
-    /// ULID id — the hidden input does not submit, the D71 v0 limit, so
-    /// the id rides the action itself) removes the row by id and
-    /// re-renders (the D138 clear-form sibling shape — fail-open on the
-    /// store call). Both re-renders preserve the presented query
-    /// (D145 — the search context survives the re-render; every
-    /// navigation resets it). The action token decides (the generated
-    /// document's forms carry the `rowser_ui::downloads` constants — the
-    /// single source); an unknown or missing token reports and the page
-    /// survives (the D26 posture — the D138/D140 sibling shape). The
-    /// listing carries no clear form (the D142 store has no download
-    /// clear-all surface). The query value rides the laid-out form data (the seed
-    /// value or the live edit — the D71 collection shape).
+    /// (D144 — the D140/D141 sibling shape; D146 — the D138
+    /// history-clear sibling shape): the search action re-renders the
+    /// listing for the submitted query; the per-row delete action (the
+    /// [`DOWNLOAD_DELETE_FORM_ACTION`] token + `:` + the download's ULID
+    /// id — the hidden input does not submit, the D71 v0 limit, so the
+    /// id rides the action itself) removes the row by id and re-renders;
+    /// the clear action (the [`DOWNLOAD_CLEAR_FORM_ACTION`] token)
+    /// clears the store and re-renders (the D138 clear-form fail-open
+    /// posture on both store calls). Every re-render preserves the
+    /// presented query (D145 — the search context survives the
+    /// re-render; every navigation resets it). The action token decides
+    /// (the generated document's forms carry the `rowser_ui::downloads`
+    /// constants — the single source); an unknown or missing token
+    /// reports and the page survives (the D26 posture — the D138/D140
+    /// sibling shape). The query value rides the laid-out form data
+    /// (the seed value or the live edit — the D71 collection shape).
     fn submit_downloads_form(&mut self, facts: &rowser_layout::FormFacts) {
         match facts.action.as_deref() {
             Some(DOWNLOAD_SEARCH_FORM_ACTION) => {
@@ -1891,10 +1893,32 @@ impl WindowApp {
                             .map(|(_, value)| value)
                     });
                 // D145: the search rides the presented query — the
-                // delete re-render preserves it (the navigation resets
-                // it).
+                // delete/clear re-renders preserve it (the navigation
+                // resets it).
                 self.presented_query = query.clone();
                 self.present_downloads_listing(query.as_deref());
+            }
+            Some(DOWNLOAD_CLEAR_FORM_ACTION) => {
+                match self.storage.as_ref() {
+                    Some(store) => {
+                        if let Err(err) = store.clear_downloads() {
+                            eprintln!(
+                                "rowser-app: clearing the download shelf failed ({err}); \
+                                 the listing re-renders from the store's state"
+                            );
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "rowser-app: the download listing carries no store (the \
+                             open already reported); the listing re-renders"
+                        );
+                    }
+                }
+                // D145: the clear re-render preserves the presented
+                // query (the search context survives the clear).
+                let presented = self.presented_query.clone();
+                self.present_downloads_listing(presented.as_deref());
             }
             Some(action) => {
                 if let Some(id) = action
@@ -10193,6 +10217,79 @@ mod tests {
             input.attribute("value"),
             Some("test"),
             "the query survives the delete re-render"
+        );
+    }
+
+    #[test]
+    fn should_clear_the_downloads_on_the_clear_action() {
+        // The clear intercept (D146 — the D138 history-clear sibling
+        // shape): the clear form's action token clears the store and
+        // re-renders the empty shelf — the hand-built facts need no
+        // parser-assigned form id (the action token decides, the D138
+        // shape).
+        let store = memory_store();
+        seed_download(&store, "https://example.test/a", "a.bin", 0);
+        seed_download(&store, "https://other.test/b", "b.bin", 1000);
+        let mut app = downloads_app(store);
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(DOWNLOAD_CLEAR_FORM_ACTION.to_owned()),
+            method: None,
+        });
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert!(downloads.is_empty(), "the store cleared");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO DOWNLOADS"),
+            "the empty state re-renders: {text}"
+        );
+    }
+
+    #[test]
+    fn should_preserve_the_query_across_the_download_clear() {
+        // The query preservation (D145 over the D146 clear arm): the
+        // clear re-render carries the presented query — the search
+        // context survives the clear (the empty state + the query
+        // baked into the search input).
+        let store = memory_store();
+        seed_download(&store, "https://example.test/a", "a.bin", 0);
+        seed_download(&store, "https://other.test/b", "b.bin", 1000);
+        let mut app = downloads_app(store);
+        // The typed search — both rows match "test".
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        // The clear action (the hand-built facts — the D146 shape).
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(DOWNLOAD_CLEAR_FORM_ACTION.to_owned()),
+            method: None,
+        });
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert!(downloads.is_empty(), "the store cleared");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO DOWNLOADS"),
+            "the empty state re-renders: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("test"),
+            "the query survives the clear re-render"
         );
     }
 
