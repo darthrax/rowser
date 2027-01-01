@@ -1,7 +1,10 @@
 //! Windowed mode: the winit event loop presenting a page — the embedded
 //! default start page (leg 42, docs/decisions.md D50), the real content
-//! of an HTML file given as a positional argument (leg 17, D36), or the
-//! document fetched from a `--url` URL (leg 61, D69) — through the wgpu
+//! of an HTML file given as a positional argument (leg 17, D36), the
+//! document fetched from a `--url` URL (leg 61, D69), or the session's
+//! newest recorded visit on a bare launch — the session restore
+//! (leg 142, C9 — the default page presents when no session is recorded
+//! or the restore fails) — through the wgpu
 //! backend (D4, D26), with the D4 empty-window fallback when no usable
 //! GPU exists.
 //!
@@ -3005,6 +3008,98 @@ fn resolve_url_page(
     })
 }
 
+/// The session-restore attempt's outcome (leg 142, C9): the restored
+/// page's resolution + the surfaces the URL entry's tuple rides (the D69
+/// shape — the navigation surface, the D100 production connector, and the
+/// D80 cookie file's load posture).
+struct SessionRestore {
+    resolved: UrlPage,
+    navigation: Navigation,
+    connector: Arc<SocketConnector>,
+    cookie_path: Option<PathBuf>,
+    saved_revision: u64,
+}
+
+/// The session-restore decision (leg 142, C9): the newest recorded visit's
+/// url is the bare launch's restore candidate (the D136 visit store — the
+/// recording sites' newest row is the last presented page; the listing
+/// entries record no visit, so an internal listing never becomes the
+/// anchor).
+///
+/// Fail-closed gates (the D26/D56 postures): an absent store is silent
+/// (the open already reported — the listing entries' sibling shape); a
+/// read failure reports and the default page presents; no recorded visit
+/// is the normal first-launch shape (silent — the D80 cookie-file
+/// missing-file posture's sibling); a malformed url is corrupted-profile
+/// data (silent — the recording sites write parsed urls only); an empty
+/// host is the defensive opaque gate (the D56 class — the parser rejects
+/// empty hosts, so it never fires on producer-written rows).
+fn session_restore_candidate(store: Option<&Storage>) -> Option<Url> {
+    let store = store?;
+    let visits = match store.visits(1) {
+        Ok(visits) => visits,
+        Err(err) => {
+            eprintln!("rowser-app: the session read failed ({err}); the default page presents");
+            return None;
+        }
+    };
+    let Some(visit) = visits.into_iter().next() else {
+        // The first-launch shape — no report (the D80 posture's sibling).
+        return None;
+    };
+    let Ok(url) = Url::parse(&visit.url) else {
+        // The defensive gate — a malformed row is corrupted-profile data
+        // (the recording sites write parsed urls only).
+        return None;
+    };
+    if url.host.is_empty() {
+        // The defensive opaque gate (the D56 class — the parser rejects
+        // empty hosts, so this gate never fires on producer-written rows).
+        return None;
+    }
+    Some(url)
+}
+
+/// The session-restore attempt (leg 142, C9): the bare launch (no explicit
+/// document source) restores the session's newest recorded visit through
+/// the URL entry's fetch shape (the D69 surface + the D80 cookie jar + the
+/// D100 production connector). Any failure — no candidate, a failed fetch
+/// — falls back to the default page (the D26 posture: an implicit entry
+/// never fail-fasts the run; the explicit `--url` entry's fail-fast
+/// posture stands). The restored presentation records no visit (the D79
+/// rationale extends — a restore is a continuation of the session, not a
+/// navigation; the session anchor stays the original visit's row).
+fn restore_session_page(initial_scroll: f32) -> Option<SessionRestore> {
+    let store = open_profile_storage();
+    let url = session_restore_candidate(store.as_ref())?;
+    // D80: the profile cookie file loads before the first fetch — the
+    // same posture the URL entry rides (the restore is a navigation
+    // across the jar).
+    let cookie_path = profile_cookies_path();
+    let jar = load_profile_cookies(cookie_path.as_deref());
+    let saved_revision = jar.revision();
+    // D100: one production connector rides both the navigation surface
+    // and the WebSocket drain (the URL entry's shape).
+    let connector = Arc::new(SocketConnector::new(bundled_roots()));
+    let mut navigation = Navigation::with_jar(connector.clone(), jar);
+    match resolve_url_page(&url, &mut navigation, initial_scroll) {
+        Ok(resolved) => Some(SessionRestore {
+            resolved,
+            navigation,
+            connector,
+            cookie_path,
+            saved_revision,
+        }),
+        Err(err) => {
+            eprintln!(
+                "rowser-app: the session restore of {url} failed ({err}); \
+                 the default page presents"
+            );
+            None
+        }
+    }
+}
+
 /// The page-load script step (D73; the D133 G1 external-script fetch;
 /// the D134 G7 load dispatch): the presented page's classic scripts
 /// execute in document order over the hydrated realm — the D72 RAWTEXT
@@ -3795,7 +3890,10 @@ fn wall_now_ms() -> u64 {
 
 /// Presents the embedded default start page (D50), the real content of the
 /// HTML file at `html` when given (leg 17, D36), the document fetched
-/// from `url` (leg 61, D69), the internal history listing built from
+/// from `url` (leg 61, D69), the session's newest recorded visit on a
+/// bare launch — the session restore (leg 142, C9 — the default page
+/// presents when no session is recorded or the restore fails), the
+/// internal history listing built from
 /// the D136 visit store when `history` is set (leg 131, D138 — features.md
 /// C4's listing half), the internal bookmark listing built from
 /// the D139 bookmark store when `bookmarks` is set (leg 133, D140 —
@@ -3834,6 +3932,11 @@ pub(crate) fn run(
     // SocketConnector over the bundled roots, D69) and hands the surface
     // plus the document's base URL to the windowed state — the D68
     // click→navigate wiring goes live for URL-loaded pages.
+    // C9: the bare launch's session-restore outcome (leg 142) — the URL
+    // entry's shape rides the restored page (the origin label + the
+    // surface bindings read it below); the recording site skips it (a
+    // restore is not a navigation). `None` for every other entry shape.
+    let mut restored_url: Option<Url> = None;
     let (
         page,
         scroll,
@@ -3969,22 +4072,59 @@ pub(crate) fn run(
                 )
             }
             None => {
-                let (page, scroll, framebuffer) = resolve_initial_page(html, initial_scroll)?;
-                (
-                    page,
-                    scroll,
-                    framebuffer,
-                    None,
-                    None,
-                    None,
-                    0,
-                    None,
-                    None,
-                    None,
-                )
+                // C9 v0: the session restore — the bare launch (no
+                // explicit document source) restores the session's newest
+                // recorded visit (the decision + the attempt in
+                // [`restore_session_page`]); the file entry (the positional
+                // page) is explicit and never restores. Any failure falls
+                // back to the default page (the D26 posture — the attempt
+                // reports).
+                let restored = if html.is_none() {
+                    restore_session_page(initial_scroll)
+                } else {
+                    None
+                };
+                match restored {
+                    Some(restore) => {
+                        restored_url = Some(restore.resolved.final_url.clone());
+                        (
+                            restore.resolved.page,
+                            restore.resolved.scroll,
+                            restore.resolved.framebuffer,
+                            Some(restore.navigation),
+                            Some(restore.resolved.final_url),
+                            restore.cookie_path,
+                            restore.saved_revision,
+                            restore.resolved.csp,
+                            restore.resolved.csp_report_only,
+                            Some(restore.connector),
+                        )
+                    }
+                    None => {
+                        let (page, scroll, framebuffer) =
+                            resolve_initial_page(html, initial_scroll)?;
+                        (
+                            page,
+                            scroll,
+                            framebuffer,
+                            None,
+                            None,
+                            None,
+                            0,
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                }
             }
         }
     };
+    // C9: the restored page's document URL rides the origin label + the
+    // surface bindings (the storage/cookie/history/script-resolution
+    // sites read the entry URL — the restored page is an http(s) page
+    // like the URL entry's; the fallback/file shapes carry no URL).
+    let url = url.or(restored_url.as_ref());
     // D60 + D73 + D79 + D84: the page's script surface — the fresh engine,
     // the storage binding when the document URL carries an origin (the store
     // opens on the first http(s) page — a file/default page binds
@@ -4068,16 +4208,21 @@ pub(crate) fn run(
     // recording-site shape the in-window navigation rides (the
     // file/default entries carry no base URL and record nothing — the
     // D79 rationale extends; the store opened with the script surface
-    // above, so the URL entry's store is already open here).
-    let visit_title = app
-        .page
-        .as_ref()
-        .and_then(|page| document_title(page.document()));
-    record_history_visit(
-        app.storage.as_ref(),
-        app.base_url.as_ref(),
-        visit_title.as_deref(),
-    );
+    // above, so the URL entry's store is already open here). The
+    // restored presentation records no visit (the C9 v0 posture — a
+    // restore is a continuation of the session, not a navigation; the
+    // session anchor stays the original visit's row).
+    if restored_url.is_none() {
+        let visit_title = app
+            .page
+            .as_ref()
+            .and_then(|page| document_title(page.document()));
+        record_history_visit(
+            app.storage.as_ref(),
+            app.base_url.as_ref(),
+            visit_title.as_deref(),
+        );
+    }
     if let Some(deadline) = app.deadline {
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
@@ -8270,6 +8415,73 @@ mod tests {
             resolved.csp_report_only.is_none(),
             "the document carries no report-only"
         );
+    }
+
+    // --- Session restore (leg 142, C9) ---------------------------------------
+    //
+    // The bare-launch restore: the newest recorded visit is the session's
+    // restore candidate (the D136 visit store — the recording sites' newest
+    // row is the last presented page; the listing entries record no visit,
+    // so an internal listing never becomes the anchor). The decision gates
+    // fail closed to the default page; the fetch attempt rides the URL
+    // entry's tested shape (the D69 `resolve_url_page` + the D68 NavMock).
+
+    #[test]
+    fn should_restore_the_newest_visit_when_a_session_exists() {
+        // The newest visit is the restore candidate — the recording sites
+        // present pages newest-last, so the newest row is the last page the
+        // session presented (the D138 listing order's sibling read).
+        let store = memory_store();
+        seed_visit(&store, "http://older.test/", "older.test", None, 1000);
+        seed_visit(&store, "http://newer.test/", "newer.test", None, 2000);
+        let url = session_restore_candidate(Some(&store)).expect("the session must restore");
+        assert_eq!(url.to_string(), "http://newer.test/");
+    }
+
+    #[test]
+    fn should_return_none_when_the_visit_store_is_absent() {
+        // The absent store is silent (the open already reported — the
+        // D26 posture; the listing entries' sibling shape).
+        assert!(session_restore_candidate(None).is_none());
+    }
+
+    #[test]
+    fn should_return_none_when_no_visit_is_recorded() {
+        // The first-launch shape — no report, the default page presents
+        // (the D80 cookie-file missing-file posture's sibling).
+        let store = memory_store();
+        assert!(session_restore_candidate(Some(&store)).is_none());
+    }
+
+    #[test]
+    fn should_return_none_when_the_newest_visit_url_is_malformed() {
+        // The defensive gate — the recording sites write parsed urls only;
+        // a malformed row is corrupted-profile data (the D56 class —
+        // silent, the empty-host gate's sibling).
+        let store = memory_store();
+        seed_visit(&store, "not a url", "not a url", None, 1000);
+        assert!(session_restore_candidate(Some(&store)).is_none());
+    }
+
+    #[test]
+    fn should_restore_the_newest_visit_through_the_navigation_surface() {
+        // The decision + the fetch ride together: the candidate url fetches
+        // through the D69 surface shape (the D68 NavMock — offline
+        // deterministic), and the fetched document becomes the restored
+        // page (the URL entry's tested resolution shape).
+        let store = memory_store();
+        seed_visit(&store, "http://restore.test/", "restore.test", None, 1000);
+        let url = session_restore_candidate(Some(&store)).expect("the session must restore");
+        let (mock, _captured) = NavMock::new(&[("http://restore.test/", "<b>AB</b>")]);
+        let mut navigation = Navigation::new(mock);
+        let resolved =
+            resolve_url_page(&url, &mut navigation, 0.0).expect("the canned page must fetch");
+        assert_eq!(
+            document_text(resolved.page.document()),
+            "AB",
+            "the restored page is the fetched document"
+        );
+        assert_eq!(resolved.final_url, url);
     }
 
     // --- Form submission (leg 63, D71) ---------------------------------------

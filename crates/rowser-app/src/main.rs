@@ -1,8 +1,10 @@
 //! Browser binary entry point.
 //!
 //! Modes: a headless-safe smoke entry (`--smoke`), `--version`, the windowed
-//! event loop (default mode) which presents the embedded default start page
-//! (leg 42, docs/decisions.md D50) — or the real content of an HTML file
+//! event loop (default mode) which restores the session's newest recorded
+//! visit on a bare launch (leg 142, C9 — the embedded default start page
+//! (leg 42, docs/decisions.md D50) presents when no session is recorded or
+//! the restore fails) — or the real content of an HTML file
 //! given as a positional argument (leg 17, D36) — or the document fetched
 //! from a `--url` URL (leg 61, D69) — or the internal history listing built
 //! from the D136 visit store (`--history`, leg 131, D138) — or the internal
