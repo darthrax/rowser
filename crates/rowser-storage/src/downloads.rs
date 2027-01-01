@@ -2,7 +2,7 @@
 //! per recorded download — ULID id (D10), source url, the safe filename
 //! the producer layer computed, the lifecycle state, the byte progress,
 //! and the host-driven wall times — over the v4 schema's `downloads`
-//! table. The add/list/update/remove surface is the data layer the
+//! table. The add/list/search/update/remove surface is the data layer the
 //! download manager + the shelf UI (the later Phase 4 consumer legs)
 //! ride; pause/resume, retry, and the open-containing-folder affordances
 //! are consumer concerns that stand as recorded refinements.
@@ -189,6 +189,33 @@ impl Storage {
              completed_at FROM downloads \
              ORDER BY created_at DESC, rowid DESC LIMIT ?1",
             params![limit],
+        )
+    }
+
+    /// Lists at most `limit` downloads whose url or filename contains
+    /// `query` as a literal substring (ASCII case-insensitive — SQLite's
+    /// `lower` covers ASCII only; a non-ASCII case-insensitive match is a
+    /// recorded refinement), newest-first like [`Storage::downloads`]. An
+    /// empty query matches every download (the browser shape — the D139
+    /// bookmark-search posture extends; the filename rides the url as the
+    /// searchable second field — downloads carry no title).
+    pub fn search_downloads(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Download>, StorageError> {
+        let limit = i64::try_from(limit).map_err(|error| {
+            StorageError::Query(format!(
+                "searching the downloads: the limit is out of range: {error}"
+            ))
+        })?;
+        self.query_downloads(
+            "SELECT id, url, filename, state, bytes_received, total_bytes, created_at, \
+             completed_at FROM downloads \
+             WHERE instr(lower(url), lower(?1)) > 0 \
+                OR instr(lower(filename), lower(?1)) > 0 \
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+            params![query, limit],
         )
     }
 
@@ -439,6 +466,88 @@ mod tests {
             "the later-added same-millisecond download reads as newer"
         );
         assert_eq!(downloads[1].filename, "first");
+    }
+
+    #[test]
+    fn should_search_by_url_substring_when_search_downloads() {
+        let storage = memory();
+        add(&storage, "https://example.test/a", "a", 1000);
+        add(&storage, "https://other.test/b", "b", 2000);
+        let found = storage
+            .search_downloads("example", 10)
+            .expect("the search lands");
+        assert_eq!(found.len(), 1, "only the matching url rides");
+        assert_eq!(found[0].filename, "a");
+    }
+
+    #[test]
+    fn should_search_by_filename_substring_when_search_downloads() {
+        // The filename rides the url as the searchable second field (the
+        // bookmark search's title slot — downloads carry no title).
+        let storage = memory();
+        add(&storage, "https://example.test/a", "report.pdf", 1000);
+        add(&storage, "https://example.test/b", "image.png", 2000);
+        let found = storage
+            .search_downloads("report", 10)
+            .expect("the search lands");
+        assert_eq!(found.len(), 1, "only the matching filename rides");
+        assert_eq!(found[0].url, "https://example.test/a");
+    }
+
+    #[test]
+    fn should_search_case_insensitively_when_search_downloads() {
+        // The ASCII case-insensitive match (the D139 bookmark-search
+        // shape — SQLite's `lower` covers ASCII only; a non-ASCII
+        // case-insensitive match is a recorded refinement).
+        let storage = memory();
+        add(&storage, "https://example.test/Rust", "Guide.PDF", 1000);
+        for query in ["rust", "RUST", "Rust", "guide", "GUIDE"] {
+            let found = storage
+                .search_downloads(query, 10)
+                .expect("the search lands");
+            assert_eq!(
+                found.len(),
+                1,
+                "the query {query:?} matches case-insensitively"
+            );
+        }
+    }
+
+    #[test]
+    fn should_match_every_download_when_the_query_is_empty() {
+        // The empty query matches every download (the browser shape —
+        // the D139 bookmark-search posture extends).
+        let storage = memory();
+        add(&storage, "https://example.test/a", "a", 1000);
+        add(&storage, "https://example.test/b", "b", 2000);
+        let found = storage.search_downloads("", 10).expect("the search lands");
+        assert_eq!(found.len(), 2, "the empty query matches every download");
+    }
+
+    #[test]
+    fn should_not_match_when_no_download_contains_the_query() {
+        let storage = memory();
+        add(&storage, "https://example.test/a", "a", 1000);
+        let found = storage
+            .search_downloads("zzz", 10)
+            .expect("the search lands");
+        assert!(found.is_empty(), "no download matches the query");
+    }
+
+    #[test]
+    fn should_cut_the_search_at_the_limit_when_search_downloads() {
+        // The limit cuts the search newest-first (the D142 listing
+        // posture extends to the search).
+        let storage = memory();
+        add(&storage, "https://example.test/a", "a", 1000);
+        add(&storage, "https://example.test/b", "b", 2000);
+        add(&storage, "https://example.test/c", "c", 3000);
+        let found = storage
+            .search_downloads("example", 2)
+            .expect("the search lands");
+        assert_eq!(found.len(), 2, "the limit cuts the search");
+        assert_eq!(found[0].filename, "c", "the newest survives the cut");
+        assert_eq!(found[1].filename, "b");
     }
 
     #[test]

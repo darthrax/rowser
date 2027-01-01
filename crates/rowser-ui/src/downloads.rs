@@ -3,32 +3,53 @@
 //! the windowed download shelf page rides. It maps the D142 download
 //! store's rows ([`Download`]) onto the document the windowed
 //! presentation builds — the state labels, the progress text, the UTC
-//! timestamp formatting, and the escaped listing HTML (the rows + the
-//! empty state).
+//! timestamp formatting, and the escaped listing HTML (the search form +
+//! the rows with their per-row delete forms + the empty state).
 //!
 //! The layer stays pure (the D86/D88/D138 pure-helper precedent): the
 //! store's rows in, strings out — no store handle, no FS/IO, no windowed
 //! types. The timestamp formatting rides the D138 `format_visit_time`
 //! (the epoch-milliseconds → UTC civil date-time shape is the same for
-//! the download creation time). The store's limit (the listing cap)
-//! rides the caller; the row cap is the presentation's concern (the app
-//! wiring). The v0 shelf carries no forms — the search surface rides a
-//! store search shape the D142 store does not have yet, and the per-row
-//! delete rides the D141 sibling shape as a recorded refinement.
+//! the download creation time). The store's limits (the listing cap, the
+//! search query) ride the caller; the row cap is the presentation's
+//! concern (the app wiring). The consumer wiring rides the D138/D140/
+//! D141 sibling shapes: the search form + the per-row delete form (the
+//! id rides the action token — the D71 hidden-input limit).
 //!
 //! Tests: the unit tests at the bottom drive the pure functions (the
 //! D138 test shape); the doctest rides the listing shape.
 
 use rowser_storage::{Download, DownloadState};
 
+/// The search form's `action` token (the D138/D140 internal-intercept
+/// shape): the windowed download shelf's search form carries it, and the
+/// app's submission intercept matches it to re-render the listing
+/// instead of navigating (the page is internal — no fetch target). The
+/// token never reaches the navigation surface (the intercept precedes
+/// action resolution).
+pub const SEARCH_FORM_ACTION: &str = "rowser-downloads:search";
+
+/// The search form's query field name — the app's intercept reads the
+/// submitted pair under this name (one source with the generated
+/// document).
+pub const SEARCH_QUERY_FIELD: &str = "q";
+
+/// The per-row delete form's action token (the D141 sibling of
+/// [`SEARCH_FORM_ACTION`]): the row's delete form carries
+/// `"{DELETE_FORM_ACTION}:{id}"` — the download's ULID id rides the
+/// action token itself, because the engine's form-data collection does
+/// not submit hidden inputs (the D71 recorded limit — the row carries no
+/// visible id field). The app's intercept strips the prefix and removes
+/// the row by id (the D138 clear-form sibling shape).
+pub const DELETE_FORM_ACTION: &str = "rowser-downloads:delete";
+
 /// One download shelf row: the display shape mapped from a D142
 /// [`Download`] (the fields ride as-is — the D136/D139 opaque posture
 /// extends; no normalization).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadEntry {
-    /// The download's ULID id, as recorded (the row's future delete
-    /// affordance would ride it in its action token — the D141 sibling
-    /// shape; the v0 listing carries no delete form).
+    /// The download's ULID id, as recorded (the row's delete form rides
+    /// it in its action token — the D141 sibling shape).
     pub id: String,
     /// The downloaded URL, as recorded (the row's source-url line).
     pub url: String,
@@ -121,16 +142,18 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 /// margins — the D138/D140 listing shape). The document carries:
 ///
 /// - the header band (the fixed title + subtitle);
+/// - the search form (the [`SEARCH_FORM_ACTION`] token + the
+///   [`SEARCH_QUERY_FIELD`] input baked with `query` — escaped — so the
+///   query survives the re-render);
 /// - one row per entry — the filename line, the state label, the
-///   progress text, the source-url line, and the formatted time — or the
+///   progress text, the source-url line, the formatted time, and the
+///   per-row delete form (the [`DELETE_FORM_ACTION`] token + the row's
+///   id — the app's intercept removes the row by id) — or the
 ///   empty-state band when there are none.
 ///
-/// The v0 shelf carries no forms (the store carries no search surface
-/// yet; the per-row delete rides the D141 sibling shape as a recorded
-/// refinement). The filename, the url, and the state ride escaped (the
-/// `&`/`<`/`>`/`"` character references — the tokenizer decodes them
-/// back at parse time, so the parsed text carries the source
-/// characters).
+/// The filename, the url, and the query ride escaped (the `&`/`<`/`>`/`"`
+/// character references — the tokenizer decodes them back at parse time,
+/// so the parsed text carries the source characters).
 ///
 /// # Examples
 ///
@@ -147,14 +170,17 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 ///     completed_at_ms: Some(1_735_689_660_000),
 /// };
 /// let entries = rowser_ui::downloads::entries_from_downloads(&[download]);
-/// let html = rowser_ui::downloads::listing_html(&entries);
+/// let html = rowser_ui::downloads::listing_html(&entries, None);
 /// assert!(html.contains("<p class=\"file\">file.bin</p>"));
 /// assert!(html.contains("<p class=\"state\">COMPLETED</p>"));
 /// assert!(html.contains("<p class=\"progress\">1024 / 1024 bytes</p>"));
 /// assert!(html.contains("2025-01-01 00:00:00"));
+/// assert!(html.contains(
+///     "action=\"rowser-downloads:delete:01JR0000000000000000000000\""
+/// ));
 /// ```
 #[must_use]
-pub fn listing_html(entries: &[DownloadEntry]) -> String {
+pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
     let mut rows = String::new();
     if entries.is_empty() {
         rows.push_str("  <div class=\"empty\">\n");
@@ -183,9 +209,18 @@ pub fn listing_html(entries: &[DownloadEntry]) -> String {
                 "    <p class=\"time\">{}</p>\n",
                 crate::history::escape_html(&entry.time_text())
             ));
+            rows.push_str(&format!(
+                "    <form class=\"delete\" method=\"get\" action=\"{DELETE_FORM_ACTION}:{}\">\n",
+                crate::history::escape_html(&entry.id)
+            ));
+            rows.push_str("      <button type=\"submit\">REMOVE</button>\n");
+            rows.push_str("    </form>\n");
             rows.push_str("  </div>\n");
         }
     }
+    let query_value = query.map_or_else(String::new, |query| {
+        format!(" value=\"{}\"", crate::history::escape_html(query))
+    });
     format!(
         r#"<!DOCTYPE html>
 <html>
@@ -198,9 +233,11 @@ pub fn listing_html(entries: &[DownloadEntry]) -> String {
   .site-header h1 {{ font-size: 28px; margin: 0 }}
   .site-header p {{ font-size: 14px; margin: 4px 0 0 }}
   .content {{ padding: 20px }}
+  .search {{ margin: 0 0 16px }}
   .download {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px; margin-bottom: 16px }}
   .download .file {{ font-size: 16px; color: #1a237e; margin: 0 }}
   .download p {{ font-size: 12px; margin: 4px 0 0 }}
+  .delete {{ margin: 8px 0 0 }}
   .empty {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px }}
   .empty p {{ font-size: 14px; margin: 0 }}
 </style>
@@ -211,6 +248,10 @@ pub fn listing_html(entries: &[DownloadEntry]) -> String {
   <p>DOWNLOAD HISTORY</p>
 </header>
 <main class="content">
+  <form class="search" method="get" action="{SEARCH_FORM_ACTION}">
+    <input type="text" name="{SEARCH_QUERY_FIELD}"{query_value}>
+    <button type="submit">SEARCH</button>
+  </form>
 {rows}</main>
 </body>
 </html>
@@ -220,13 +261,22 @@ pub fn listing_html(entries: &[DownloadEntry]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadEntry, entries_from_downloads, listing_html};
+    use super::{
+        DELETE_FORM_ACTION, DownloadEntry, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD,
+        entries_from_downloads, listing_html,
+    };
     use rowser_storage::{Download, DownloadState};
 
     /// Builds a download with the given fields (the test fixture shape).
     fn download(url: &str, filename: &str, created_at_ms: u64) -> Download {
+        download_with_id("01JR0000000000000000000000", url, filename, created_at_ms)
+    }
+
+    /// Builds a download with an explicit id (the test fixture shape for
+    /// the row-delete affordance — the id rides the delete form's action).
+    fn download_with_id(id: &str, url: &str, filename: &str, created_at_ms: u64) -> Download {
         Download {
-            id: "01JR0000000000000000000000".to_owned(),
+            id: id.to_owned(),
             url: url.to_owned(),
             filename: filename.to_owned(),
             state: DownloadState::Initiated,
@@ -339,7 +389,7 @@ mod tests {
             download("https://example.test/a", "a.bin", 0),
             download("https://example.test/b", "b.bin", 86_400_000),
         ]);
-        let html = listing_html(&entries);
+        let html = listing_html(&entries, None);
         assert!(
             html.contains("<p class=\"file\">a.bin</p>"),
             "the filename rides: {html}"
@@ -377,7 +427,7 @@ mod tests {
             "a < B & C \"D\".bin",
             0,
         )]);
-        let html = listing_html(&entries);
+        let html = listing_html(&entries, None);
         assert!(
             !html.contains("<x>"),
             "the raw angle brackets never ride: {html}"
@@ -394,18 +444,123 @@ mod tests {
     #[test]
     fn should_present_the_empty_state_without_rows() {
         // The empty state: no entries render the empty band and no
-        // download rows (the v0 shelf carries no forms — the search
-        // surface rides the store's search shape, which the D142 store
-        // does not have yet).
-        let html = listing_html(&[]);
+        // download rows; the search form still rides (the search stays
+        // reachable on an empty shelf — the D138/D140 shape) and no
+        // delete form rides (no rows carry one — the D141 lesson: the
+        // assertion rides the form/button absence, the CSS rule may
+        // ride).
+        let html = listing_html(&[], None);
         assert!(html.contains("NO DOWNLOADS"), "the empty band: {html}");
         assert!(
             !html.contains("class=\"download\""),
             "no download rows: {html}"
         );
         assert!(
-            !html.contains("<form"),
-            "the v0 shelf carries no forms: {html}"
+            html.contains(&format!("action=\"{SEARCH_FORM_ACTION}\"")),
+            "the search form still rides: {html}"
+        );
+        assert!(
+            !html.contains("<form class=\"delete\"") && !html.contains("REMOVE"),
+            "no delete form on the empty listing: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_the_search_form_action() {
+        // The search form's action constant rides the document (the app's
+        // intercept matches it — one source with the generated document;
+        // the D138/D140 sibling shape).
+        let html = listing_html(&[], None);
+        assert!(
+            html.contains(&format!("action=\"{SEARCH_FORM_ACTION}\"")),
+            "the search form: {html}"
+        );
+        assert!(
+            html.contains(&format!("name=\"{SEARCH_QUERY_FIELD}\"")),
+            "the query field name: {html}"
+        );
+    }
+
+    #[test]
+    fn should_bake_the_query_into_the_search_input() {
+        // The search state: the query rides the input's value attribute
+        // (escaped), so the query survives the re-render (the D138/D140
+        // shape).
+        let html = listing_html(&[], Some("AB C"));
+        assert!(html.contains("value=\"AB C\""), "the query value: {html}");
+        // The escaping rides the attribute too.
+        let html = listing_html(&[], Some("<x>&\""));
+        assert!(
+            html.contains("value=\"&lt;x&gt;&amp;&quot;\""),
+            "the escaped query value: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_a_delete_form_per_row() {
+        // The row delete affordance (the D141 sibling shape): every
+        // download row carries a delete form whose action rides the
+        // [`DELETE_FORM_ACTION`] token followed by `:` and the row's
+        // ULID id (the engine's form-data collection does not submit
+        // hidden inputs — the D71 recorded limit — so the id rides the
+        // action token itself), and the REMOVE submit button triggers
+        // it.
+        let entries = entries_from_downloads(&[
+            download_with_id(
+                "01JR0000000000000000000001",
+                "https://example.test/a",
+                "a.bin",
+                0,
+            ),
+            download_with_id(
+                "01JR0000000000000000000002",
+                "https://example.test/b",
+                "b.bin",
+                86_400_000,
+            ),
+        ]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!(
+                "action=\"{DELETE_FORM_ACTION}:01JR0000000000000000000001\""
+            )),
+            "the first row's delete action carries its id: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "action=\"{DELETE_FORM_ACTION}:01JR0000000000000000000002\""
+            )),
+            "the second row's delete action carries its id: {html}"
+        );
+        assert_eq!(
+            html.matches("class=\"delete\"").count(),
+            2,
+            "one delete form per row: {html}"
+        );
+        assert_eq!(
+            html.matches(">REMOVE</button>").count(),
+            2,
+            "the REMOVE submit button rides per row: {html}"
+        );
+    }
+
+    #[test]
+    fn should_escape_the_id_in_the_delete_action() {
+        // The id rides escaped like every other document-sourced string
+        // (the D138 escape shape — the store's ULIDs are alphanumeric,
+        // but the listing escapes what it emits).
+        let entries = entries_from_downloads(&[download_with_id(
+            "01JR\"<x>",
+            "https://example.test/a",
+            "a.bin",
+            0,
+        )]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!(
+                "action=\"{DELETE_FORM_ACTION}:01JR&quot;&lt;x&gt;\""
+            )),
+            "the escaped id rides the action: {html}"
         );
     }
 }

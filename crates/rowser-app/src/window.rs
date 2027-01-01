@@ -108,6 +108,11 @@ use rowser_ui::bookmarks::{
     SEARCH_FORM_ACTION as BOOKMARK_SEARCH_FORM_ACTION,
     SEARCH_QUERY_FIELD as BOOKMARK_SEARCH_QUERY_FIELD,
 };
+use rowser_ui::downloads::{
+    DELETE_FORM_ACTION as DOWNLOAD_DELETE_FORM_ACTION,
+    SEARCH_FORM_ACTION as DOWNLOAD_SEARCH_FORM_ACTION,
+    SEARCH_QUERY_FIELD as DOWNLOAD_SEARCH_QUERY_FIELD,
+};
 use rowser_ui::history::{CLEAR_FORM_ACTION, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD};
 
 use crate::content::{self, ContentError, Page};
@@ -263,6 +268,15 @@ struct WindowApp {
     /// `false` for every document-source page; a navigation resets it
     /// (the listing never outlives the page that built from it).
     bookmarks_page: bool,
+    /// Whether the window presents the internal download shelf page
+    /// (leg 137, D144 — features.md C6's consumer wiring): the page
+    /// builds from the D142 download store and the form submissions
+    /// intercept — the search and the per-row delete forms re-render the
+    /// listing instead of navigating (the page is internal: no fetch
+    /// target). `false` for every document-source page; a navigation
+    /// resets it (the listing never outlives the page that built from
+    /// it).
+    downloads_page: bool,
     /// The presented document's enforced Content Security Policy (leg 74,
     /// D82): delivered from the document's response headers, reset on
     /// every navigation (a policy never outlives the document that
@@ -1492,6 +1506,13 @@ impl WindowApp {
             self.submit_bookmarks_form(facts);
             return;
         }
+        // D144: the internal download shelf's forms never navigate —
+        // the search/delete intercepts re-render the listing (the same
+        // internal-page posture as the bookmark listing).
+        if self.downloads_page {
+            self.submit_downloads_form(facts);
+            return;
+        }
         if self.navigation.is_none() {
             return;
         }
@@ -1792,6 +1813,134 @@ impl WindowApp {
             Err(err) => {
                 eprintln!(
                     "rowser-app: the bookmark listing's script surface failed to build \
+                     ({err}); the presented page survives"
+                );
+                return;
+            }
+        };
+        self.page = Some(page);
+        self.script = Some(script);
+        self.script_epoch = Instant::now();
+        self.realm_signature = Some(realm_signature);
+        self.storage_origin = bound_origin;
+        self.cookie_host = cookie_host;
+        self.scroll = scroll;
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        self.present();
+    }
+
+    /// Handles one form submission on the internal download shelf page
+    /// (D144 — the D140/D141 sibling shape): the search action re-renders
+    /// the listing for the submitted query; the per-row delete action
+    /// (the [`DOWNLOAD_DELETE_FORM_ACTION`] token + `:` + the download's
+    /// ULID id — the hidden input does not submit, the D71 v0 limit, so
+    /// the id rides the action itself) removes the row by id and
+    /// re-renders (the D138 clear-form sibling shape — fail-open on the
+    /// store call). The action token decides (the generated document's
+    /// forms carry the `rowser_ui::downloads` constants — the single
+    /// source); an unknown or missing token reports and the page survives
+    /// (the D26 posture — the D138/D140 sibling shape). The listing
+    /// carries no clear form (the D142 store has no download clear-all
+    /// surface). The query value rides the laid-out form data (the seed
+    /// value or the live edit — the D71 collection shape).
+    fn submit_downloads_form(&mut self, facts: &rowser_layout::FormFacts) {
+        match facts.action.as_deref() {
+            Some(DOWNLOAD_SEARCH_FORM_ACTION) => {
+                let query = self
+                    .page
+                    .as_ref()
+                    .map(|page| {
+                        submit::collect_form_data(&page.result().root, &self.form, facts.form_index)
+                    })
+                    .and_then(|pairs| {
+                        pairs
+                            .into_iter()
+                            .find(|(name, _)| name == DOWNLOAD_SEARCH_QUERY_FIELD)
+                            .map(|(_, value)| value)
+                    });
+                self.present_downloads_listing(query.as_deref());
+            }
+            Some(action) => {
+                if let Some(id) = action
+                    .strip_prefix(DOWNLOAD_DELETE_FORM_ACTION)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                {
+                    if id.is_empty() {
+                        eprintln!(
+                            "rowser-app: the download shelf's delete action carried no id; \
+                             the page survives"
+                        );
+                    } else {
+                        match self.storage.as_ref() {
+                            Some(store) => {
+                                if let Err(err) = store.remove_download(id) {
+                                    eprintln!(
+                                        "rowser-app: removing the download failed ({err}); \
+                                         the listing re-renders from the store's state"
+                                    );
+                                }
+                            }
+                            None => {
+                                eprintln!(
+                                    "rowser-app: the download listing carries no store (the \
+                                     open already reported); the listing re-renders"
+                                );
+                            }
+                        }
+                        self.present_downloads_listing(None);
+                    }
+                } else {
+                    eprintln!(
+                        "rowser-app: the download shelf's form carried an unknown action \
+                         ({action}); the page survives"
+                    );
+                }
+            }
+            None => eprintln!(
+                "rowser-app: the download shelf's form carried no action; the page survives"
+            ),
+        }
+    }
+
+    /// Re-presents the internal download shelf page (D144 — the D140
+    /// sibling shape): rebuilds the listing HTML (the query-aware read —
+    /// the search when the query is present, the plain listing otherwise),
+    /// rebuilds the page + the script surface, and resets the interaction
+    /// state (the D68 navigation posture). The shelf realm is unbound (no
+    /// origin, no cookie, no history entry — the D79 rationale extends),
+    /// so no writes drain before the swap. The presentation rebuilds from
+    /// the store's state.
+    fn present_downloads_listing(&mut self, query: Option<&str>) {
+        let html = download_listing_html(self.storage.as_ref(), query);
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, height) = self.canvas;
+        let page = match content::build(&html, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the download listing rebuild failed ({err}); the presented \
+                     page survives"
+                );
+                return;
+            }
+        };
+        let scroll = ScrollState::new(page.content_height(), height as f32);
+        let (script, bound_origin, cookie_host, realm_signature) = match build_script_surface(
+            page.document(),
+            "the downloads page",
+            None,
+            self.navigation.as_mut(),
+            &mut self.storage,
+            &mut self.session_storage,
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the download listing's script surface failed to build \
                      ({err}); the presented page survives"
                 );
                 return;
@@ -2408,6 +2557,10 @@ impl WindowApp {
         // (the same posture — the listing never outlives the page that
         // built from it).
         self.bookmarks_page = false;
+        // D144: the navigation replaces the internal download shelf
+        // (the same posture — the listing never outlives the page that
+        // built from it).
+        self.downloads_page = false;
         self.csp = csp;
         self.csp_report_only = csp_report_only;
         self.page = Some(page);
@@ -3124,29 +3277,46 @@ fn bookmark_listing_html(storage: Option<&Storage>, query: Option<&str>) -> Stri
 const DOWNLOAD_LISTING_LIMIT: usize = 200;
 
 /// Builds the windowed download shelf's HTML from the store's current
-/// state (D143): the plain read — [`Storage::downloads`] — capped at
+/// state (D143/D144): the query-aware read — [`Storage::search_downloads`]
+/// when the query is present (the empty query matches every download —
+/// the D142 browser shape), [`Storage::downloads`] otherwise — capped at
 /// [`DOWNLOAD_LISTING_LIMIT`], mapped through the display layer
-/// (`rowser_ui::downloads` — the D143 pure surface). The v0 shelf carries
-/// no search surface (the D142 store has no search shape — the search
-/// rides a store-search refinement). Report-and-continue (the D26
-/// posture): a failed read reports and the shelf renders empty; no store
-/// (the open already reported — the D26 degrade) renders the empty state
-/// without a second report.
-fn download_listing_html(storage: Option<&Storage>) -> String {
+/// (`rowser_ui::downloads` — the D143/D144 pure surface). The shelf
+/// carries the search form + the per-row delete forms (the D138/D140/
+/// D141 sibling shapes). Report-and-continue (the D26 posture): a failed
+/// read reports and the shelf renders empty; no store (the open already
+/// reported — the D26 degrade) renders the empty state without a second
+/// report.
+fn download_listing_html(storage: Option<&Storage>, query: Option<&str>) -> String {
     let downloads = match storage {
         None => Vec::new(),
-        Some(store) => match store.downloads(DOWNLOAD_LISTING_LIMIT) {
-            Ok(downloads) => downloads,
-            Err(err) => {
-                eprintln!(
-                    "rowser-app: the download shelf listing read failed ({err}); the shelf \
-                     renders empty"
-                );
-                Vec::new()
-            }
+        Some(store) => match query {
+            Some(query) => match store.search_downloads(query, DOWNLOAD_LISTING_LIMIT) {
+                Ok(downloads) => downloads,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the download search failed ({err}); the shelf \
+                         renders empty"
+                    );
+                    Vec::new()
+                }
+            },
+            None => match store.downloads(DOWNLOAD_LISTING_LIMIT) {
+                Ok(downloads) => downloads,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the download shelf listing read failed ({err}); the shelf \
+                         renders empty"
+                    );
+                    Vec::new()
+                }
+            },
         },
     };
-    rowser_ui::downloads::listing_html(&rowser_ui::downloads::entries_from_downloads(&downloads))
+    rowser_ui::downloads::listing_html(
+        &rowser_ui::downloads::entries_from_downloads(&downloads),
+        query,
+    )
 }
 
 /// Records one visit of the presented page (D137 — the D136 history
@@ -3575,7 +3745,7 @@ pub(crate) fn run(
         let connector = Arc::new(SocketConnector::new(bundled_roots()));
         let nav = Navigation::with_jar(connector.clone(), jar);
         let listing_store = open_profile_storage();
-        let listing_html = download_listing_html(listing_store.as_ref());
+        let listing_html = download_listing_html(listing_store.as_ref(), None);
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -3713,6 +3883,7 @@ pub(crate) fn run(
         framebuffer,
         history_page: history,
         bookmarks_page: bookmarks,
+        downloads_page: downloads,
     };
     // D137: the URL entry's initial page records its visit — the same
     // recording-site shape the in-window navigation rides (the
@@ -3907,6 +4078,8 @@ pub(crate) fn run_wpt(
         history_page: false,
         // D140: likewise for the internal bookmark listing.
         bookmarks_page: false,
+        // D144: likewise for the internal download shelf.
+        downloads_page: false,
     };
     // 5. The bounded tick loop: probe → budget → tick → sleep until the
     //    next wake (capped by the remaining budget). The verdict probe
@@ -4103,6 +4276,8 @@ mod tests {
             history_page: false,
             // D140: likewise for the internal bookmark listing.
             bookmarks_page: false,
+            // D144: likewise for the internal download shelf.
+            downloads_page: false,
         }
     }
 
@@ -8925,6 +9100,7 @@ mod tests {
             base_url: None,
             history_page: true,
             bookmarks_page: false,
+            downloads_page: false,
             csp: None,
             csp_report_only: None,
             storage,
@@ -9192,6 +9368,7 @@ mod tests {
             base_url: None,
             history_page: false,
             bookmarks_page: true,
+            downloads_page: false,
             csp: None,
             csp_report_only: None,
             storage,
@@ -9500,14 +9677,14 @@ mod tests {
         );
     }
 
-    // --- Download shelf UI (leg 136, D143) ------------------------------------
+    // --- Download shelf UI (leg 136, D143 + leg 137, D144) -------------------
     //
     // The display-side consumer of the D142 download store: the windowed
     // download shelf listing (the `--downloads` entry's page — the
-    // D138/D140 listing shape's sibling). The v0 shelf carries no forms
-    // (the store carries no search surface; the per-row delete rides the
-    // D141 sibling shape as a recorded refinement) and no row anchors
-    // (the open affordance rides the download manager's leg).
+    // D138/D140 listing shape's sibling). The shelf carries the search
+    // form + the per-row delete forms (the D138/D140/D141 sibling shapes)
+    // and no row anchors (the open affordance rides the download
+    // manager's leg).
 
     /// Seeds one download into the store and returns its ULID id (the
     /// leg-136 test fixture shape — the D142 API).
@@ -9519,12 +9696,13 @@ mod tests {
 
     /// Builds a windowed app presenting the internal download shelf page
     /// (leg 136 — the test shape): the store seeds the shelf (injected —
-    /// the real profile never rides, the D137 posture). The shelf builds
+    /// the real profile never rides, the D137 posture), and the
+    /// `downloads_page` marker arms the form intercept. The shelf builds
     /// through the same `download_listing_html` + `build_script_surface`
-    /// shape the `--downloads` entry rides. The v0 shelf carries no row
+    /// shape the `--downloads` entry rides. The shelf carries no row
     /// anchors, so no navigation surface rides.
     fn downloads_app(store: Storage) -> WindowApp {
-        let listing = download_listing_html(Some(&store));
+        let listing = download_listing_html(Some(&store), None);
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
@@ -9560,6 +9738,7 @@ mod tests {
             base_url: None,
             history_page: false,
             bookmarks_page: false,
+            downloads_page: true,
             csp: None,
             csp_report_only: None,
             storage,
@@ -9600,6 +9779,7 @@ mod tests {
             .expect("the terminal write lands");
         seed_download(&store, "https://example.test/b", "b.bin", 1000);
         let app = downloads_app(store);
+        assert!(app.downloads_page, "the marker arms the form intercept");
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
         assert!(text.contains("DOWNLOADS"), "the header rides: {text}");
@@ -9630,14 +9810,125 @@ mod tests {
 
     #[test]
     fn should_present_the_empty_state_when_no_downloads_exist() {
-        // The empty state (D143): the empty band rides (the v0 shelf
-        // carries no forms — the search/delete surfaces ride their
-        // recorded refinements).
+        // The empty state (D144): the empty band rides with the search
+        // form still reachable (the D138/D140 shape — the search stays
+        // reachable on an empty shelf); no delete form rides (the D141
+        // lesson: the assertion rides the button absence).
         let app = downloads_app(memory_store());
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
         assert!(text.contains("NO DOWNLOADS"), "the empty band: {text}");
         assert!(!text.contains("bytes"), "no download rows ride: {text}");
+        assert!(text.contains("SEARCH"), "the search form rides: {text}");
+        assert!(
+            !text.contains("REMOVE"),
+            "no delete button rides the empty listing: {text}"
+        );
+    }
+
+    #[test]
+    fn should_rerender_the_listing_for_a_typed_download_search() {
+        // The search intercept (D144 — the D140 sibling shape): typing a
+        // query into the search input and pressing Enter re-renders the
+        // listing for the query — no fetch rides the form (the page is
+        // internal — the intercept precedes the navigation check, and
+        // the helper carries no navigation surface at all), the
+        // non-matching rows drop, and the query bakes into the
+        // re-rendered input's value (the D138 shape).
+        let store = memory_store();
+        seed_download(&store, "https://example.test/a", "a.bin", 0);
+        seed_download(&store, "https://other.test/b", "b.bin", 1000);
+        let mut app = downloads_app(store);
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the search input focuses");
+        app.apply_key(&Key::Character("other".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            !text.contains("a.bin"),
+            "the non-matching row drops: {text}"
+        );
+        assert!(text.contains("b.bin"), "the matching row rides: {text}");
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("other"),
+            "the query bakes into the re-rendered input"
+        );
+    }
+
+    #[test]
+    fn should_remove_the_download_on_the_delete_action() {
+        // The delete intercept (D144 — the D141 sibling shape): the row
+        // delete form's action token carries the download's ULID id
+        // after the [`DOWNLOAD_DELETE_FORM_ACTION`] prefix (the hidden
+        // input does not submit — the D71 v0 limit — so the id rides the
+        // action itself). The intercept removes the row by id and
+        // re-renders the listing.
+        let store = memory_store();
+        seed_download(&store, "https://example.test/a", "a.bin", 0);
+        seed_download(&store, "https://example.test/b", "b.bin", 0);
+        let seeded = store.downloads(10).expect("the seed must land").clone();
+        assert_eq!(seeded.len(), 2, "both downloads seed");
+        // The newest-first order (D142): the first row is `b`.
+        let drop_id = seeded[0].id.clone();
+        let mut app = downloads_app(store);
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_DELETE_FORM_ACTION}:{drop_id}")),
+            method: None,
+        });
+        let remaining = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(remaining.len(), 1, "the removed row is gone");
+        assert_eq!(
+            remaining[0].url, "https://example.test/a",
+            "the survivor rides"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("a.bin"),
+            "the re-rendered listing carries the survivor: {text}"
+        );
+        assert!(
+            !text.contains("b.bin"),
+            "the re-rendered listing drops the removed row: {text}"
+        );
+    }
+
+    #[test]
+    fn should_survive_a_download_delete_action_with_no_id() {
+        // The empty-id guard (D144 — the D141 sibling): the delete
+        // action `rowser-downloads:delete:` carries no id after the
+        // colon — the intercept reports and the page survives (the D26
+        // posture: no store call, no re-render).
+        let store = memory_store();
+        seed_download(&store, "https://example.test/a", "a.bin", 0);
+        let mut app = downloads_app(store);
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_DELETE_FORM_ACTION}:")),
+            method: None,
+        });
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(downloads.len(), 1, "the store stays untouched");
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(
+            text.contains("a.bin"),
+            "the presented listing survives: {text}"
+        );
     }
 
     #[test]
