@@ -4,8 +4,13 @@
 //! features.md C4's listing half): [`history`] maps the D136 visit store's
 //! rows onto the windowed history page's document — the UTC timestamp
 //! formatting, the label fallback, and the escaped listing HTML the
-//! windowed presentation rides. The rest of the crate stays the Phase 0
+//! windowed presentation rides. The bookmark listing's display layer
+//! landed with leg 133 (D140 — features.md C5's listing half): [`bookmarks`]
+//! maps the D139 bookmark store's rows onto the windowed bookmark page's
+//! document — the same label fallback, the D138 timestamp formatting,
+//! and the escaped listing HTML. The rest of the crate stays the Phase 0
 //! skeleton — see docs/from-scratch-plan.md §2 (crate table) and
 //! docs/decisions.md (tiers).
 
+pub mod bookmarks;
 pub mod history;

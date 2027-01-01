@@ -253,8 +253,9 @@ pub fn listing_html(entries: &[HistoryEntry], query: Option<&str>) -> String {
 /// Escapes the document's text/attribute characters (`&`, `<`, `>`, `"`
 /// — the character-reference shape the tokenizer decodes back). The
 /// single quote stays verbatim (no single-quoted attribute rides the
-/// generated document).
-fn escape_html(text: &str) -> String {
+/// generated document). Crate-internal: the D140 bookmark listing rides
+/// the same escape (one source for the generated documents).
+pub(crate) fn escape_html(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {

@@ -103,6 +103,10 @@ use rowser_script::{
 };
 use rowser_shell::{NavError, Navigation, NavigationResult};
 use rowser_storage::{Storage, StorageError};
+use rowser_ui::bookmarks::{
+    SEARCH_FORM_ACTION as BOOKMARK_SEARCH_FORM_ACTION,
+    SEARCH_QUERY_FIELD as BOOKMARK_SEARCH_QUERY_FIELD,
+};
 use rowser_ui::history::{CLEAR_FORM_ACTION, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD};
 
 use crate::content::{self, ContentError, Page};
@@ -250,6 +254,14 @@ struct WindowApp {
     /// document-source page; a navigation resets it (the listing never
     /// outlives the page that built from it).
     history_page: bool,
+    /// Whether the window presents the internal bookmark listing page
+    /// (leg 133, D140 — features.md C5's listing half): the page builds
+    /// from the D139 bookmark store and the form submissions intercept —
+    /// the search form re-renders the listing instead of navigating (the
+    /// page is internal: no fetch target). `false` for every
+    /// document-source page; a navigation resets it (the listing never
+    /// outlives the page that built from it).
+    bookmarks_page: bool,
     /// The presented document's enforced Content Security Policy (leg 74,
     /// D82): delivered from the document's response headers, reset on
     /// every navigation (a policy never outlives the document that
@@ -1234,10 +1246,11 @@ impl WindowApp {
     /// submits its form after the dispatch — leg 63, D71's ordering
     /// posture — the D68/D70 dispatch-first shape); Enter activates a
     /// focused link (leg 62, D70 — the keyboard shape of the D68 windowed
-    /// link navigation); otherwise the navigation keys scroll the page
-    /// (D37). The focused-control checks read the laid-out tree through
-    /// [`hit::run_at`], so the placeholder (no page) and plain text never
-    /// capture.
+    /// link navigation); otherwise `b` bookmarks the presented page (leg
+    /// 133, D140 — the add affordance); otherwise the navigation keys
+    /// scroll the page (D37). The focused-control checks read the laid-out
+    /// tree through [`hit::run_at`], so the placeholder (no page) and plain
+    /// text never capture.
     fn apply_key(&mut self, key: &Key) {
         if self.focused_is_text_editable() {
             if matches!(key, Key::Named(NamedKey::Enter)) {
@@ -1272,8 +1285,62 @@ impl WindowApp {
             // not a link activation key — parity: Space scrolls the page
             // on a focused link in Firefox/Chrome (recorded refinement).
             self.activate_focused_link();
+        } else if Self::is_bookmark_key(key) {
+            // Leg 133 (D140): the add affordance — `b` bookmarks the
+            // presented page (the star-button analog in the chrome-less
+            // v0; the browser's Ctrl+D/Ctrl+B combo rides a refinement —
+            // the winit 0.30 seam does not expose Ctrl to the logical
+            // key).
+            self.bookmark_current_page();
         } else if let Some(input) = Self::scroll_input(key) {
             self.apply_scroll(input);
+        }
+    }
+
+    /// Whether the pressed key is the bookmark key (leg 133, D140): the
+    /// `b` character, case-insensitive — the add affordance's v0 shape.
+    fn is_bookmark_key(key: &Key) -> bool {
+        matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("b"))
+    }
+
+    /// Bookmarks the presented page (leg 133, D140 — the add affordance):
+    /// the base URL + the presented document's title ride the D139
+    /// store's `add_bookmark` (the host-driven wall time — the D68
+    /// posture; the title read is the D137 `document_title` shape).
+    ///
+    /// Fail-open gates (the D26/D79 postures — the D137 recording-site
+    /// siblings): no base URL (the file/default/internal entries — no
+    /// page to bookmark) reports and survives; an empty host (the opaque
+    /// shape — the D56 fail-closed class; the parser rejects empty hosts,
+    /// so the gate rides defensive) records nothing; an absent store
+    /// (the open already reported) records nothing. A failed record
+    /// reports and the window survives (the D26 posture).
+    fn bookmark_current_page(&mut self) {
+        let Some(url) = self.base_url.clone() else {
+            eprintln!("rowser-app: nothing to bookmark — the presented page carries no URL");
+            return;
+        };
+        if url.host.is_empty() {
+            // The opaque shape carries no host (the D56 fail-closed
+            // class — the parser rejects empty hosts, so this gate
+            // rides defensive).
+            return;
+        }
+        let Some(storage) = self.storage.as_ref() else {
+            // The store open already reported (the D26 degrade) — the
+            // bookmark records nowhere; the window survives.
+            return;
+        };
+        let title = self
+            .page
+            .as_ref()
+            .and_then(|page| document_title(page.document()));
+        let url_text = url.to_string();
+        if let Err(err) = storage.add_bookmark(&url_text, title.as_deref(), wall_now_ms()) {
+            eprintln!(
+                "rowser-app: the bookmark of {url_text} did not record ({err}); \
+                 the window survives"
+            );
         }
     }
 
@@ -1415,6 +1482,13 @@ impl WindowApp {
         // internal: no fetch target, no base URL to submit to).
         if self.history_page {
             self.submit_history_form(facts);
+            return;
+        }
+        // D140: the internal bookmark page's forms never navigate — the
+        // search intercept re-renders the listing (the same internal-page
+        // posture as the history listing).
+        if self.bookmarks_page {
+            self.submit_bookmarks_form(facts);
             return;
         }
         if self.navigation.is_none() {
@@ -1589,6 +1663,97 @@ impl WindowApp {
             Err(err) => {
                 eprintln!(
                     "rowser-app: the history listing's script surface failed to build \
+                     ({err}); the presented page survives"
+                );
+                return;
+            }
+        };
+        self.page = Some(page);
+        self.script = Some(script);
+        self.script_epoch = Instant::now();
+        self.realm_signature = Some(realm_signature);
+        self.storage_origin = bound_origin;
+        self.cookie_host = cookie_host;
+        self.scroll = scroll;
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        self.present();
+    }
+
+    /// Handles one form submission on the internal bookmark listing page
+    /// (D140): the search action re-renders the listing for the submitted
+    /// query. The action token decides (the generated document's search
+    /// form carries the `rowser_ui::bookmarks` constant — the single
+    /// source); an unknown or missing token reports and the page survives
+    /// (the D26 posture — the D138 sibling shape). The listing carries no
+    /// clear form (the D139 store has no bookmark clear-all surface).
+    /// The query value rides the laid-out form data (the seed value or
+    /// the live edit — the D71 collection shape).
+    fn submit_bookmarks_form(&mut self, facts: &rowser_layout::FormFacts) {
+        match facts.action.as_deref() {
+            Some(BOOKMARK_SEARCH_FORM_ACTION) => {
+                let query = self
+                    .page
+                    .as_ref()
+                    .map(|page| {
+                        submit::collect_form_data(&page.result().root, &self.form, facts.form_index)
+                    })
+                    .and_then(|pairs| {
+                        pairs
+                            .into_iter()
+                            .find(|(name, _)| name == BOOKMARK_SEARCH_QUERY_FIELD)
+                            .map(|(_, value)| value)
+                    });
+                self.present_bookmarks_listing(query.as_deref());
+            }
+            Some(other) => eprintln!(
+                "rowser-app: the bookmark page's form carried an unknown action ({other}); \
+                 the page survives"
+            ),
+            None => eprintln!(
+                "rowser-app: the bookmark page's form carried no action; the page survives"
+            ),
+        }
+    }
+
+    /// Re-presents the internal bookmark listing page (D140): rebuilds the
+    /// listing HTML (the query-aware read — the search when the query is
+    /// present, the plain listing otherwise), rebuilds the page + the
+    /// script surface, and resets the interaction state (the D68
+    /// navigation posture — the D138 sibling shape). The bookmark realm
+    /// is unbound (no origin, no cookie, no history entry — the D79
+    /// rationale extends), so no writes drain before the swap. The
+    /// presentation rebuilds from the store's state.
+    fn present_bookmarks_listing(&mut self, query: Option<&str>) {
+        let html = bookmark_listing_html(self.storage.as_ref(), query);
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, height) = self.canvas;
+        let page = match content::build(&html, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the bookmark listing rebuild failed ({err}); the presented \
+                     page survives"
+                );
+                return;
+            }
+        };
+        let scroll = ScrollState::new(page.content_height(), height as f32);
+        let (script, bound_origin, cookie_host, realm_signature) = match build_script_surface(
+            page.document(),
+            "the bookmarks page",
+            None,
+            self.navigation.as_mut(),
+            &mut self.storage,
+            &mut self.session_storage,
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the bookmark listing's script surface failed to build \
                      ({err}); the presented page survives"
                 );
                 return;
@@ -2201,6 +2366,10 @@ impl WindowApp {
         // the form intercept never rides a document-source page (the
         // listing never outlives the page that built from it).
         self.history_page = false;
+        // D140: the navigation replaces the internal bookmark listing
+        // (the same posture — the listing never outlives the page that
+        // built from it).
+        self.bookmarks_page = false;
         self.csp = csp;
         self.csp_report_only = csp_report_only;
         self.page = Some(page);
@@ -2863,6 +3032,53 @@ fn history_listing_html(storage: Option<&Storage>, query: Option<&str>) -> Strin
     rowser_ui::history::listing_html(&rowser_ui::history::entries_from_visits(&visits), query)
 }
 
+/// The bookmark listing's row cap (D140 v0 — the listing reads at most
+/// this many bookmarks; pagination rides a measured need — the D138
+/// history cap's sibling). The store's limit cuts at the query level
+/// (D139).
+const BOOKMARK_LISTING_LIMIT: usize = 200;
+
+/// Builds the windowed bookmark listing's HTML from the store's current
+/// state (D140): the query-aware read — [`Storage::search_bookmarks`]
+/// when the query is present (the empty query matches every bookmark —
+/// the D139 browser shape), [`Storage::bookmarks`] otherwise — capped at
+/// [`BOOKMARK_LISTING_LIMIT`], mapped through the display layer
+/// (`rowser_ui::bookmarks` — the D140 pure surface). Report-and-continue
+/// (the D26 posture): a failed read reports and the listing renders
+/// empty; no store (the open already reported — the D26 degrade) renders
+/// the empty state without a second report.
+fn bookmark_listing_html(storage: Option<&Storage>, query: Option<&str>) -> String {
+    let bookmarks = match storage {
+        None => Vec::new(),
+        Some(store) => match query {
+            Some(query) => match store.search_bookmarks(query, BOOKMARK_LISTING_LIMIT) {
+                Ok(bookmarks) => bookmarks,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the bookmark search failed ({err}); the listing \
+                         renders empty"
+                    );
+                    Vec::new()
+                }
+            },
+            None => match store.bookmarks(BOOKMARK_LISTING_LIMIT) {
+                Ok(bookmarks) => bookmarks,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the bookmark listing read failed ({err}); the \
+                         listing renders empty"
+                    );
+                    Vec::new()
+                }
+            },
+        },
+    };
+    rowser_ui::bookmarks::listing_html(
+        &rowser_ui::bookmarks::entries_from_bookmarks(&bookmarks),
+        query,
+    )
+}
+
 /// Records one visit of the presented page (D137 — the D136 history
 /// store's first consumer): the site key is the URL's host (the
 /// D136-recorded v0 producer shape — the eTLD+1/registrable-domain
@@ -3161,9 +3377,11 @@ fn wall_now_ms() -> u64 {
 
 /// Presents the embedded default start page (D50), the real content of the
 /// HTML file at `html` when given (leg 17, D36), the document fetched
-/// from `url` (leg 61, D69), or the internal history listing built from
+/// from `url` (leg 61, D69), the internal history listing built from
 /// the D136 visit store when `history` is set (leg 131, D138 — features.md
-/// C4's listing half), through the wgpu
+/// C4's listing half), or the internal bookmark listing built from
+/// the D139 bookmark store when `bookmarks` is set (leg 133, D140 —
+/// features.md C5's listing half), through the wgpu
 /// backend when a usable GPU exists; otherwise keeps the plain empty
 /// window (D4 fallback). The page's script surface (engine + hydration,
 /// D60) resolves with it — fail-fast. `initial_scroll` (px) is the starting
@@ -3186,6 +3404,7 @@ pub(crate) fn run(
     url: Option<&Url>,
     initial_scroll: f32,
     history: bool,
+    bookmarks: bool,
 ) -> Result<(), WindowError> {
     // Resolve the document before the event loop starts (D36/D50/D69): a
     // missing, unreadable, unfetchable, or invalid page fails fast with a
@@ -3222,6 +3441,36 @@ pub(crate) fn run(
         let nav = Navigation::with_jar(connector.clone(), jar);
         let listing_store = open_profile_storage();
         let listing_html = history_listing_html(listing_store.as_ref(), None);
+        let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
+        (
+            page,
+            scroll,
+            framebuffer,
+            Some(nav),
+            None,
+            cookie_path,
+            saved_revision,
+            None,
+            None,
+            Some(connector),
+        )
+    } else if bookmarks {
+        // D140: the bookmark entry — the windowed page presents the
+        // internal listing built from the D139 bookmark store. The
+        // profile store opens like the history entry's (the open reports
+        // and the listing renders the empty state when it fails — the
+        // D26 degrade); the navigation surface rides so the listing's
+        // row anchors navigate like any page's links (the D68 wiring).
+        // The listing itself carries no URL: no base URL (the recorded
+        // row hrefs are absolute), no cookie binding, no visit recorded
+        // for its own presentation.
+        let cookie_path = profile_cookies_path();
+        let jar = load_profile_cookies(cookie_path.as_deref());
+        let saved_revision = jar.revision();
+        let connector = Arc::new(SocketConnector::new(bundled_roots()));
+        let nav = Navigation::with_jar(connector.clone(), jar);
+        let listing_store = open_profile_storage();
+        let listing_html = bookmark_listing_html(listing_store.as_ref(), None);
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -3298,6 +3547,10 @@ pub(crate) fn run(
         // (the internal page's origin label, the file/default shape's
         // sibling).
         "the history page".to_owned()
+    } else if bookmarks {
+        // D140: the bookmark entry's label — the same internal-page
+        // posture.
+        "the bookmarks page".to_owned()
     } else {
         match (url, html) {
             (Some(url), _) => url.to_string(),
@@ -3350,6 +3603,7 @@ pub(crate) fn run(
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         framebuffer,
         history_page: history,
+        bookmarks_page: bookmarks,
     };
     // D137: the URL entry's initial page records its visit — the same
     // recording-site shape the in-window navigation rides (the
@@ -3542,6 +3796,8 @@ pub(crate) fn run_wpt(
         // D138: the WPT runner's page is never the internal history
         // listing — the form intercept stays off.
         history_page: false,
+        // D140: likewise for the internal bookmark listing.
+        bookmarks_page: false,
     };
     // 5. The bounded tick loop: probe → budget → tick → sleep until the
     //    next wake (capped by the remaining budget). The verdict probe
@@ -3608,6 +3864,7 @@ mod tests {
             Some(Path::new("/nonexistent/rowser-page.html")),
             None,
             0.0,
+            false,
             false,
         )
         .expect_err("a missing HTML file must fail the run");
@@ -3733,6 +3990,8 @@ mod tests {
             // D138: the fixture pages are never the internal history
             // listing — the form intercept stays off.
             history_page: false,
+            // D140: likewise for the internal bookmark listing.
+            bookmarks_page: false,
         }
     }
 
@@ -7485,7 +7744,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let err = run(None, None, Some(&url), 0.0, false)
+        let err = run(None, None, Some(&url), 0.0, false, false)
             .expect_err("an unreachable URL must fail the run");
         assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
     }
@@ -8504,6 +8763,12 @@ mod tests {
     const PROBE_SEARCH_Y: f64 = 105.0;
     const PROBE_LINK_X: f64 = 40.0;
     const PROBE_LINK_Y: f64 = 150.0;
+    // The leg-133 probe settled the input-probe coordinates (the D39
+    // measure-before-derive discipline): the bare `<body><input>` page's
+    // empty-value intrinsic box covers the D64 button geometry's point —
+    // the input sits at the body's pen (x ~2.. × y 0..16).
+    const PROBE_INPUT_X: f64 = 5.0;
+    const PROBE_INPUT_Y: f64 = 8.0;
 
     /// Builds a windowed app presenting the internal history listing page
     /// (D138 — the test shape): the store seeds the listing (injected —
@@ -8548,6 +8813,7 @@ mod tests {
             navigation,
             base_url: None,
             history_page: true,
+            bookmarks_page: false,
             csp: None,
             csp_report_only: None,
             storage,
@@ -8754,5 +9020,290 @@ mod tests {
             visits[0].visited_at_ms > visits[1].visited_at_ms,
             "the navigated visit (host wall time) is newest"
         );
+    }
+
+    // --- Bookmark consumer wiring (leg 133, D140) -------------------------------
+    //
+    // The D139 bookmark store's consumers: the windowed bookmark listing
+    // (the `--bookmarks` entry's page — the D138 history-listing shape)
+    // and the add affordance (the `b` key bookmarks the presented page —
+    // the star-button analog in the chrome-less v0).
+
+    /// Seeds one bookmark into the store (the D140 test fixture shape —
+    /// the D139 API).
+    fn seed_bookmark(store: &Storage, url: &str, title: Option<&str>, created_at_ms: u64) {
+        store
+            .add_bookmark(url, title, created_at_ms)
+            .expect("the bookmark must add");
+    }
+
+    /// Builds a windowed app presenting the internal bookmark listing page
+    /// (D140 — the test shape): the store seeds the listing (injected —
+    /// the real profile never rides, the D137 posture), the optional
+    /// navigation surface serves the row anchors' clicks, and the
+    /// `bookmarks_page` marker arms the form intercept. The listing builds
+    /// through the same `bookmark_listing_html` + `build_script_surface`
+    /// shape the `--bookmarks` entry rides.
+    fn bookmarks_app(store: Storage, navigation: Option<Navigation>) -> WindowApp {
+        let listing = bookmark_listing_html(Some(&store), None);
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let page =
+            content::build(&listing, SAMPLE_WIDTH, &text).expect("the pipeline must not fail");
+        let scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
+        let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        let mut storage = Some(store);
+        let mut session = BTreeMap::new();
+        let mut navigation = navigation;
+        let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
+            page.document(),
+            "the bookmarks page",
+            None,
+            navigation.as_mut(),
+            &mut storage,
+            &mut session,
+        )
+        .expect("the script surface builds");
+        WindowApp {
+            deadline: None,
+            failure: None,
+            window: None,
+            window_id: None,
+            renderer: None,
+            degraded: false,
+            page: Some(page),
+            script: Some(script),
+            script_epoch: Instant::now(),
+            realm_signature: Some(realm_signature),
+            navigation,
+            base_url: None,
+            history_page: false,
+            bookmarks_page: true,
+            csp: None,
+            csp_report_only: None,
+            storage,
+            storage_origin: bound_origin,
+            session_storage: session,
+            cookie_host,
+            cookie_path: None,
+            cookies_saved_revision: 0,
+            ws_connector: None,
+            ws_sessions: Vec::new(),
+            scroll,
+            focus: FocusState::new(),
+            form: FormState::new(),
+            cursor: None,
+            surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            framebuffer,
+        }
+    }
+
+    #[test]
+    fn should_present_the_bookmarks_listing_from_the_store() {
+        // The listing presentation (D140): the store's bookmarks ride as
+        // rows — the label (the title with the URL fallback), the
+        // formatted times — newest-first (the store's order, D139).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        seed_bookmark(&store, "https://example.test/b", None, 1000);
+        let app = bookmarks_app(store, None);
+        assert!(app.bookmarks_page, "the marker arms the form intercept");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(text.contains("BOOKMARKS"), "the header rides: {text}");
+        assert!(
+            text.contains("A page"),
+            "the titled row's label rides: {text}"
+        );
+        assert!(
+            text.contains("https://example.test/b"),
+            "the titleless row's label rides: {text}"
+        );
+        assert!(
+            text.contains("1970-01-01 00:00:00") && text.contains("1970-01-01 00:00:01"),
+            "the formatted times ride: {text}"
+        );
+        let newer = text
+            .find("https://example.test/b")
+            .expect("the newer row's label rides");
+        let older = text.find("A page").expect("the older row's label rides");
+        assert!(newer < older, "the newer bookmark lists first: {text}");
+    }
+
+    #[test]
+    fn should_present_the_empty_state_when_no_bookmarks_are_saved() {
+        // The empty state (D140): the empty band rides with the search
+        // form still reachable (the D138 shape — the listing carries no
+        // clear form: the D139 store has no bookmark clear-all surface).
+        let app = bookmarks_app(memory_store(), None);
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO BOOKMARKS SAVED"),
+            "the empty band: {text}"
+        );
+        assert!(text.contains("SEARCH"), "the search form rides: {text}");
+        assert!(
+            !text.contains("CLEAR"),
+            "the listing carries no clear form: {text}"
+        );
+    }
+
+    #[test]
+    fn should_rerender_the_listing_for_a_typed_bookmark_search() {
+        // The search intercept (D140): typing a query into the search
+        // input and pressing Enter re-renders the listing for the query
+        // — no fetch rides the form (the page is internal), the
+        // non-matching rows drop, and the query bakes into the
+        // re-rendered input's value (the D138 shape).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        seed_bookmark(&store, "https://other.test/b", None, 1000);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the search input focuses");
+        app.apply_key(&Key::Character("other".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            !text.contains("A page"),
+            "the non-matching row drops: {text}"
+        );
+        assert!(
+            text.contains("https://other.test/b"),
+            "the matching row rides: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("other"),
+            "the query bakes into the re-rendered input"
+        );
+    }
+
+    #[test]
+    fn should_navigate_to_a_bookmark_row_link() {
+        // The row anchor's click (D140 over the D68 wiring): the link
+        // navigates through the navigation surface, the windowed state
+        // rebuilds over the fetched page, the listing marker resets (the
+        // form intercept never rides a document-source page), and the
+        // navigation records the visit (the D137 convergence rides — the
+        // injected store keeps the real profile out).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        let (mock, captured) = NavMock::new(&[("https://example.test/a", "<b>ABC</b>")]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        app.cursor = Some(PhysicalPosition::new(PROBE_LINK_X, PROBE_LINK_Y));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the row anchor navigated");
+        assert_eq!(requests[0].0, "https://example.test/a");
+        assert!(
+            !app.bookmarks_page,
+            "the navigation resets the listing marker"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(
+            document_text(page.document()),
+            "ABC",
+            "the fetched page presents"
+        );
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the listing must land");
+        assert_eq!(
+            visits.len(),
+            1,
+            "the navigation records its visit (the seeded bookmark rides \
+             the bookmarks table — the D139 concern isolation)"
+        );
+        assert_eq!(
+            visits[0].url, "https://example.test/a",
+            "the navigated visit"
+        );
+    }
+
+    #[test]
+    fn should_bookmark_the_presented_page_when_b_is_pressed() {
+        // The add affordance (D140): `b` bookmarks the presented page —
+        // the base URL + the document's title ride the D139 store's
+        // `add_bookmark` (the host-driven wall time — the D68 posture).
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<html><head><title>The Page</title></head><body>HI</body></html>",
+            mock,
+            Some(Url::parse("https://example.test/page").expect("the url must parse")),
+        );
+        app.apply_key(&Key::Character("b".into()));
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(bookmarks.len(), 1, "the bookmark must record exactly once");
+        assert_eq!(bookmarks[0].url, "https://example.test/page");
+        assert_eq!(bookmarks[0].title.as_deref(), Some("The Page"));
+        assert!(bookmarks[0].created_at_ms > 0, "the host wall time rides");
+    }
+
+    #[test]
+    fn should_not_bookmark_when_the_page_carries_no_url() {
+        // The fail-open gate (D140 — the D137 recording-site sibling):
+        // the file/default/internal entries carry no URL to bookmark —
+        // the add records nothing and the window survives.
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<body>HI</body>", mock, None);
+        app.apply_key(&Key::Character("b".into()));
+        assert!(
+            app.storage
+                .as_ref()
+                .expect("the injected store must be present")
+                .bookmarks(10)
+                .expect("the listing must land")
+                .is_empty(),
+            "the URL-less page records no bookmark"
+        );
+    }
+
+    #[test]
+    fn should_not_bookmark_while_a_text_input_is_focused() {
+        // The branch ordering (D140): a focused text-editable captures
+        // the key (form editing — the leg 24/63 posture) before the
+        // bookmark key reads, so `b` types into the input instead of
+        // bookmarking the page.
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<html><head><title>The Page</title></head><body><input></body></html>",
+            mock,
+            Some(Url::parse("https://example.test/page").expect("the url must parse")),
+        );
+        app.cursor = Some(PhysicalPosition::new(PROBE_INPUT_X, PROBE_INPUT_Y));
+        app.apply_click();
+        assert!(app.focus.focused().is_some(), "the input focuses");
+        app.apply_key(&Key::Character("b".into()));
+        assert!(
+            app.storage
+                .as_ref()
+                .expect("the injected store must be present")
+                .bookmarks(10)
+                .expect("the listing must land")
+                .is_empty(),
+            "the editing key never bookmarks"
+        );
+        assert!(app.focus.focused().is_some(), "the focus survives the edit");
     }
 }
