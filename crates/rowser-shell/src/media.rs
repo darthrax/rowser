@@ -50,6 +50,11 @@ pub enum MediaLoadError {
     UnsupportedScheme(String),
     /// Reading the `file:` resource failed (bad path, permissions, IO).
     FileRead(std::io::Error),
+    /// The resource needs a fetch client and the window carries none (the
+    /// file/default-entry posture — the D76 client-less class: the
+    /// `data:`/`file:` bands ride without one; the http(s) band fails
+    /// closed).
+    NoClient,
     /// The http(s) fetch failed (connector/transport error).
     Fetch(NetError),
     /// The http(s) fetch settled with a non-2xx status.
@@ -68,6 +73,10 @@ impl fmt::Display for MediaLoadError {
                 write!(f, "the media source scheme {scheme:?} is not fetchable")
             }
             Self::FileRead(err) => write!(f, "failed to read the media file: {err}"),
+            Self::NoClient => write!(
+                f,
+                "the media resource needs a fetch client; none is bound to the window"
+            ),
             Self::Fetch(err) => write!(f, "failed to fetch the media resource: {err}"),
             Self::UnexpectedStatus(status) => {
                 write!(f, "the media fetch returned status {status}")
@@ -98,11 +107,15 @@ pub struct MediaResource {
 /// 2xx band gates; the body rides raw), `file:` reads the filesystem
 /// path (the v0 `localhost` host shape; the path rides as stored).
 /// `now_ms` is the host-driven wall time the fetch rides (the D56/D66
-/// posture). Every failure shape fails closed ([`MediaLoadError`]).
+/// posture). `client` is the fetch client — `None` for the windowless
+/// posture (the file/default entries carry no navigation surface — the
+/// D76 client-less class: the `data:`/`file:` bands ride; the http(s)
+/// band fails closed as [`MediaLoadError::NoClient`]). Every failure
+/// shape fails closed ([`MediaLoadError`]).
 pub fn load_media_resource(
     source: &MediaSource,
     base: Option<&Url>,
-    client: &mut Client,
+    client: Option<&mut Client>,
     now_ms: u64,
 ) -> Result<MediaResource, MediaLoadError> {
     match source {
@@ -126,15 +139,19 @@ pub fn load_media_resource(
 }
 
 /// Fetches a resolved URL by scheme: the http(s) band rides the raw GET
-/// over the client (the 2xx gate); `file:` reads the path; anything
-/// else fails closed as unsupported.
+/// over the client (the 2xx gate — `None` fails closed as
+/// [`MediaLoadError::NoClient`]); `file:` reads the path (no client);
+/// anything else fails closed as unsupported.
 fn fetch_resolved(
     url: &Url,
-    client: &mut Client,
+    client: Option<&mut Client>,
     now_ms: u64,
 ) -> Result<MediaResource, MediaLoadError> {
     match url.scheme.as_str() {
         "http" | "https" => {
+            let Some(client) = client else {
+                return Err(MediaLoadError::NoClient);
+            };
             let request = Request::new(Method::Get, url.clone());
             let response = client
                 .fetch(&request, now_ms)
@@ -231,7 +248,15 @@ mod tests {
         let mut client = client_for(connector);
         let base = base.map(|b| Url::parse(b).expect("base parses"));
         let source = MediaSource::parse(source).expect("source parses");
-        load_media_resource(&source, base.as_ref(), &mut client, 0)
+        load_media_resource(&source, base.as_ref(), Some(&mut client), 0)
+    }
+
+    /// Loads without a client (the file/default-entry posture — the D76
+    /// client-less class: the `data:`/`file:` bands ride; the http(s) band
+    /// fails closed).
+    fn load_without_client(source: &str) -> Result<MediaResource, MediaLoadError> {
+        let source = MediaSource::parse(source).expect("source parses");
+        load_media_resource(&source, None, None, 0)
     }
 
     /// The tiny WAV fixture (the D168/D169 test shape — PCM, 1 channel,
@@ -298,6 +323,28 @@ mod tests {
     fn should_fail_when_source_is_empty() {
         let error = load("", None, &[]).expect_err("empty source fails");
         assert!(matches!(error, MediaLoadError::EmptySource));
+    }
+
+    // --- the client-less shapes (the file/default-entry posture) -----------
+
+    #[test]
+    fn should_fail_http_source_without_a_client() {
+        let error = load_without_client("http://example.test/tone.wav")
+            .expect_err("http rides no client-less shape");
+        assert!(
+            matches!(error, MediaLoadError::NoClient),
+            "expected NoClient, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_load_inline_data_resource_without_a_client() {
+        let encoded = base64_of(b"abc");
+        let resource = load_without_client(&format!("data:audio/wav;base64,{encoded}")).expect(
+            "the data url loads client-less — the file/default entries carry no navigation surface",
+        );
+        assert_eq!(resource.bytes, b"abc");
+        assert_eq!(resource.media_type.as_deref(), Some("audio/wav"));
     }
 
     // --- the resolution gate --------------------------------------------

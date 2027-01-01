@@ -59,7 +59,8 @@ fn should_load_file_url_resource() {
 
     let source = MediaSource::parse(&format!("file://localhost{}", file.0.to_string_lossy()))
         .expect("file source parses");
-    let resource = load_media_resource(&source, None, &mut client(), 0).expect("file url loads");
+    let resource =
+        load_media_resource(&source, None, Some(&mut client()), 0).expect("file url loads");
 
     assert_eq!(resource.bytes, b"FILE-TONE");
     assert_eq!(resource.media_type, None);
@@ -70,8 +71,8 @@ fn should_fail_when_file_read_fails() {
     let missing = temp_file("missing");
     let source = MediaSource::parse(&format!("file://localhost{}", missing.to_string_lossy()))
         .expect("file source parses");
-    let error =
-        load_media_resource(&source, None, &mut client(), 0).expect_err("a missing file fails");
+    let error = load_media_resource(&source, None, Some(&mut client()), 0)
+        .expect_err("a missing file fails");
     assert!(matches!(error, MediaLoadError::FileRead(_)));
 }
 
@@ -87,7 +88,7 @@ fn should_resolve_relative_file_source_against_file_base() {
     .expect("base parses");
     let source = MediaSource::parse(&file.0.file_name().unwrap().to_string_lossy())
         .expect("relative source parses");
-    let resource = load_media_resource(&source, Some(&base), &mut client(), 0)
+    let resource = load_media_resource(&source, Some(&base), Some(&mut client()), 0)
         .expect("relative file source loads");
 
     assert_eq!(resource.bytes, b"REL-TONE");
