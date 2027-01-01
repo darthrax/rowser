@@ -17,6 +17,10 @@
 //!   `src` reference split into empty / inline `data:` / absolute /
 //!   relative shapes, with the fail-closed RFC 2397 data-url decode
 //!   (mediatype + percent/base64 payload) the decoder legs consume.
+//! - [`pipeline`] — the media playback pipeline v0 (D171): the pure
+//!   orchestration layer of the decoder/output leg — the resource shape
+//!   (bytes + mediatype) opened onto the decoder dispatch (v0: the WAV
+//!   family) and the element metadata/clock seams.
 //!
 //! What stands (the D167–D169 recorded refinement maps): the rest of the
 //! decoder/output leg (the host fetch/file resource loader + the D8/D9
@@ -29,5 +33,6 @@
 //! (tiers; the D8/D9 media-floor choices).
 
 pub mod element;
+pub mod pipeline;
 pub mod source;
 pub mod wav;
