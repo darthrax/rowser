@@ -37,6 +37,7 @@ mod sample;
 mod screenshot;
 mod scroll;
 mod submit;
+mod tabs;
 mod window;
 mod wpt;
 
