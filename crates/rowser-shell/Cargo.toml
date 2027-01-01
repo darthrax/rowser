@@ -16,3 +16,7 @@ rowser-net = { path = "../rowser-net" }
 # manager records its transfers through the D142 download store — the
 # behavior layer consumes the data layer (docs/decisions.md D142/D152).
 rowser-storage = { path = "../rowser-storage" }
+# Our own media crate (Phase 5 — plan §2's crate table): the media
+# resource loader consumes the D169 source seam and feeds the D168
+# decoder (docs/decisions.md D170).
+rowser-media = { path = "../rowser-media" }

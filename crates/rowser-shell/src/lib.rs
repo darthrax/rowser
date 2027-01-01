@@ -6,7 +6,9 @@
 //! docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
 mod downloads;
+mod media;
 mod navigation;
 
 pub use downloads::{DownloadError, initiate_download, retry_download, safe_download_filename};
+pub use media::{MediaLoadError, MediaResource, load_media_resource};
 pub use navigation::{NavError, Navigation, NavigationResult};

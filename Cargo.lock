@@ -2373,6 +2373,7 @@ dependencies = [
 name = "rowser-shell"
 version = "0.1.0"
 dependencies = [
+ "rowser-media",
  "rowser-net",
  "rowser-storage",
 ]
