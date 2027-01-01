@@ -3084,6 +3084,90 @@ impl WindowApp {
         }
     }
 
+    /// Applies one middle-click (leg 155 — features.md C1's "middle-click
+    /// open"): resolves the hit run's anchor link at the cursor and
+    /// opens it in a **new background tab** (the browser shape — the
+    /// presented page never rides a background open; the foreground
+    /// open rides a recorded refinement).
+    ///
+    /// The band is inert chrome for the middle button (the recorded v0
+    /// posture — the band consumers ride the left button); an open
+    /// suggestion panel intercepts inertly (the row navigation rides the
+    /// left button — the D159 shape); a middle click on the page region
+    /// drops the omnibox focus (the D158 sibling shape). A non-link hit
+    /// rides no side effect (no focus/toggle/dispatch — the recorded v0
+    /// posture); an anchor carrying `download` rides the download path
+    /// (the D152 declaration shape). A no-op without a built page or a
+    /// known cursor position (the [`Self::apply_click`] sibling guards).
+    fn apply_middle_click(&mut self) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        // The band is inert chrome for the middle button (the recorded
+        // v0 posture — the band consumers ride the left button).
+        if self.band_height > 0 && cursor.y < self.band_height as f64 {
+            return;
+        }
+        // An open suggestion panel intercepts inertly (the row
+        // navigation rides the left button — the D159 shape).
+        if self.omnibox_focused
+            && !self.omnibox_suggestions.is_empty()
+            && chrome::suggestion_target_at(
+                cursor.x,
+                cursor.y,
+                self.band_height,
+                self.surface.0,
+                self.omnibox_suggestions.len(),
+                self.tabs.len(),
+            )
+            .is_some()
+        {
+            return;
+        }
+        // A middle click on the page region drops the omnibox focus
+        // (the browser shape — the D158 sibling: the address bar's
+        // input never survives a click away from it).
+        self.unfocus_omnibox();
+        let Some((x, y)) = hit::window_to_document(
+            cursor.x,
+            cursor.y,
+            self.surface,
+            self.scroll.offset(),
+            self.canvas,
+            self.band_height,
+        ) else {
+            // The chrome band occupies the window's top rows (D156):
+            // a degenerate surface keeps the mapping guarded (the D48
+            // class — the click stays inert).
+            return;
+        };
+        // The hit run's anchor link facts (the D68 href + the D144
+        // `download` extraction — the [`Self::apply_click`] default-
+        // action shape; an anchor without an href is not a link target
+        // — the D39 posture).
+        let link = self.page.as_ref().and_then(|page| {
+            hit::hit_test(page.result(), x, y).and_then(|hit| {
+                hit.run
+                    .identity
+                    .as_ref()
+                    .filter(|identity| identity.tag == "a")
+                    .and_then(|identity| {
+                        let href = identity.href.clone()?;
+                        Some((href, identity.download.clone()))
+                    })
+            })
+        });
+        let Some((href, download)) = link else {
+            // A non-link hit rides no side effect (the recorded v0
+            // posture — the focus/toggle/dispatch ride the left button).
+            return;
+        };
+        match download {
+            Some(suggested) => self.download_link(&href, suggested),
+            None => self.open_link_in_new_tab(&href),
+        }
+    }
+
     /// Navigates to a clicked link (leg 60, D68): resolves the href
     /// against the document's base URL, fetches through the shell's
     /// navigation surface (wall time + jar lifetime — D68), and rebuilds
@@ -3883,6 +3967,129 @@ impl WindowApp {
         }
     }
 
+    /// Opens a middle-clicked link in a **new background tab** (leg 155 —
+    /// features.md C1's "middle-click open"; the browser shape — the
+    /// presented page never rides a background open, the foreground open
+    /// rides a recorded refinement).
+    ///
+    /// The href resolves against the presented page's base URL (the D68
+    /// shape); the fetch rides the navigation surface under the
+    /// request-site context (the D85 shape — the presented page is the
+    /// initiator, a top-level safe GET); the tab's page + realm build at
+    /// the current canvas (the D162 build posture).
+    ///
+    /// Every failure keeps the strip put (the D26 posture — the report
+    /// rides, the window survives): no navigation surface is a silent
+    /// no-op (the D68 shape — a file-based page never reports for links
+    /// it cannot follow), a failed fetch reports, a build failure
+    /// reports. No visit records: the D137 recording site is
+    /// presentation-tied and a background tab presents nothing yet (the
+    /// first-presentation record rides a recorded refinement).
+    fn open_link_in_new_tab(&mut self, href: &str) {
+        // The D68 posture: without a navigation surface the open is
+        // inert; the check comes first so a file-based page (no URL,
+        // D68) never reports resolution noise for links it cannot
+        // follow.
+        if self.navigation.is_none() {
+            return;
+        }
+        let Some(url) = self.resolve_link_url(href) else {
+            return;
+        };
+        // The request-site context (the D85 shape — the presented page
+        // is the initiator; a middle-click open is a top-level safe
+        // GET, the Lax top-level rule).
+        let site = self.page_site(true, true);
+        // The surface was just checked; this re-proves the `Some` for
+        // the borrow checker rather than re-deciding policy.
+        let Some(navigation) = self.navigation.as_mut() else {
+            return;
+        };
+        let result = match navigation.navigate_with_site(&url, &site) {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the middle-clicked link {url} failed to fetch ({err}); \
+                     the tab stays put"
+                );
+                return;
+            }
+        };
+        let Some(tab) = self.build_fetched_tab(result) else {
+            return;
+        };
+        self.tabs.push(tab);
+        // The strip re-renders at the new tab's label (the presented
+        // page keeps presenting — the background shape).
+        self.repaint();
+    }
+
+    /// Builds one tab's bundle from a fetched navigation result (leg
+    /// 155 — the middle-click open's tab build): the page builds at the
+    /// current canvas (the D162 build posture), the realm rides the
+    /// document's bindings (the D79/D84/D94 shape — [`build_script_surface`]),
+    /// the CSP pair rides the response headers (the D82 URL-entry shape),
+    /// and the session stack seeds at the final URL (the D157 entry
+    /// posture — the back button stays disabled until the tab
+    /// navigates). `None` on a build failure (the caller keeps the strip
+    /// put — the D26 posture).
+    fn build_fetched_tab(&mut self, result: NavigationResult) -> Option<Tab> {
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, _) = self.canvas;
+        let page = match content::build(&result.html, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the middle-clicked link fetched, but the page failed \
+                     to build ({err}); the tab stays put"
+                );
+                return None;
+            }
+        };
+        let final_url = result.final_url.clone();
+        let (script, bound_origin, cookie_host, realm_signature) = match build_script_surface(
+            page.document(),
+            "the middle-clicked tab",
+            Some(&final_url),
+            self.navigation.as_mut(),
+            &mut self.storage,
+            &mut self.session_storage,
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the middle-clicked tab's script surface failed to \
+                     build ({err}); the tab stays put"
+                );
+                return None;
+            }
+        };
+        // D82: the fetched document's CSP delivery rides the response
+        // headers (the URL-entry shape).
+        let (csp, csp_report_only) = csp_policies_from_headers(&result.headers);
+        let title = document_title(page.document());
+        Some(Tab {
+            page: Some(page),
+            script: Some(script),
+            script_epoch: Some(Instant::now()),
+            realm_signature: Some(realm_signature),
+            base_url: Some(final_url.clone()),
+            csp,
+            csp_report_only,
+            storage_origin: bound_origin,
+            cookie_host,
+            title,
+            // The session stack seeds at the tab's URL (the D157 entry
+            // posture).
+            session_stack: vec![final_url],
+            session_index: 0,
+            ..Tab::empty()
+        })
+    }
+
     /// Focuses the omnibox (leg 150, D158 — features.md C2's input slice):
     /// the band's address-bar input takes the keyboard. The buffer seeds
     /// at the presented page's URL (the browser shape — the user edits
@@ -4439,8 +4646,15 @@ impl ApplicationHandler for WindowApp {
                 self.cursor = Some(position);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if state == ElementState::Pressed && button == MouseButton::Left {
-                    self.apply_click();
+                if state == ElementState::Pressed {
+                    match button {
+                        MouseButton::Left => self.apply_click(),
+                        // Leg 155 (features.md C1's "middle-click
+                        // open"): the middle button opens a clicked
+                        // link in a new background tab.
+                        MouseButton::Middle => self.apply_middle_click(),
+                        _ => {}
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -7104,6 +7318,295 @@ mod tests {
             app.active_tab, 0,
             "the active tab survived the inactive close"
         );
+    }
+
+    // --- The middle-click open (leg 155 — features.md C1's "middle-click
+    // open") ------------------------------------------------------------------
+    //
+    // The middle button resolves the hit run's anchor link and opens it
+    // in a new background tab (the browser shape — the presented page
+    // never rides a background open). The band + the open suggestion
+    // panel stay inert for the middle button; a non-link hit rides no
+    // side effect; the download anchor rides the D152 declaration path.
+
+    #[test]
+    fn should_open_a_middle_clicked_link_in_a_new_background_tab() {
+        // The core shape: the middle click on a link fetches the target
+        // and pushes a tab carrying its page — the active tab never
+        // switches (the background shape), the presented page survives.
+        let (mock, captured) = NavMock::new(&[("http://b.test/", "<b>B</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        assert_eq!(app.tabs.len(), 2, "the strip grew");
+        assert_eq!(app.active_tab, 0, "the background open never switches");
+        assert_eq!(
+            app.tabs[1].base_url.as_ref().map(Url::to_string),
+            Some("http://b.test/".to_owned()),
+            "the new tab carries the target URL"
+        );
+        assert!(
+            app.tabs[1].page.is_some(),
+            "the new tab's page built at the current canvas"
+        );
+        // The presented page survives (the background shape).
+        assert_eq!(
+            document_text(app.page.expect("the presented page must exist").document()),
+            "D",
+            "the presented page survives the background open"
+        );
+        // The fetch rode the wire once, to the target.
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the target rode the wire once");
+        assert_eq!(requests[0].0, "http://b.test/");
+    }
+
+    #[test]
+    fn should_label_the_new_tab_by_the_fetched_page_title() {
+        // The label ladder's top rung: the fetched page's parse-time
+        // title labels the new tab (the D137 visit-title shape).
+        let (mock, _captured) = NavMock::new(&[(
+            "http://b.test/",
+            "<html><head><title>Target Page</title></head><body>T</body></html>",
+        )]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        let labels = app.tab_labels();
+        assert_eq!(
+            labels[1], "Target Page",
+            "the fetched title labels the new tab"
+        );
+    }
+
+    #[test]
+    fn should_seed_the_new_tab_session_stack_with_the_target_url() {
+        // The D157 entry posture rides the new tab: the session stack
+        // seeds at the target URL (the back button stays disabled until
+        // the tab navigates).
+        let (mock, _captured) = NavMock::new(&[("http://b.test/", "<b>B</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        assert_eq!(
+            app.tabs[1].session_stack.len(),
+            1,
+            "the stack seeds one entry"
+        );
+        assert_eq!(
+            app.tabs[1].session_stack[0].to_string(),
+            "http://b.test/",
+            "the seed is the target URL"
+        );
+        assert_eq!(
+            app.tabs[1].session_index, 0,
+            "the cursor rides the seed (the back button stays disabled)"
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_middle_click_off_a_link() {
+        // A non-link hit rides no side effect (the recorded v0 posture —
+        // the focus/toggle/dispatch ride the left button).
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        assert_eq!(app.tabs.len(), 1, "the non-link hit opens no tab");
+        assert!(
+            recorded(&captured).is_empty(),
+            "the non-link hit fetches nothing"
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_middle_click_without_a_cursor() {
+        // The no-cursor guard (the apply_click sibling shape).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.cursor = None;
+        app.apply_middle_click();
+        assert_eq!(app.tabs.len(), 1, "the cursor-less click opens no tab");
+    }
+
+    #[test]
+    fn should_keep_the_band_inert_for_a_middle_click() {
+        // The band is inert chrome for the middle button (the recorded
+        // v0 posture — the band consumers ride the left button): the
+        // back button's rect never rides.
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        // The back button's rect (the D157 geometry — [4, 24) at the band).
+        app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
+        app.apply_middle_click();
+        assert_eq!(app.tabs.len(), 1, "the band rides no tab open");
+        assert_eq!(
+            app.tabs[0].session_index, 1,
+            "the back button never rode for the middle button"
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_middle_click_without_a_navigation_surface() {
+        // The D68 posture: without a navigation surface the open is a
+        // silent no-op (a file-based page never reports for links it
+        // cannot follow).
+        let mut app = app_over("<body><a href=\"http://b.test/\">D</a></body>");
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        assert_eq!(
+            app.tabs.len(),
+            1,
+            "the surface-less open rides no tab (silent)"
+        );
+    }
+
+    #[test]
+    fn should_resolve_a_relative_href_against_the_base_url() {
+        // The D68 resolution shape rides the open: the href resolves
+        // against the presented page's base URL before the fetch.
+        let (mock, captured) = NavMock::new(&[("http://nav.test/b.html", "<b>REL</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"b.html\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the resolved target rode the wire once");
+        assert_eq!(
+            requests[0].0, "http://nav.test/b.html",
+            "the href resolved against the base URL"
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_middle_click_when_the_target_fetch_fails() {
+        // The failed-fetch posture: the report rides, the strip stays
+        // put (the D26 posture — the background tab's error page rides
+        // a recorded refinement).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        assert_eq!(app.tabs.len(), 1, "the failed fetch keeps the strip put");
+        assert_eq!(app.active_tab, 0, "the active tab survived");
+    }
+
+    #[test]
+    fn should_ride_the_download_for_a_middle_clicked_download_anchor() {
+        // The D152 declaration shape rides the middle button: an anchor
+        // carrying `download` rides the download path instead of the tab
+        // open. The test shape carries no downloads directory (the
+        // FS-free unit posture), so the gate fires before the manager:
+        // the navigation surface never fetches, no tab opens, no row
+        // lands.
+        let (mock, captured) = NavMock::new(&[("http://dl.test/file.bin", "<b>FILE</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://dl.test/file.bin\" download=\"file.bin\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        assert!(
+            recorded(&captured).is_empty(),
+            "the download path never fetches through the navigation surface"
+        );
+        assert_eq!(app.tabs.len(), 1, "the download anchor opens no tab");
+        assert!(
+            app.storage
+                .as_ref()
+                .expect("the injected store must be present")
+                .downloads(10)
+                .expect("the listing must land")
+                .is_empty(),
+            "the directory-less gate records no row"
+        );
+    }
+
+    #[test]
+    fn should_drop_the_omnibox_focus_for_a_middle_click_on_the_page() {
+        // The D158 sibling shape: a middle click on the page region
+        // drops the omnibox focus (the address bar never survives a
+        // click away from it).
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        focus_omnibox_for_test(&mut app);
+        // The page region below the panel (the miss — no link at the
+        // point).
+        app.cursor = Some(PhysicalPosition::new(300.0, 200.0));
+        app.apply_middle_click();
+        assert!(
+            !app.omnibox_focused,
+            "the page-region middle click drops the focus"
+        );
+        assert_eq!(app.tabs.len(), 1, "the miss opens no tab");
+    }
+
+    #[test]
+    fn should_keep_the_suggestion_panel_inert_for_a_middle_click_on_a_row() {
+        // The panel intercepts inertly for the middle button (the row
+        // navigation rides the left button — the D159 shape): the focus
+        // + the panel survive, no navigation rides, no tab opens.
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://example.test/").expect("the test URL parses")),
+        );
+        seed_visit(
+            app.storage.as_ref().expect("the store is injected"),
+            "http://example.test/c",
+            "example.test",
+            None,
+            1000,
+        );
+        focus_omnibox_for_test(&mut app);
+        assert!(
+            !app.omnibox_suggestions.is_empty(),
+            "the panel rides over the seeded visit"
+        );
+        // Row 0 tiles y 28..44 (the D159 geometry); the middle click
+        // rides the row's interior.
+        app.cursor = Some(PhysicalPosition::new(300.0, 36.0));
+        app.apply_middle_click();
+        assert!(
+            app.omnibox_focused,
+            "the row's middle click keeps the focus"
+        );
+        assert!(
+            recorded(&captured).is_empty(),
+            "the row never navigates for the middle button"
+        );
+        assert_eq!(app.tabs.len(), 1, "the row opens no tab");
     }
 
     #[test]
