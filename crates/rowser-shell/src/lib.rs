@@ -5,6 +5,8 @@
 //! time and the cookie jar's lifetime over the net stack. See
 //! docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
+mod downloads;
 mod navigation;
 
+pub use downloads::{DownloadError, initiate_download, safe_download_filename};
 pub use navigation::{NavError, Navigation, NavigationResult};

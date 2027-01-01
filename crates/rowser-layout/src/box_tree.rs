@@ -113,6 +113,15 @@ pub struct RunIdentity {
     /// The link target of an `<a href>` run (None for other tags, and for
     /// an anchor without `href`).
     pub href: Option<String>,
+    /// The `download` attribute of an `<a>` run (leg 144 — the download
+    /// transfer v0): the suggested file name the app's click seam reads to
+    /// decide download-vs-navigate without the DOM (the D71 button-type +
+    /// D34 option-list precedents); `None` for every other tag and for an
+    /// anchor without the attribute. A valueless `<a download>` rides as
+    /// the empty value (the parser's valueless-attribute shape). Anchor-
+    /// only: the attribute is meaningless on other tags (the HTML
+    /// semantics).
+    pub download: Option<String>,
     /// The `type` of an `<input>` or `<button>` run, ASCII-lowercased
     /// and defaulting to `"text"` (input) or `"submit"` (button) when the
     /// attribute is missing (HTML semantics; leg 63, D71 extended the
@@ -342,6 +351,11 @@ fn identity_for(element: &Element, ancestors: &[&Element]) -> RunIdentity {
         index: element.id,
         href: if element.name == "a" {
             element.attribute("href").map(str::to_owned)
+        } else {
+            None
+        },
+        download: if element.name == "a" {
+            element.attribute("download").map(str::to_owned)
         } else {
             None
         },
@@ -756,6 +770,7 @@ mod tests {
                 tag: "span".to_owned(),
                 index: 2,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -803,6 +818,7 @@ mod tests {
                 tag: "a".to_owned(),
                 index: 1,
                 href: Some("basic.html".to_owned()),
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -817,6 +833,7 @@ mod tests {
                 tag: "a".to_owned(),
                 index: 2,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -832,6 +849,7 @@ mod tests {
                 tag: "a".to_owned(),
                 index: 3,
                 href: Some("#top".to_owned()),
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -839,6 +857,47 @@ mod tests {
                 selected: None,
                 form: None,
             })
+        );
+    }
+
+    #[test]
+    fn should_carry_the_download_attribute_on_anchor_identities() {
+        // Leg 144 (the download transfer v0): an anchor's `download`
+        // attribute rides the identity — the app decides download-vs-
+        // navigate at the click seam without the DOM (the D71 button-
+        // type + D34 option-list precedents). Anchor-only: the attribute
+        // is meaningless on other tags (the HTML semantics); a valueless
+        // `<a download>` rides as the empty value (the parser's
+        // valueless-attribute shape — the D25 `checked` sibling).
+        let document = parse(
+            "<body><a href=\"file.bin\" download=\"report.bin\">D</a> \
+             <a href=\"plain\">P</a> <a download> V</a> \
+             <span download=\"x\">s</span></body>",
+        );
+        let sheet = rowser_css::stylesheet_from_document(&document);
+        let root = build(&document, &sheet);
+        let runs = &first_inline(&root)[0].runs;
+        let identities: Vec<Option<&RunIdentity>> =
+            runs.iter().map(|run| run.identity.as_ref()).collect();
+        assert_eq!(
+            identities[0].and_then(|identity| identity.download.as_deref()),
+            Some("report.bin"),
+            "the anchor's download attribute rides the identity"
+        );
+        assert_eq!(
+            identities[1].and_then(|identity| identity.download.as_deref()),
+            None,
+            "an anchor without the attribute carries None"
+        );
+        assert_eq!(
+            identities[2].and_then(|identity| identity.download.as_deref()),
+            Some(""),
+            "a valueless download attribute rides as the empty value"
+        );
+        assert_eq!(
+            identities[3].and_then(|identity| identity.download.as_deref()),
+            None,
+            "the attribute is anchor-only"
         );
     }
 
@@ -872,6 +931,7 @@ mod tests {
                 tag: "span".to_owned(),
                 index: 3,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -1098,6 +1158,7 @@ mod tests {
                 tag: "foo".to_owned(),
                 index: 2,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -1133,6 +1194,7 @@ mod tests {
                 tag: "input".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: Some("text".to_owned()),
                 name: None,
                 checked: false,
@@ -1156,6 +1218,7 @@ mod tests {
                 tag: "input".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: Some("checkbox".to_owned()),
                 name: None,
                 checked: false,
@@ -1183,6 +1246,7 @@ mod tests {
                 tag: "input".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: Some("checkbox".to_owned()),
                 name: Some("notify".to_owned()),
                 checked: true,
@@ -1201,6 +1265,7 @@ mod tests {
                 tag: "input".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: Some("radio".to_owned()),
                 name: Some("plan".to_owned()),
                 checked: false,
@@ -1220,6 +1285,7 @@ mod tests {
                 tag: "input".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: Some("text".to_owned()),
                 name: Some("q".to_owned()),
                 checked: false,
@@ -1238,6 +1304,7 @@ mod tests {
                 tag: "span".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -1277,6 +1344,7 @@ mod tests {
                 tag: "select".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -1390,6 +1458,7 @@ mod tests {
                 tag: "textarea".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -1411,6 +1480,7 @@ mod tests {
                 tag: "button".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 // Leg 63 (D71): the button type rides the identity.
                 input_type: Some("submit".to_owned()),
                 name: None,
@@ -1444,6 +1514,7 @@ mod tests {
                 tag: "input".to_owned(),
                 index: 2,
                 href: None,
+                download: None,
                 input_type: Some("checkbox".to_owned()),
                 name: None,
                 checked: false,
@@ -1459,6 +1530,7 @@ mod tests {
                 tag: "label".to_owned(),
                 index: 1,
                 href: None,
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,
@@ -1494,6 +1566,7 @@ mod tests {
                 tag: "input".to_owned(),
                 index: 2,
                 href: None,
+                download: None,
                 input_type: Some("text".to_owned()),
                 name: None,
                 checked: false,

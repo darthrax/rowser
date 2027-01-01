@@ -12,3 +12,7 @@ workspace = true
 # navigation surface rides `Client::fetch` — the shell owns wall time and
 # the cookie jar's lifetime (docs/decisions.md D68).
 rowser-net = { path = "../rowser-net" }
+# Our own storage crate (Tier-A rusqlite over SQLite): the download
+# manager records its transfers through the D142 download store — the
+# behavior layer consumes the data layer (docs/decisions.md D142/D152).
+rowser-storage = { path = "../rowser-storage" }

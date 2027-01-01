@@ -41,7 +41,11 @@
 //! URL and the windowed state rebuilds over the fetched document (the v0
 //! file/default-page entries have no URL — absolute links navigate, relative
 //! hrefs fail closed until the page loads from a URL; the `--url` entry
-//! loads pages from a URL, leg 61/D69).
+//! loads pages from a URL, leg 61/D69). A left-click (or Enter) on an
+//! anchor carrying the `download` attribute downloads instead of
+//! navigating (leg 144 — the download transfer v0): the shell's download
+//! manager writes the raw body under the safe filename in the profile
+//! downloads directory and records the D142 row.
 //!
 //! Event loop (leg 66, D74 + leg 67, D75 + leg 71, D79): the windowed
 //! app drives the realm's event loop. Each pass through
@@ -104,7 +108,7 @@ use rowser_script::{
     FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, ScriptSlot, ScriptValue,
     StorageWriteKind, StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest, collect_script_slots,
 };
-use rowser_shell::{NavError, Navigation, NavigationResult};
+use rowser_shell::{NavError, Navigation, NavigationResult, initiate_download};
 use rowser_storage::{Storage, StorageError};
 use rowser_ui::bookmarks::{
     CLEAR_FORM_ACTION as BOOKMARK_CLEAR_FORM_ACTION,
@@ -332,6 +336,12 @@ struct WindowApp {
     /// gate: the jar's `revision` counts inserts; the save points write
     /// only when it moved past this value).
     cookies_saved_revision: u64,
+    /// The profile downloads directory (leg 144 — the download transfer
+    /// v0): the shell's download manager writes under it. `None` when no
+    /// profile directory resolves (the download gate reports + survives
+    /// — the D26 posture) or for the headless WPT runner (test
+    /// infrastructure — the real profile never sees test writes).
+    downloads_dir: Option<PathBuf>,
     /// The WebSocket connector (leg 92, D100): the D99 transport's
     /// connector for the realm's `WebSocket` opens — the URL entry shares
     /// one production connector with the navigation surface; the
@@ -2164,7 +2174,7 @@ impl WindowApp {
     /// not move, and a successful navigation re-presents over the new
     /// document.
     fn activate_focused_link(&mut self) {
-        let (index, href) = {
+        let (index, href, download) = {
             let Some(page) = self.page.as_ref() else {
                 return;
             };
@@ -2175,8 +2185,12 @@ impl WindowApp {
                 return;
             };
             match run.identity.as_ref() {
-                Some(identity) => (Some(identity.index), identity.href.clone()),
-                None => (None, None),
+                Some(identity) => (
+                    Some(identity.index),
+                    identity.href.clone(),
+                    identity.download.clone(),
+                ),
+                None => (None, None, None),
             }
         };
         let Some(href) = href else {
@@ -2197,7 +2211,13 @@ impl WindowApp {
                 Err(err) => eprintln!("rowser-app: link activation dispatch failed ({err})"),
             }
         }
-        self.navigate_to_link(&href);
+        // Leg 144 (the download transfer v0): the `download` attribute
+        // rides the keyboard shape too — an anchor carrying it downloads
+        // instead of navigating (the same decision the click path rides).
+        match download {
+            Some(suggested) => self.download_link(&href, suggested),
+            None => self.navigate_to_link(&href),
+        }
     }
 
     /// Whether the pressed key steps a select's selection (leg 34): the
@@ -2477,6 +2497,17 @@ impl WindowApp {
                 .filter(|identity| identity.tag == "a")
                 .and_then(|identity| identity.href.clone())
         });
+        // Leg 144 (the download transfer v0): the hit run's anchor
+        // `download` attribute — extracted alongside the href; an anchor
+        // carrying both rides the download path instead of the
+        // navigation (the default-action match below decides).
+        let link_download = target.as_ref().and_then(|hit| {
+            hit.run
+                .identity
+                .as_ref()
+                .filter(|identity| identity.tag == "a")
+                .and_then(|identity| identity.download.clone())
+        });
         // Leg 63 (D71): the hit run's submit-button facts — a `<button>`/
         // `<input type="submit">` run's enclosing form facts — extracted
         // with the link href before the mutation phase; the submission
@@ -2512,11 +2543,17 @@ impl WindowApp {
                 Err(err) => eprintln!("rowser-app: click dispatch failed ({err})"),
             }
         }
-        // Leg 60 (D68): a clicked link navigates — the shell's navigation
+        // Leg 60 (D68) + leg 144 (the download transfer v0): a clicked
+        // link navigates — or, when the anchor carries the `download`
+        // attribute, downloads (the page declares it; the suggested
+        // filename rides the attribute's value). The shell's navigation
         // surface fetches the resolved href and the windowed state
         // rebuilds over the fetched document.
         if let Some(href) = link_href {
-            self.navigate_to_link(&href);
+            match link_download {
+                Some(suggested) => self.download_link(&href, suggested),
+                None => self.navigate_to_link(&href),
+            }
         }
         // Leg 63 (D71): a clicked submit button submits its form — the
         // default action rides after the dispatch (the D68/D70 ordering
@@ -2570,6 +2607,64 @@ impl WindowApp {
         // stores them per hop — even a failed navigation's hops count);
         // the revision gate decides whether the file writes.
         self.persist_cookies();
+    }
+
+    /// Handles a clicked or keyboard-activated download link (leg 144 —
+    /// the download transfer v0): resolves the href against the base URL
+    /// (the D68 shape — the fail-closed resolution rides) and drives the
+    /// transfer through [`initiate_page_download`].
+    ///
+    /// Without a navigation surface the click is focus-only — silent (the
+    /// mirror of [`navigate_to_link`]'s shape — a file-based page
+    /// downloads nothing, like it navigates nothing).
+    fn download_link(&mut self, href: &str, suggested: String) {
+        if self.navigation.is_none() {
+            return;
+        }
+        let Some(url) = self.resolve_link_url(href) else {
+            return;
+        };
+        self.initiate_page_download(url, Some(suggested));
+    }
+
+    /// Drives one download transfer (leg 144 — the download transfer
+    /// v0): the shell's download manager records the row, fetches the
+    /// raw body, and writes it under the safe filename in the profile
+    /// downloads directory (the D142 store is the record; the shelf is
+    /// the surface).
+    ///
+    /// Fail-open gates (the D26/D140 postures): an absent store is
+    /// silent (the open already reported); an absent downloads directory
+    /// reports and survives (the explicit-action shape — no profile
+    /// directory resolves). The transfer's outcome rides the manager's
+    /// `DownloadError`: a failure reports and the window survives (the
+    /// row already records Failed — the shelf shows it); success is
+    /// silent (the D140 no-confirmation posture — the shelf is the
+    /// surface).
+    fn initiate_page_download(&mut self, url: Url, suggested: Option<String>) {
+        let Some(store) = self.storage.as_ref() else {
+            return;
+        };
+        let Some(downloads_dir) = self.downloads_dir.as_ref() else {
+            eprintln!(
+                "rowser-app: cannot download {url} — no downloads directory \
+                 (set ROUSER_PROFILE_DIR or HOME)"
+            );
+            return;
+        };
+        let Some(client) = self.navigation.as_mut().map(Navigation::client_mut) else {
+            return;
+        };
+        if let Err(err) = initiate_download(
+            client,
+            store,
+            downloads_dir,
+            &url,
+            suggested.as_deref(),
+            wall_now_ms(),
+        ) {
+            eprintln!("rowser-app: the download of {url} failed ({err})");
+        }
     }
 
     /// Resolves a clicked link's href against the document's base URL
@@ -3406,6 +3501,11 @@ const PROFILE_STORAGE_FILE: &str = "storage.sqlite3";
 /// database in the profile directory.
 const PROFILE_COOKIES_FILE: &str = "cookies.txt";
 
+/// The profile downloads directory's name (leg 144 — the download
+/// transfer v0): the download manager writes under
+/// `<profile>/downloads`.
+const PROFILE_DOWNLOADS_DIR: &str = "downloads";
+
 /// Resolves the profile directory (D79): the `ROUSER_PROFILE_DIR`
 /// override, else `$HOME/.local/share/rowser` (the XDG-style shape on
 /// every tier-1 platform — platform-native directories are a recorded
@@ -3473,6 +3573,15 @@ fn open_profile_storage() -> Option<Storage> {
 /// persistence — the D26 degrade).
 fn profile_cookies_path() -> Option<PathBuf> {
     profile_storage_dir().map(|dir| dir.join(PROFILE_COOKIES_FILE))
+}
+
+/// The production profile downloads directory (leg 144 — the download
+/// transfer v0): beside the profile directory's resolution
+/// ([`profile_storage_dir`]); `None` when no profile directory resolves
+/// (the download gate reports + survives — the D26 posture). The
+/// manager creates the directory on the first download.
+fn profile_downloads_dir() -> Option<PathBuf> {
+    profile_storage_dir().map(|dir| dir.join(PROFILE_DOWNLOADS_DIR))
 }
 
 /// Loads the profile cookie jar (D80): `None` path — reported — an empty
@@ -4347,6 +4456,7 @@ pub(crate) fn run(
         cookie_host,
         cookie_path,
         cookies_saved_revision,
+        downloads_dir: profile_downloads_dir(),
         ws_connector,
         ws_sessions: Vec::new(),
         scroll,
@@ -4545,6 +4655,7 @@ pub(crate) fn run_wpt(
         cookie_host,
         cookie_path: None,
         cookies_saved_revision: 0,
+        downloads_dir: None,
         ws_connector: None,
         ws_sessions: Vec::new(),
         scroll: resolved.scroll,
@@ -4745,6 +4856,7 @@ mod tests {
             cookie_host,
             cookie_path: None,
             cookies_saved_revision: 0,
+            downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
             scroll,
@@ -9811,6 +9923,7 @@ mod tests {
             cookie_host,
             cookie_path: None,
             cookies_saved_revision: 0,
+            downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
             scroll,
@@ -10184,6 +10297,7 @@ mod tests {
             cookie_host,
             cookie_path: None,
             cookies_saved_revision: 0,
+            downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
             scroll,
@@ -10953,6 +11067,7 @@ mod tests {
             cookie_host,
             cookie_path: None,
             cookies_saved_revision: 0,
+            downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
             scroll,
@@ -11303,6 +11418,127 @@ mod tests {
         assert!(
             text.contains("512 B / 1.0 KB (50%)"),
             "the determinate progress: {text}"
+        );
+    }
+
+    // --- leg 144: the download transfer v0 — the `<a download>` trigger --
+
+    #[test]
+    fn should_download_instead_of_navigating_when_the_link_carries_the_download_attribute() {
+        // Leg 144 (the download transfer v0): an anchor carrying both
+        // `href` and `download` rides the download path instead of the
+        // navigation (the browser shape — the page declares the download).
+        // The test shape carries no downloads directory (the FS-free unit
+        // posture), so the gate fires before the manager: the navigation
+        // surface never fetches, the presented page survives, and no row
+        // lands (the click dispatch rides first — the D68/D70 ordering
+        // posture).
+        let (mock, captured) = NavMock::new(&[("http://dl.test/file.bin", "<b>FILE</b>")]);
+        let mut app = app_navigating(
+            "<body><a id=\"l\" href=\"http://dl.test/file.bin\" download=\"file.bin\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the url must parse")),
+        );
+        register_click_counter(&mut app, "l");
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        assert!(
+            captured
+                .lock()
+                .expect("the recorder is not poisoned")
+                .is_empty(),
+            "the download path never fetches through the navigation surface"
+        );
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "the click dispatches before the default action (the hit is real)"
+        );
+        assert_eq!(
+            document_text(app.page.expect("the presented page must exist").document()),
+            "D",
+            "the presented page survives (the download is not a navigation)"
+        );
+        assert!(
+            app.storage
+                .as_ref()
+                .expect("the injected store must be present")
+                .downloads(10)
+                .expect("the listing must land")
+                .is_empty(),
+            "the directory-less gate records no row"
+        );
+    }
+
+    #[test]
+    fn should_do_nothing_for_a_download_attribute_without_a_href() {
+        // Leg 144: an anchor with the `download` attribute but no `href`
+        // is not a link target (the D39 posture) — the click dispatches
+        // (the hit is real) but nothing downloads and nothing navigates.
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating(
+            "<body><a id=\"l\" download=\"f.bin\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the url must parse")),
+        );
+        register_click_counter(&mut app, "l");
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        assert!(
+            captured
+                .lock()
+                .expect("the recorder is not poisoned")
+                .is_empty(),
+            "no href — nothing fetches"
+        );
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(1.0),
+            "the hit is real (the dispatch rides)"
+        );
+        assert!(
+            app.storage
+                .as_ref()
+                .expect("the injected store must be present")
+                .downloads(10)
+                .expect("the listing must land")
+                .is_empty(),
+            "no row records"
+        );
+    }
+
+    #[test]
+    fn should_download_on_enter_when_a_download_link_is_focused() {
+        // Leg 144: the keyboard shape rides the same decision — Enter on
+        // a focused download link takes the download path (the D70 shape
+        // of the download-vs-navigate decision). The directory-less gate
+        // fires on both the focusing click and the Enter.
+        let (mock, captured) = NavMock::new(&[("http://dl.test/file.bin", "<b>FILE</b>")]);
+        let mut app = app_navigating(
+            "<body><a id=\"l\" href=\"http://dl.test/file.bin\" download=\"file.bin\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the url must parse")),
+        );
+        register_click_counter(&mut app, "l");
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(
+            captured
+                .lock()
+                .expect("the recorder is not poisoned")
+                .is_empty(),
+            "the download path never fetches on the keyboard shape either"
+        );
+        assert_eq!(
+            script_hits(&mut app),
+            rowser_script::ScriptValue::Number(2.0),
+            "the focusing click + the Enter both dispatch"
+        );
+        assert_eq!(
+            document_text(app.page.expect("the presented page must exist").document()),
+            "D",
+            "the presented page survives"
         );
     }
 }

@@ -2374,6 +2374,7 @@ name = "rowser-shell"
 version = "0.1.0"
 dependencies = [
  "rowser-net",
+ "rowser-storage",
 ]
 
 [[package]]

@@ -295,6 +295,7 @@ mod tests {
                 tag: "a".to_owned(),
                 index: 1,
                 href: Some("basic.html".to_owned()),
+                download: None,
                 input_type: None,
                 name: None,
                 checked: false,

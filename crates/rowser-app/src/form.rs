@@ -348,6 +348,7 @@ mod tests {
                 // (D60 convention).
                 index: 0,
                 href: None,
+                download: None,
                 input_type: input_type.map(str::to_owned),
                 name: None,
                 checked: false,
