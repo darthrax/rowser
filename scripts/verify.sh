@@ -44,6 +44,8 @@ PY
 
 bash -n bench/make_video.sh
 echo "bench shell syntax OK"
+bash -n scripts/wpt.sh
+echo "wpt harness shell syntax OK"
 
 echo "== cargo fmt =="
 cargo fmt --all -- --check

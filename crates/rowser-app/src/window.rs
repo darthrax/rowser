@@ -98,11 +98,11 @@ use rowser_net::{
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
-    FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, ScriptSlot, StorageWriteKind,
-    StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest, collect_script_slots,
+    FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, ScriptSlot, ScriptValue,
+    StorageWriteKind, StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest, collect_script_slots,
 };
 use rowser_shell::{NavError, Navigation, NavigationResult};
-use rowser_storage::Storage;
+use rowser_storage::{Storage, StorageError};
 
 use crate::content::{self, ContentError, Page};
 use crate::default_page;
@@ -111,6 +111,7 @@ use crate::hit::{self, FocusState, RunPath};
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 use crate::scroll::{ScrollInput, ScrollState};
 use crate::submit;
+use crate::wpt::{WptRunOutcome, WptVerdict, classify_wpt_summary};
 
 /// Title of the window.
 const WINDOW_TITLE: &str = "rowser";
@@ -140,6 +141,12 @@ pub(crate) enum WindowError {
     /// wgpu rendering failed after the window had been consumed by the
     /// renderer (fatal; nothing is left to show).
     Gpu(GpuError),
+    /// The per-run WPT storage store could not open (leg 128): the
+    /// in-memory store's failure fails the run fail-closed (the D36
+    /// discipline — a WPT test never starts with degraded storage; the
+    /// profile file never rides a WPT run, so a degraded fallback has
+    /// nowhere honest to go).
+    Storage(StorageError),
 }
 
 impl fmt::Display for WindowError {
@@ -154,6 +161,7 @@ impl fmt::Display for WindowError {
             }
             Self::Navigation(err) => write!(f, "failed to fetch the document: {err}"),
             Self::Gpu(err) => write!(f, "windowed rendering failed: {err}"),
+            Self::Storage(err) => write!(f, "failed to open the WPT run's storage: {err}"),
         }
     }
 }
@@ -3089,6 +3097,174 @@ pub(crate) fn run(
         None => {
             println!("rowser-app window closed (v{})", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+    }
+}
+
+/// The WPT tick loop's idle poll interval (leg 128): while the realm
+/// carries no pending work (no timers, fetches, navigations, or live
+/// WebSocket sessions), the loop polls the verdict probe at this
+/// interval — the headless loop has no event source to block on (the
+/// windowed loop blocks on events when `next_wake` is `None` — the D74
+/// posture); a stuck test burns its budget instead.
+const WPT_IDLE_POLL: Duration = Duration::from_millis(10);
+
+/// The verdict probe's JS (leg 128, the D131-recorded design): the
+/// `#summary` element's textContent once the harness has rendered it —
+/// empty while the summary is absent (the harness has not completed).
+/// The probe shape rides the leg-127 measured chain: the summary's id
+/// rides `setAttribute` (the realm reflects it — the D120 rule),
+/// `getElementById` reads the id attribute over the body subtree (the
+/// summary lands under `#log` inside body), and `textContent`
+/// concatenates the descendant text nodes.
+const WPT_SUMMARY_PROBE: &str = r#"(function () {
+    var element = document.getElementById("summary");
+    if (!element) {
+        return "";
+    }
+    var text = element.textContent;
+    return typeof text === "string" ? text : "";
+})()"#;
+
+/// Reads the probe's verdict text off the app's realm (leg 128): the
+/// D55 seam's `evaluate`; a non-string read degrades to empty (not
+/// ready).
+fn read_wpt_summary(app: &mut WindowApp) -> Result<String, ScriptError> {
+    let Some(script) = app.script.as_mut() else {
+        return Ok(String::new());
+    };
+    match script.evaluate(WPT_SUMMARY_PROBE)? {
+        ScriptValue::String(text) => Ok(text),
+        _ => Ok(String::new()),
+    }
+}
+
+/// The WPT run half's production entry (leg 128): builds the per-run
+/// navigation surface (the D67 connector over the bundled roots + a
+/// fresh empty jar — no profile cookie file rides a WPT run; every test
+/// process starts isolated) and delegates to [`run_wpt`].
+pub(crate) fn run_wpt_entry(url: &Url, budget: Duration) -> Result<WptRunOutcome, WindowError> {
+    let navigation = Navigation::new(Arc::new(SocketConnector::new(bundled_roots())));
+    run_wpt(url, budget, navigation)
+}
+
+/// The WPT run half's per-test runner (leg 128, the D131-recorded
+/// design's Rust half): headless page load + the bounded tick loop +
+/// the `#summary` verdict probe — no window, no GPU, no display. The
+/// production URL-entry fetch shape (D69) loads the test page through
+/// the navigation surface; the script surface builds with a per-run
+/// in-memory store (the profile file never rides a WPT run — every test
+/// starts isolated); the page-load script pass (the D133 slot fetch +
+/// the D134 load dispatch) runs inside the surface build. The loop then
+/// ticks the realm against wall time until the probe reads a
+/// classifiable `#summary` (the harness completed) or the budget
+/// exhausts (the operational Timeout).
+///
+/// # Errors
+///
+/// Returns [`WindowError::Navigation`] when the test page cannot fetch,
+/// [`WindowError::Script`] when the script surface fails to build, and
+/// [`WindowError::Storage`] when the per-run store cannot open.
+pub(crate) fn run_wpt(
+    url: &Url,
+    budget: Duration,
+    mut navigation: Navigation,
+) -> Result<WptRunOutcome, WindowError> {
+    let start = Instant::now();
+    // 1. The production URL-entry fetch shape (D69): fetch + parse +
+    //    build the page — no window is ever created.
+    let resolved = resolve_url_page(url, &mut navigation, 0.0)?;
+    // 2. The per-run isolated store: the in-memory storage (the D77
+    //    machinery) — the profile file never rides a WPT run (a test
+    //    must not touch the user's profile; every run is isolated).
+    let mut storage = Some(Storage::open_in_memory().map_err(WindowError::Storage)?);
+    let mut session = BTreeMap::new();
+    // 3. The script surface: the realm + hydration + the page-load
+    //    script pass (the D133 external fetch + the D134 load dispatch)
+    //    + the page-load storage/cookie drains — the same build the
+    //    windowed URL entry rides (D60/D73/D79/D84).
+    let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
+        resolved.page.document(),
+        &url.to_string(),
+        Some(url),
+        Some(&mut navigation),
+        &mut storage,
+        &mut session,
+    )?;
+    // 4. The headless windowed state: the same shape the windowed run
+    //    drives, minus the window/GPU/event loop — the tick machinery
+    //    (the timer/fetch/storage/cookie/WebSocket drains + the realm
+    //    sync) is the real one.
+    let mut app = WindowApp {
+        deadline: None,
+        failure: None,
+        window: None,
+        window_id: None,
+        renderer: None,
+        degraded: false,
+        page: Some(resolved.page),
+        script: Some(script),
+        script_epoch: Instant::now(),
+        realm_signature: Some(realm_signature),
+        navigation: Some(navigation),
+        base_url: Some(resolved.final_url),
+        csp: resolved.csp,
+        csp_report_only: resolved.csp_report_only,
+        storage,
+        storage_origin: bound_origin,
+        session_storage: session,
+        cookie_host,
+        cookie_path: None,
+        cookies_saved_revision: 0,
+        ws_connector: None,
+        ws_sessions: Vec::new(),
+        scroll: resolved.scroll,
+        focus: FocusState::new(),
+        form: FormState::new(),
+        cursor: None,
+        surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+        canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+        framebuffer: resolved.framebuffer,
+    };
+    // 5. The bounded tick loop: probe → budget → tick → sleep until the
+    //    next wake (capped by the remaining budget). The verdict probe
+    //    rides the D55 seam; a probe failure reports once and the loop
+    //    keeps probing (the budget cuts a persistent failure).
+    let mut summary = String::new();
+    let mut probe_reported = false;
+    loop {
+        match read_wpt_summary(&mut app) {
+            Ok(text) if !text.is_empty() => {
+                summary = text;
+                if let Some(verdict) = classify_wpt_summary(&summary) {
+                    return Ok(WptRunOutcome { verdict, summary });
+                }
+            }
+            Ok(_) => {}
+            Err(err) if !probe_reported => {
+                eprintln!("rowser-app: the WPT verdict probe failed at {url} ({err})");
+                probe_reported = true;
+            }
+            Err(_) => {}
+        }
+        if start.elapsed() >= budget {
+            // The budget exhausted: the harness never rendered a
+            // verdict — the operational Timeout.
+            return Ok(WptRunOutcome {
+                verdict: WptVerdict::Timeout,
+                summary,
+            });
+        }
+        app.tick_scripts();
+        let remaining = budget.saturating_sub(start.elapsed());
+        let wake = app
+            .next_wake()
+            .unwrap_or_else(|| Instant::now() + WPT_IDLE_POLL);
+        let sleep_for = wake
+            .saturating_duration_since(Instant::now())
+            .min(remaining);
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
         }
     }
 }
@@ -7668,6 +7844,164 @@ mod tests {
         assert!(
             jar.header(&Url::parse("http://a.test/").expect("parses"), 0)
                 .is_none()
+        );
+    }
+
+    // The WPT run-half tests (leg 128): the headless runner's verdict
+    // path — the page-load chain + the bounded tick loop + the #summary
+    // probe. The NavMock serves the test pages (the D66 shape); the
+    // budgets stay small because every shape resolves within a couple of
+    // ticks (the budget-exhaustion test is the one bounded wait).
+
+    /// The summary text the harness-shaped page scripts render (the
+    /// leg-127 probe's measured shape: the status + the counts ride the
+    /// concatenated textContent).
+    fn wpt_summary(status: &str, counts: &str) -> String {
+        format!("SummaryHarness status: {status}Found 1 tests{counts}")
+    }
+
+    /// The raw JS body that renders the summary after a `setTimeout(0)`
+    /// — the harness's own completion shape (the load wait + the
+    /// next-tick timer sequence, the D134-measured sequence). The
+    /// external-script shape rides the same body unwrapped (an external
+    /// script's body is raw JS — the D133 slot shape).
+    fn wpt_deferred_summary_js(summary: &str) -> String {
+        format!(
+            "setTimeout(function () {{ \
+             var node = document.createElement('div'); \
+             node.setAttribute('id', 'summary'); \
+             node.textContent = '{summary}'; \
+             document.body.appendChild(node); }}, 0);"
+        )
+    }
+
+    /// The page-script body that renders the summary after a `setTimeout
+    /// (0)` — the inline-script shape.
+    fn wpt_deferred_summary_page(summary: &str) -> String {
+        format!("<script>{}</script>", wpt_deferred_summary_js(summary))
+    }
+
+    /// Runs one WPT test over a NavMock-served page at `path`.
+    fn run_wpt_test(
+        path: &str,
+        html: &str,
+        budget: Duration,
+    ) -> Result<WptRunOutcome, WindowError> {
+        let url = Url::parse(&format!("http://wpt.test/{path}")).expect("the test url parses");
+        let url_string = url.to_string();
+        let (mock, _captured) = NavMock::new(&[(&url_string, &wpt_deferred_summary_page(html))]);
+        run_wpt(&url, budget, Navigation::new(mock))
+    }
+
+    #[test]
+    fn should_run_a_wpt_page_to_a_pass_verdict() {
+        // The D131 run-half design end-to-end: the page-load chain runs
+        // the script, the tick loop fires its setTimeout(0), the probe
+        // reads the rendered summary, the classifier passes it.
+        let outcome = run_wpt_test(
+            "a.html",
+            &wpt_summary("OK", "1 Pass"),
+            Duration::from_secs(5),
+        )
+        .expect("the run resolves");
+        assert_eq!(outcome.verdict, WptVerdict::Pass);
+        assert!(
+            outcome.summary.contains("Harness status: OK"),
+            "the probe read the rendered summary ({})",
+            outcome.summary
+        );
+    }
+
+    #[test]
+    fn should_run_a_wpt_page_to_a_fail_verdict() {
+        let outcome = run_wpt_test(
+            "a.html",
+            &wpt_summary("OK", "1 Pass1 Fail"),
+            Duration::from_secs(5),
+        )
+        .expect("the run resolves");
+        assert_eq!(outcome.verdict, WptVerdict::Fail);
+    }
+
+    #[test]
+    fn should_map_a_harness_timeout_summary_to_the_timeout_verdict() {
+        let outcome = run_wpt_test(
+            "a.html",
+            &wpt_summary("Timeout", ""),
+            Duration::from_secs(5),
+        )
+        .expect("the run resolves");
+        assert_eq!(outcome.verdict, WptVerdict::Timeout);
+    }
+
+    #[test]
+    fn should_return_a_timeout_verdict_when_the_budget_exhausts() {
+        // A page that never renders a verdict: the loop burns the
+        // budget and reports Timeout (the operational verdict — the
+        // test did not complete).
+        let url = Url::parse("http://wpt.test/a.html").expect("the test url parses");
+        let url_string = url.to_string();
+        let (mock, _captured) = NavMock::new(&[(&url_string, "<html><body></body></html>")]);
+        let outcome = run_wpt(&url, Duration::from_millis(150), Navigation::new(mock))
+            .expect("the run resolves");
+        assert_eq!(outcome.verdict, WptVerdict::Timeout);
+        assert!(outcome.summary.is_empty(), "no summary was ever read");
+    }
+
+    #[test]
+    fn should_fail_the_wpt_run_when_the_page_cannot_fetch() {
+        // The fetch failure fails the run (the D36 fail-fast posture —
+        // the orchestrator maps a non-zero exit to ERROR).
+        let url = Url::parse("http://wpt.test/missing.html").expect("the test url parses");
+        let (mock, _captured) = NavMock::new(&[]);
+        let err = run_wpt(&url, Duration::from_secs(1), Navigation::new(mock))
+            .expect_err("the fetch failure fails the run");
+        assert!(
+            matches!(err, WindowError::Navigation(_)),
+            "the error is the navigation failure: {err:?}"
+        );
+    }
+
+    #[test]
+    fn should_read_a_verdict_the_page_scripts_rendered_before_the_first_tick() {
+        // A synchronous summary (rendered during the page-load script
+        // pass) reads on the probe's first look — the loop checks the
+        // verdict before its first tick.
+        let url = Url::parse("http://wpt.test/a.html").expect("the test url parses");
+        let url_string = url.to_string();
+        let html = format!(
+            "<script>var node = document.createElement('div'); \
+             node.setAttribute('id', 'summary'); \
+             node.textContent = '{}'; \
+             document.body.appendChild(node);</script>",
+            wpt_summary("OK", "1 Pass")
+        );
+        let (mock, _captured) = NavMock::new(&[(&url_string, &html)]);
+        let outcome =
+            run_wpt(&url, Duration::from_secs(5), Navigation::new(mock)).expect("the run resolves");
+        assert_eq!(outcome.verdict, WptVerdict::Pass);
+    }
+
+    #[test]
+    fn should_run_a_wpt_page_whose_harness_rides_an_external_script() {
+        // The full WPT shape (the leg-127 probe's chain): the harness
+        // script loads via `src` (the D133 G1 fetch step), the inline
+        // test script rides after it, and the deferred summary renders
+        // through the tick loop — the verdict Pass.
+        let url = Url::parse("http://wpt.test/a.html").expect("the test url parses");
+        let url_string = url.to_string();
+        let page = "<script src='/harness.js'></script><script>/* the test */</script>";
+        let harness = wpt_deferred_summary_js(&wpt_summary("OK", "1 Pass"));
+        let (mock, _captured) = NavMock::new(&[
+            (&url_string, page),
+            ("http://wpt.test/harness.js", &harness),
+        ]);
+        let outcome =
+            run_wpt(&url, Duration::from_secs(5), Navigation::new(mock)).expect("the run resolves");
+        assert_eq!(
+            outcome.verdict,
+            WptVerdict::Pass,
+            "the external harness script's deferred summary renders the verdict"
         );
     }
 }

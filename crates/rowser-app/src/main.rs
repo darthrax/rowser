@@ -28,6 +28,7 @@ mod screenshot;
 mod scroll;
 mod submit;
 mod window;
+mod wpt;
 
 /// Command-line mode selected by the arguments passed to the binary.
 #[derive(Debug, PartialEq)]
@@ -61,6 +62,14 @@ enum Mode {
     /// the real content pipeline (parse -> style -> layout -> display list ->
     /// rasterizer; docs/decisions.md D35).
     Render { html: PathBuf, png: PathBuf },
+    /// Run one WPT candidate test headlessly (leg 128, the D131 run-half
+    /// design): fetch + load `url` through the real page-load chain, drive
+    /// the bounded tick loop, and probe the harness's `#summary` verdict —
+    /// printing one `wpt: <VERDICT> <url>` line for the
+    /// `scripts/wpt.sh run` orchestrator. `budget` bounds the whole test
+    /// run (the D131 measurement: the harness's normal timeout is 10 s;
+    /// the default covers it with margin).
+    WptRun { url: Url, budget: Duration },
     /// Print usage to stderr and exit with a usage error code.
     Usage,
 }
@@ -79,8 +88,47 @@ fn parse(args: &[String]) -> Mode {
                 png: PathBuf::from(png),
             }
         }
+        [first, ..] if first == "--wpt-run" => wpt_mode(args).unwrap_or(Mode::Usage),
         _ => window_mode(args).unwrap_or(Mode::Usage),
     }
+}
+
+/// Parse the WPT-run mode (leg 128): `--wpt-run <url>` (required — the
+/// parseable test URL) plus the optional `--budget <ms>` (the bounded
+/// per-test budget — the default [`crate::wpt::WPT_DEFAULT_BUDGET`]
+/// covers the harness's normal 10 s timeout with margin, the D131
+/// measurement). Anything else — unknown flags, duplicates, empty or
+/// non-positive values, an unparseable URL — is a usage error.
+fn wpt_mode(args: &[String]) -> Option<Mode> {
+    let mut url: Option<Url> = None;
+    let mut budget: Option<Duration> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--wpt-run" => {
+                if url.is_some() {
+                    return None;
+                }
+                let value = args.get(index + 1)?;
+                url = Some(Url::parse(value).ok()?);
+                index += 2;
+            }
+            "--budget" => {
+                if budget.is_some() {
+                    return None;
+                }
+                let value = args.get(index + 1)?;
+                let ms: u64 = value.parse().ok().filter(|ms| *ms > 0)?;
+                budget = Some(Duration::from_millis(ms));
+                index += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some(Mode::WptRun {
+        url: url?,
+        budget: budget.unwrap_or(crate::wpt::WPT_DEFAULT_BUDGET),
+    })
 }
 
 /// Parse the window-mode arguments: an optional HTML positional (the page
@@ -182,10 +230,30 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Mode::WptRun { url, budget } => match window::run_wpt_entry(&url, budget) {
+            Ok(outcome) => {
+                println!("wpt: {} {url}", outcome.verdict.token());
+                // The summary diagnostics ride stderr (the orchestrator
+                // captures it as the run log) for the verdicts where
+                // the harness's rendered text explains the outcome.
+                if outcome.verdict != wpt::WptVerdict::Pass && !outcome.summary.is_empty() {
+                    eprintln!(
+                        "rowser-app: the summary the probe read: {}",
+                        outcome.summary
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("rowser-app: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Mode::Usage => {
             eprintln!(
                 "usage: rowser-app [--smoke | --version | [<html>] [--url <http-or-https-url>] \
-                 [--exit-after <ms>] [--scroll <px>] | --screenshot <path> | --render <html> <png>]"
+                 [--exit-after <ms>] [--scroll <px>] | --screenshot <path> | --render <html> <png> \
+                 | --wpt-run <http-or-https-url> [--budget <ms>]]"
             );
             ExitCode::from(2)
         }
@@ -583,6 +651,85 @@ mod tests {
                 "page.html".to_string(),
                 "out.png".to_string(),
                 "extra".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_wpt_run_mode_with_an_explicit_budget() {
+        assert_eq!(
+            parse(&[
+                "--wpt-run".to_string(),
+                "http://127.0.0.1:8000/html/dom/a.html".to_string(),
+                "--budget".to_string(),
+                "1000".to_string()
+            ]),
+            Mode::WptRun {
+                url: Url::parse("http://127.0.0.1:8000/html/dom/a.html")
+                    .expect("the test url parses"),
+                budget: Duration::from_millis(1000),
+            }
+        );
+    }
+
+    #[test]
+    fn should_default_the_wpt_run_budget_to_the_harness_timeout_cover() {
+        // The default covers the harness's normal 10 s timeout with
+        // margin (the D131 measurement — 15 s).
+        assert_eq!(
+            parse(&[
+                "--wpt-run".to_string(),
+                "http://127.0.0.1:8000/a.html".to_string()
+            ]),
+            Mode::WptRun {
+                url: Url::parse("http://127.0.0.1:8000/a.html").expect("the test url parses"),
+                budget: super::wpt::WPT_DEFAULT_BUDGET,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_wpt_run_without_a_url() {
+        assert_eq!(parse(&["--wpt-run".to_string()]), Mode::Usage);
+    }
+
+    #[test]
+    fn should_reject_an_unparseable_wpt_run_url() {
+        assert_eq!(
+            parse(&[
+                "--wpt-run".to_string(),
+                "not a url".to_string(),
+                "--budget".to_string(),
+                "1000".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_a_zero_wpt_budget() {
+        assert_eq!(
+            parse(&[
+                "--wpt-run".to_string(),
+                "http://127.0.0.1:8000/a.html".to_string(),
+                "--budget".to_string(),
+                "0".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_a_duplicate_wpt_budget() {
+        assert_eq!(
+            parse(&[
+                "--wpt-run".to_string(),
+                "http://127.0.0.1:8000/a.html".to_string(),
+                "--budget".to_string(),
+                "1000".to_string(),
+                "--budget".to_string(),
+                "2000".to_string()
             ]),
             Mode::Usage
         );
