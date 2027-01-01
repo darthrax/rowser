@@ -10,7 +10,9 @@
 //! from the D136 visit store (`--history`, leg 131, D138) — or the internal
 //! bookmark listing built from the D139 bookmark store (`--bookmarks`,
 //! leg 133, D140) — or the internal download shelf built from the D142
-//! download store (`--downloads`, leg 136, D143) — through the
+//! download store (`--downloads`, leg 136, D143) — or the internal
+//! settings page built from the D160 settings store (`--settings`,
+//! leg 152, D160) — through the
 //! wgpu backend when a usable GPU exists and falls back to the empty window
 //! otherwise (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run
 //! for headless/CI use, a headless screenshot of the placeholder page
@@ -75,6 +77,12 @@ enum Mode {
         /// with the positional page, `--url`, `--history`, and
         /// `--bookmarks` (one document source per run).
         downloads: bool,
+        /// Present the internal settings page (leg 152, D160 — features.md
+        /// C11's surface): the windowed page builds from the D160
+        /// settings store instead of a document source. Mutually exclusive
+        /// with the positional page, `--url`, `--history`, `--bookmarks`,
+        /// and `--downloads` (one document source per run).
+        settings: bool,
         exit_after: Option<Duration>,
         /// Initial scroll offset in px (leg 18, D37), clamped to the page's
         /// scrollable range; 0 = top.
@@ -162,7 +170,8 @@ fn wpt_mode(args: &[String]) -> Option<Mode> {
 /// `--history` internal listing source (leg 131, D138 — mutually exclusive
 /// with the other two), an optional `--bookmarks` internal listing source
 /// (leg 133, D140), an optional `--downloads` internal shelf source (leg
-/// 136, D143), an optional `--exit-after <ms>` bound, and an optional
+/// 136, D143), an optional `--settings` internal settings source (leg
+/// 152, D160), an optional `--exit-after <ms>` bound, and an optional
 /// `--scroll <px>` initial offset, in any order. Anything else — unknown
 /// flags, duplicate options, extra positionals, empty or non-positive
 /// values, an unparseable URL — is a usage error.
@@ -172,6 +181,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
     let mut history = false;
     let mut bookmarks = false;
     let mut downloads = false;
+    let mut settings = false;
     let mut exit_after: Option<Duration> = None;
     let mut scroll: Option<f32> = None;
     let mut index = 0;
@@ -196,7 +206,8 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 index += 2;
             }
             "--url" => {
-                if url.is_some() || html.is_some() || history || bookmarks || downloads {
+                if url.is_some() || html.is_some() || history || bookmarks || downloads || settings
+                {
                     return None;
                 }
                 let value = args.get(index + 1)?;
@@ -208,28 +219,40 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 index += 2;
             }
             "--history" => {
-                if history || html.is_some() || url.is_some() || bookmarks || downloads {
+                if history || html.is_some() || url.is_some() || bookmarks || downloads || settings
+                {
                     return None;
                 }
                 history = true;
                 index += 1;
             }
             "--bookmarks" => {
-                if bookmarks || html.is_some() || url.is_some() || history || downloads {
+                if bookmarks || html.is_some() || url.is_some() || history || downloads || settings
+                {
                     return None;
                 }
                 bookmarks = true;
                 index += 1;
             }
             "--downloads" => {
-                if downloads || html.is_some() || url.is_some() || history || bookmarks {
+                if downloads || html.is_some() || url.is_some() || history || bookmarks || settings
+                {
                     return None;
                 }
                 downloads = true;
                 index += 1;
             }
+            "--settings" => {
+                if settings || html.is_some() || url.is_some() || history || bookmarks || downloads
+                {
+                    return None;
+                }
+                settings = true;
+                index += 1;
+            }
             value if !value.is_empty() && !value.starts_with('-') => {
-                if html.is_some() || url.is_some() || history || bookmarks || downloads {
+                if html.is_some() || url.is_some() || history || bookmarks || downloads || settings
+                {
                     return None;
                 }
                 html = Some(PathBuf::from(value));
@@ -244,6 +267,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
         history,
         bookmarks,
         downloads,
+        settings,
         exit_after,
         scroll: scroll.unwrap_or(0.0),
     })
@@ -266,6 +290,7 @@ fn main() -> ExitCode {
             history,
             bookmarks,
             downloads,
+            settings,
             exit_after,
             scroll,
         } => match window::run(
@@ -276,6 +301,7 @@ fn main() -> ExitCode {
             history,
             bookmarks,
             downloads,
+            settings,
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -319,7 +345,8 @@ fn main() -> ExitCode {
         Mode::Usage => {
             eprintln!(
                 "usage: rowser-app [--smoke | --version | [<html>] [--url <http-or-https-url>] \
-                 [--history] [--bookmarks] [--downloads] [--exit-after <ms>] [--scroll <px>] \
+                 [--history] [--bookmarks] [--downloads] [--settings] \
+                 [--exit-after <ms>] [--scroll <px>] \
                  | --screenshot <path> | --render <html> <png> \
                  | --wpt-run <http-or-https-url> [--budget <ms>]]"
             );
@@ -357,6 +384,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -373,6 +401,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -389,6 +418,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -409,6 +439,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -429,6 +460,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -503,6 +535,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -525,6 +558,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -591,6 +625,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -661,6 +696,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -680,6 +716,7 @@ mod tests {
                 history: true,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -737,6 +774,7 @@ mod tests {
                 history: false,
                 bookmarks: true,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -806,6 +844,7 @@ mod tests {
                 history: false,
                 bookmarks: true,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -828,6 +867,7 @@ mod tests {
                 history: true,
                 bookmarks: false,
                 downloads: false,
+                settings: false,
             }
         );
     }
@@ -848,6 +888,7 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: true,
+                settings: false,
             }
         );
     }
@@ -925,6 +966,102 @@ mod tests {
                 history: false,
                 bookmarks: false,
                 downloads: true,
+                settings: false,
+            }
+        );
+    }
+
+    #[test]
+    fn should_accept_settings() {
+        // The settings entry (leg 152, D160): `--settings` opens the
+        // window on the internal settings page built from the D160
+        // settings store — the sixth document source, mutually exclusive
+        // with the other five.
+        assert_eq!(
+            parse(&["--settings".to_string()]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: None,
+                scroll: 0.0,
+                history: false,
+                bookmarks: false,
+                downloads: false,
+                settings: true,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_settings_together_with_the_other_document_sources() {
+        // One document source per run: the settings page is mutually
+        // exclusive with the positional page, `--url`, `--history`,
+        // `--bookmarks`, and `--downloads`, in either order.
+        assert_eq!(
+            parse(&["--settings".to_string(), "page.html".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["page.html".to_string(), "--settings".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--settings".to_string(),
+                "--url".to_string(),
+                "http://example.test/".to_string()
+            ]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--url".to_string(),
+                "http://example.test/".to_string(),
+                "--settings".to_string()
+            ]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["--settings".to_string(), "--history".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--settings".to_string(),
+                "--bookmarks".to_string(),
+                "--downloads".to_string()
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_duplicate_settings() {
+        assert_eq!(
+            parse(&["--settings".to_string(), "--settings".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_settings_with_the_other_window_options() {
+        assert_eq!(
+            parse(&[
+                "--exit-after".to_string(),
+                "250".to_string(),
+                "--settings".to_string(),
+                "--scroll".to_string(),
+                "100".to_string()
+            ]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: Some(Duration::from_millis(250)),
+                scroll: 100.0,
+                history: false,
+                bookmarks: false,
+                downloads: false,
+                settings: true,
             }
         );
     }

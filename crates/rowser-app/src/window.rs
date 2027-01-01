@@ -134,6 +134,7 @@ use rowser_ui::downloads::{
     SEARCH_QUERY_FIELD as DOWNLOAD_SEARCH_QUERY_FIELD,
 };
 use rowser_ui::history::{CLEAR_FORM_ACTION, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD};
+use rowser_ui::settings::{SET_FORM_ACTION, SET_VALUE_FIELD, SettingEntry};
 
 use crate::chrome;
 use crate::content::{self, ContentError, Page};
@@ -299,6 +300,14 @@ struct WindowApp {
     /// page; a navigation resets it (the listing never outlives the
     /// page that built from it).
     downloads_page: bool,
+    /// Whether the window presents the internal settings page (leg 152,
+    /// D160 — features.md C11's surface): the page builds from the D160
+    /// settings store and the form submissions intercept — the per-setting
+    /// set forms re-render the page instead of navigating (the page is
+    /// internal: no fetch target). `false` for every document-source
+    /// page; a navigation resets it (the page never outlives the page
+    /// that built from it).
+    settings_page: bool,
     /// The query the currently presented internal listing was rendered
     /// for (leg 138, D145): the search rides it, and the delete/clear
     /// re-renders preserve it (the user keeps the search context across
@@ -1695,6 +1704,13 @@ impl WindowApp {
             self.submit_downloads_form(facts);
             return;
         }
+        // D160: the internal settings page's forms never navigate — the
+        // set intercept re-renders the page (the same internal-page
+        // posture as the listing pages).
+        if self.settings_page {
+            self.submit_settings_form(facts);
+            return;
+        }
         if self.navigation.is_none() {
             return;
         }
@@ -2311,6 +2327,150 @@ impl WindowApp {
             Err(err) => {
                 eprintln!(
                     "rowser-app: the download listing's script surface failed to build \
+                     ({err}); the presented page survives"
+                );
+                return;
+            }
+        };
+        self.page = Some(page);
+        self.script = Some(script);
+        self.script_epoch = Instant::now();
+        self.realm_signature = Some(realm_signature);
+        self.storage_origin = bound_origin;
+        self.cookie_host = cookie_host;
+        self.scroll = scroll;
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        self.present();
+    }
+
+    /// Handles one form submission on the internal settings page
+    /// (D160 — the D148 edit sibling shape): the per-row set action (the
+    /// [`SET_FORM_ACTION`] token + `:` + the setting's key — the key
+    /// rides the action token itself, the D141/D148 shape; the value
+    /// input is visible and submits — the D71 limit is the hidden inputs
+    /// only) writes the setting and re-renders the page. The value rides
+    /// the laid-out form data at its current value (the seed or the live
+    /// edit — the D71 collection shape — the D148 sibling; a missing
+    /// pair rides as empty — the D148 `unwrap_or_default` shape). The
+    /// producer-layer normalization (the D148 posture — the store stays
+    /// thin): an empty/blank value clears the setting
+    /// ([`Storage::remove_setting`] — the browser's clear-the-field
+    /// shape; the v0 settings never carry a meaningful empty value); a
+    /// non-empty value rides trimmed (the surrounding whitespace never
+    /// rides meaningful — the D148 posture). The absent store reports
+    /// (the D138 fail-open posture — the open already reported); a
+    /// failed write reports and the page re-renders from the store's
+    /// state. An empty key, an unknown, or a missing token reports and
+    /// the page survives (the D26 posture — the D138/D140 sibling
+    /// shape).
+    fn submit_settings_form(&mut self, facts: &rowser_layout::FormFacts) {
+        match facts.action.as_deref() {
+            Some(action) => {
+                if let Some(key) = action
+                    .strip_prefix(SET_FORM_ACTION)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                {
+                    if key.is_empty() {
+                        eprintln!(
+                            "rowser-app: the settings page's set action carried no key; \
+                             the page survives"
+                        );
+                    } else {
+                        let value = self
+                            .page
+                            .as_ref()
+                            .map(|page| {
+                                submit::collect_form_data(
+                                    &page.result().root,
+                                    &self.form,
+                                    facts.form_index,
+                                )
+                            })
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|(name, _)| name == SET_VALUE_FIELD)
+                            .map(|(_, value)| value)
+                            .unwrap_or_default();
+                        let trimmed = value.trim();
+                        match self.storage.as_ref() {
+                            Some(store) => {
+                                let result = if trimmed.is_empty() {
+                                    // The empty value clears the setting
+                                    // (the D148 normalization shape — the
+                                    // v0 settings never carry a meaningful
+                                    // empty value).
+                                    store.remove_setting(key)
+                                } else {
+                                    store.set_setting(key, trimmed)
+                                };
+                                if let Err(err) = result {
+                                    eprintln!(
+                                        "rowser-app: writing the setting {key} failed \
+                                         ({err}); the page re-renders from the store's state"
+                                    );
+                                }
+                            }
+                            None => {
+                                eprintln!(
+                                    "rowser-app: the settings page carries no store (the \
+                                     open already reported); the page re-renders"
+                                );
+                            }
+                        }
+                        self.present_settings_listing();
+                    }
+                } else {
+                    eprintln!(
+                        "rowser-app: the settings page's form carried an unknown action \
+                         ({action}); the page survives"
+                    );
+                }
+            }
+            None => eprintln!(
+                "rowser-app: the settings page's form carried no action; the page survives"
+            ),
+        }
+    }
+
+    /// Re-presents the internal settings page (D160): rebuilds the page
+    /// HTML (the known-keys read — the D138 sibling shape), rebuilds the
+    /// page + the script surface, and resets the interaction state (the
+    /// D68 navigation posture — a re-rendered document invalidates every
+    /// focus/form path, and the scroll returns to the top). The settings
+    /// realm is unbound (no origin, no cookie, no history entry — the
+    /// D79 rationale extends), so no writes drain before the swap. The
+    /// presentation rebuilds from the store's state.
+    fn present_settings_listing(&mut self) {
+        let html = settings_listing_html(self.storage.as_ref());
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, height) = self.canvas;
+        let page = match content::build(&html, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the settings page rebuild failed ({err}); the presented \
+                     page survives"
+                );
+                return;
+            }
+        };
+        let scroll = ScrollState::new(page.content_height(), height as f32);
+        let (script, bound_origin, cookie_host, realm_signature) = match build_script_surface(
+            page.document(),
+            "the settings page",
+            None,
+            self.navigation.as_mut(),
+            &mut self.storage,
+            &mut self.session_storage,
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the settings page's script surface failed to build \
                      ({err}); the presented page survives"
                 );
                 return;
@@ -3168,6 +3328,10 @@ impl WindowApp {
         // (the same posture — the listing never outlives the page that
         // built from it).
         self.downloads_page = false;
+        // D160: the navigation replaces the internal settings page
+        // (the same posture — the page never outlives the page that
+        // built from it).
+        self.settings_page = false;
         // D145: the navigation resets the presented query — the
         // listing's search context never outlives the page (the same
         // posture as the listing markers above).
@@ -3632,6 +3796,7 @@ impl WindowApp {
         self.history_page = false;
         self.bookmarks_page = false;
         self.downloads_page = false;
+        self.settings_page = false;
         self.presented_query = None;
         self.csp = None;
         self.csp_report_only = None;
@@ -4489,6 +4654,56 @@ fn download_listing_html(storage: Option<&Storage>, query: Option<&str>) -> Stri
     )
 }
 
+/// The settings page's known-keys vocabulary (D160 — the producer
+/// layer's grammar, the D141/D144 precedent): the (key, label) pairs
+/// the settings page renders + the set intercept accepts. The v0 set
+/// rides the four concrete C11 items with a consumer wiring target (the
+/// search engine — the omnibox fallback; the homepage — the bare
+/// launch; the theme — the chrome band; the downloads directory — the
+/// download path — the wiring rides the next leg); the privacy toggles
+/// and the experimental-features flag ride the recorded refinement list
+/// (the semantics undecided).
+const SETTINGS_KEYS: &[(&str, &str)] = &[
+    ("search_engine", "Search engine"),
+    ("homepage", "Homepage"),
+    ("theme", "Theme"),
+    ("downloads_dir", "Downloads directory"),
+];
+
+/// Builds the windowed settings page's HTML from the store's current
+/// state (D160): the known-keys read — [`Storage::get_setting`] per
+/// vocabulary key — mapped through the display layer
+/// (`rowser_ui::settings` — the D160 pure surface). Report-and-continue
+/// (the D26 posture): a failed read reports and the entry renders
+/// unset; no store (the open already reported — the D26 degrade)
+/// renders every entry unset without a second report.
+fn settings_listing_html(storage: Option<&Storage>) -> String {
+    let entries: Vec<SettingEntry> = SETTINGS_KEYS
+        .iter()
+        .map(|(key, label)| {
+            let value = match storage {
+                None => None,
+                Some(store) => match store.get_setting(key) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        eprintln!(
+                            "rowser-app: the settings read for {key} failed ({err}); the \
+                             entry renders unset"
+                        );
+                        None
+                    }
+                },
+            };
+            SettingEntry {
+                key: (*key).to_owned(),
+                label: (*label).to_owned(),
+                value,
+            }
+        })
+        .collect();
+    rowser_ui::settings::settings_page_html(&entries)
+}
+
 /// Records one visit of the presented page (D137 — the D136 history
 /// store's first consumer): the site key is the URL's host (the
 /// D136-recorded v0 producer shape — the eTLD+1/registrable-domain
@@ -4796,7 +5011,9 @@ fn wall_now_ms() -> u64 {
 /// the D139 bookmark store when `bookmarks` is set (leg 133, D140 —
 /// features.md C5's listing half), or the internal download shelf built
 /// from the D142 download store when `downloads` is set (leg 136, D143 —
-/// features.md C6's listing half), through the wgpu
+/// features.md C6's listing half), or the internal settings page built
+/// from the D160 settings store when `settings` is set (leg 152, D160 —
+/// features.md C11's surface), through the wgpu
 /// backend when a usable GPU exists; otherwise keeps the plain empty
 /// window (D4 fallback). The page's script surface (engine + hydration,
 /// D60) resolves with it — fail-fast. `initial_scroll` (px) is the starting
@@ -4813,6 +5030,12 @@ fn wall_now_ms() -> u64 {
 /// [`WindowError::Window`] if window creation fails, and
 /// [`WindowError::Gpu`] if wgpu rendering fails after the window was
 /// consumed (the window cannot be shown afterwards).
+///
+/// The entry-shape vocabulary rides as flags — each document source
+/// adds its own flag (the arg count follows the `paint_box`/
+/// `run_fragment` precedent; a params-struct restructure rides a
+/// recorded refinement).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     exit_after: Option<Duration>,
     html: Option<&Path>,
@@ -4821,6 +5044,7 @@ pub(crate) fn run(
     history: bool,
     bookmarks: bool,
     downloads: bool,
+    settings: bool,
 ) -> Result<(), WindowError> {
     // Resolve the document before the event loop starts (D36/D50/D69): a
     // missing, unreadable, unfetchable, or invalid page fails fast with a
@@ -4924,6 +5148,35 @@ pub(crate) fn run(
         let nav = Navigation::with_jar(connector.clone(), jar);
         let listing_store = open_profile_storage();
         let listing_html = download_listing_html(listing_store.as_ref(), None);
+        let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
+        (
+            page,
+            scroll,
+            framebuffer,
+            Some(nav),
+            None,
+            cookie_path,
+            saved_revision,
+            None,
+            None,
+            Some(connector),
+        )
+    } else if settings {
+        // D160: the settings entry — the windowed page presents the
+        // internal settings page built from the D160 settings store. The
+        // profile store opens like the sibling entries' (the open reports
+        // and the page renders the unset entries when it fails — the
+        // D26 degrade); the navigation surface rides the established
+        // internal-page shape. The page itself carries no URL: no base
+        // URL, no cookie binding, no visit recorded for its own
+        // presentation.
+        let cookie_path = profile_cookies_path();
+        let jar = load_profile_cookies(cookie_path.as_deref());
+        let saved_revision = jar.revision();
+        let connector = Arc::new(SocketConnector::new(bundled_roots()));
+        let nav = Navigation::with_jar(connector.clone(), jar);
+        let listing_store = open_profile_storage();
+        let listing_html = settings_listing_html(listing_store.as_ref());
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -5045,6 +5298,10 @@ pub(crate) fn run(
         // D143: the download shelf entry's label — the same internal-page
         // posture.
         "the downloads page".to_owned()
+    } else if settings {
+        // D160: the settings entry's label — the same internal-page
+        // posture.
+        "the settings page".to_owned()
     } else {
         match (url, html) {
             (Some(url), _) => url.to_string(),
@@ -5107,6 +5364,7 @@ pub(crate) fn run(
         history_page: history,
         bookmarks_page: bookmarks,
         downloads_page: downloads,
+        settings_page: settings,
         presented_query: None,
     };
     // D157: the session stack seeds at the entry URL — the URL entry's
@@ -5325,6 +5583,8 @@ pub(crate) fn run_wpt(
         bookmarks_page: false,
         // D144: likewise for the internal download shelf.
         downloads_page: false,
+        // D160: likewise for the internal settings page.
+        settings_page: false,
         // D145: the WPT page never carries a presented query.
         presented_query: None,
     };
@@ -5394,6 +5654,7 @@ mod tests {
             Some(Path::new("/nonexistent/rowser-page.html")),
             None,
             0.0,
+            false,
             false,
             false,
             false,
@@ -5533,6 +5794,8 @@ mod tests {
             bookmarks_page: false,
             // D144: likewise for the internal download shelf.
             downloads_page: false,
+            // D160: likewise for the internal settings page.
+            settings_page: false,
             // D145: the fixture pages never carry a presented query.
             presented_query: None,
         }
@@ -6542,12 +6805,14 @@ mod tests {
         app.history_page = true;
         app.bookmarks_page = true;
         app.downloads_page = true;
+        app.settings_page = true;
         app.presented_query = Some("q".to_owned());
         app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
         app.apply_click();
         assert!(!app.history_page, "the history marker resets");
         assert!(!app.bookmarks_page, "the bookmark marker resets");
         assert!(!app.downloads_page, "the download marker resets");
+        assert!(!app.settings_page, "the settings marker resets");
         assert_eq!(app.presented_query, None, "the presented query resets");
     }
 
@@ -9779,7 +10044,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let err = run(None, None, Some(&url), 0.0, false, false, false)
+        let err = run(None, None, Some(&url), 0.0, false, false, false, false)
             .expect_err("an unreachable URL must fail the run");
         assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
     }
@@ -10917,6 +11182,7 @@ mod tests {
             history_page: true,
             bookmarks_page: false,
             downloads_page: false,
+            settings_page: false,
             presented_query: None,
             csp: None,
             csp_report_only: None,
@@ -11298,6 +11564,7 @@ mod tests {
             history_page: false,
             bookmarks_page: true,
             downloads_page: false,
+            settings_page: false,
             presented_query: None,
             csp: None,
             csp_report_only: None,
@@ -12078,6 +12345,7 @@ mod tests {
             history_page: false,
             bookmarks_page: false,
             downloads_page: true,
+            settings_page: false,
             presented_query: None,
             csp: None,
             csp_report_only: None,
@@ -13449,5 +13717,348 @@ mod tests {
             Some(Color::WHITE),
             "the glyph ink drops with the panel"
         );
+    }
+
+    /// Seeds one setting through the store (the test fixture shape —
+    /// the D139 `seed_bookmark` sibling).
+    fn seed_setting(store: &Storage, key: &str, value: &str) {
+        store.set_setting(key, value).expect("the setting seeds");
+    }
+
+    /// Builds a windowed app presenting the internal settings page
+    /// (D160 — the test shape): the store seeds the page (injected —
+    /// the real profile never rides, the D137 posture), the optional
+    /// navigation surface rides the established internal-page shape,
+    /// and the `settings_page` marker arms the form intercept. The page
+    /// builds through the same `settings_listing_html` +
+    /// `build_script_surface` shape the `--settings` entry rides.
+    fn settings_app(store: Storage, navigation: Option<Navigation>) -> WindowApp {
+        let listing = settings_listing_html(Some(&store));
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let page =
+            content::build(&listing, SAMPLE_WIDTH, &text).expect("the pipeline must not fail");
+        let scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
+        let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        let mut storage = Some(store);
+        let mut session = BTreeMap::new();
+        let mut navigation = navigation;
+        let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
+            page.document(),
+            "the settings page",
+            None,
+            navigation.as_mut(),
+            &mut storage,
+            &mut session,
+        )
+        .expect("the script surface builds");
+        WindowApp {
+            deadline: None,
+            failure: None,
+            window: None,
+            window_id: None,
+            renderer: None,
+            degraded: false,
+            page: Some(page),
+            script: Some(script),
+            script_epoch: Instant::now(),
+            realm_signature: Some(realm_signature),
+            navigation,
+            base_url: None,
+            history_page: false,
+            bookmarks_page: false,
+            downloads_page: false,
+            settings_page: true,
+            presented_query: None,
+            csp: None,
+            csp_report_only: None,
+            storage,
+            storage_origin: bound_origin,
+            session_storage: session,
+            cookie_host,
+            cookie_path: None,
+            cookies_saved_revision: 0,
+            downloads_dir: None,
+            ws_connector: None,
+            ws_sessions: Vec::new(),
+            scroll,
+            focus: FocusState::new(),
+            form: FormState::new(),
+            cursor: None,
+            surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            band_height: 0,
+            session_stack: Vec::new(),
+            session_index: 0,
+            omnibox_focused: false,
+            omnibox_text: String::new(),
+            omnibox_suggestions: Vec::new(),
+            omnibox_selected: None,
+            framebuffer,
+        }
+    }
+
+    /// Resolves the first set form's value control (the D148
+    /// `edit_form_controls` sibling shape): the run path + the form's
+    /// facts (the action token carries the key — the D141/D148 grammar).
+    fn settings_value_form_controls(page: &Page) -> (RunPath, rowser_layout::FormFacts) {
+        fn walk(
+            laid: &rowser_layout::LaidBox,
+            prefix: &mut Vec<usize>,
+        ) -> Option<(RunPath, rowser_layout::FormFacts)> {
+            for (index, child) in laid.children.iter().enumerate() {
+                match child {
+                    rowser_layout::LaidChild::Block(block) => {
+                        prefix.push(index);
+                        if let Some(found) = walk(block, prefix) {
+                            return Some(found);
+                        }
+                        prefix.pop();
+                    }
+                    rowser_layout::LaidChild::Inline(inline) => {
+                        for (segment, segment_laid) in inline.segments.iter().enumerate() {
+                            for (run_index, run) in segment_laid.runs.iter().enumerate() {
+                                prefix.push(index);
+                                prefix.push(segment);
+                                prefix.push(run_index);
+                                if let Some(facts) = run
+                                    .identity
+                                    .as_ref()
+                                    .filter(|identity| {
+                                        identity.name.as_deref() == Some(SET_VALUE_FIELD)
+                                    })
+                                    .and_then(|identity| identity.form.clone())
+                                {
+                                    return Some((prefix.clone(), facts));
+                                }
+                                prefix.pop();
+                                prefix.pop();
+                                prefix.pop();
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        walk(&page.result().root, &mut Vec::new())
+            .expect("the settings page carries a set form's value control")
+    }
+
+    #[test]
+    fn should_present_the_settings_listing_from_the_store() {
+        // The page presentation (D160): the known-keys vocabulary rides
+        // as rows — the labels + the recorded values pre-fill the value
+        // inputs (the unset entries ride empty — the D148 titleless
+        // shape).
+        let store = memory_store();
+        seed_setting(&store, "search_engine", "https://search.test/?q=");
+        let app = settings_app(store, None);
+        assert!(app.settings_page, "the marker arms the form intercept");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(text.contains("SETTINGS"), "the header rides: {text}");
+        assert!(
+            text.contains("Search engine")
+                && text.contains("Homepage")
+                && text.contains("Theme")
+                && text.contains("Downloads directory"),
+            "the known-keys rows ride: {text}"
+        );
+        // The recorded value pre-fills the row's value input (the value
+        // rides as the input's attribute — the D148 label text is the
+        // row's label, not the value).
+        let input = find_element(page.document(), "input").expect("the value input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("https://search.test/?q="),
+            "the recorded value pre-fills the input"
+        );
+    }
+
+    #[test]
+    fn should_render_unset_settings_with_empty_inputs() {
+        // The unset shape (D160 — the D148 titleless-row sibling): no
+        // setting recorded — every row rides with its label and the
+        // value input rides empty (the settings page carries no empty
+        // state — the v0 vocabulary is fixed and never empty).
+        let app = settings_app(memory_store(), None);
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("Search engine") && text.contains("Downloads directory"),
+            "the rows ride: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the value input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some(""),
+            "the unset setting's input rides empty"
+        );
+    }
+
+    #[test]
+    fn should_write_the_setting_on_a_typed_edit() {
+        // The set intercept (D160 — the D148 edit sibling shape): the
+        // row set form's action token carries the key; the value edit
+        // rides the live form state (the D71 collection shape — the
+        // overlay seeds at the run text's end), the store writes the
+        // trimmed value, and the re-rendered page carries the new
+        // value.
+        let store = memory_store();
+        seed_setting(&store, "search_engine", "https://search.test/?q=");
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = settings_app(store, Some(Navigation::new(mock)));
+        let (path, facts) =
+            settings_value_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        assert!(
+            app.form.apply_key(
+                &path,
+                "https://search.test/?q=",
+                &FormKey::Character("x".into())
+            ),
+            "the value edit lands in the form state"
+        );
+        app.submit_settings_form(&facts);
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let storage = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present");
+        assert_eq!(
+            storage
+                .get_setting("search_engine")
+                .expect("the read lands")
+                .as_deref(),
+            Some("https://search.test/?q=x"),
+            "the edited value lands"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let input = find_element(page.document(), "input").expect("the value input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("https://search.test/?q=x"),
+            "the re-rendered page carries the new value"
+        );
+    }
+
+    #[test]
+    fn should_clear_the_setting_when_the_value_is_empty() {
+        // The empty-value normalization (D160 — the D148 title gate's
+        // sibling shape): popping the pre-filled value to empty rides
+        // `remove_setting` (the setting clears — the browser's
+        // clear-the-field shape) instead of writing an empty value.
+        let store = memory_store();
+        let base = "https://search.test/?q=";
+        seed_setting(&store, "search_engine", base);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = settings_app(store, Some(Navigation::new(mock)));
+        let (path, facts) =
+            settings_value_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        for _ in 0..base.chars().count() {
+            app.form.apply_key(&path, base, &FormKey::Backspace);
+        }
+        app.submit_settings_form(&facts);
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let storage = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present");
+        assert_eq!(
+            storage
+                .get_setting("search_engine")
+                .expect("the read lands"),
+            None,
+            "the empty value cleared the setting"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let input = find_element(page.document(), "input").expect("the value input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some(""),
+            "the re-rendered page carries the setting as unset"
+        );
+    }
+
+    #[test]
+    fn should_not_write_an_empty_key_on_the_set_action() {
+        // The empty-key guard (D160 — the D141/D148 sibling shape): the
+        // set action carried no key — the intercept reports and
+        // survives (the D26 posture), the store was not written.
+        let store = memory_store();
+        seed_setting(&store, "theme", "dark");
+        let mut app = settings_app(store, None);
+        app.submit_settings_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{SET_FORM_ACTION}:")),
+            method: None,
+        });
+        let storage = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present");
+        assert_eq!(
+            storage
+                .get_setting("theme")
+                .expect("the read lands")
+                .as_deref(),
+            Some("dark"),
+            "the empty key wrote nothing"
+        );
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(text.contains("SETTINGS"), "the page survives: {text}");
+    }
+
+    #[test]
+    fn should_report_and_survive_on_an_unknown_action() {
+        // The unknown-action posture (D160 — the D138/D140 sibling
+        // shape): the token the intercept does not recognize reports
+        // and the page survives.
+        let mut app = settings_app(memory_store(), None);
+        app.submit_settings_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some("rowser-settings:bogus".to_owned()),
+            method: None,
+        });
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(text.contains("SETTINGS"), "the page survives: {text}");
+    }
+
+    #[test]
+    fn should_report_and_survive_when_no_action_rides() {
+        // The missing-action posture (D160 — the D138 sibling shape):
+        // the form carried no action — the intercept reports and the
+        // page survives.
+        let mut app = settings_app(memory_store(), None);
+        app.submit_settings_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: None,
+            method: None,
+        });
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(text.contains("SETTINGS"), "the page survives: {text}");
+    }
+
+    #[test]
+    fn should_survive_a_set_without_a_store() {
+        // The absent-store gate (D160 — the D138 fail-open posture):
+        // the settings page carries no store (the open already
+        // reported) — the set reports and the page re-renders from the
+        // store-less state (every entry unset).
+        let mut app = settings_app(memory_store(), None);
+        app.storage = None;
+        let (_path, facts) =
+            settings_value_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        app.submit_settings_form(&facts);
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(text.contains("SETTINGS"), "the page survives: {text}");
     }
 }

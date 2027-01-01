@@ -175,3 +175,37 @@ fn should_persist_entries_when_reopened_from_the_same_file() {
         1
     );
 }
+
+#[test]
+fn should_persist_settings_when_reopened_from_the_same_file() {
+    // The D160 settings store's persistence boundary: settings written
+    // through one open database survive closing it and reopening the
+    // same file — the v5 schema's `settings` table rides the same ladder.
+    let db = TempDatabase::new("persist-settings");
+    {
+        let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database opens");
+        storage
+            .set_setting("search_engine", "https://search.test/?q=")
+            .expect("the first write lands");
+        storage
+            .set_setting("theme", "dark")
+            .expect("the second write lands");
+    }
+    let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database reopens");
+    assert_eq!(
+        storage
+            .get_setting("search_engine")
+            .expect("the read lands")
+            .as_deref(),
+        Some("https://search.test/?q="),
+        "the first setting survives the reopen"
+    );
+    assert_eq!(
+        storage
+            .get_setting("theme")
+            .expect("the read lands")
+            .as_deref(),
+        Some("dark"),
+        "the second setting survives the reopen"
+    );
+}

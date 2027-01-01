@@ -15,7 +15,11 @@
 //! timestamp formatting, and the escaped listing HTML. The error page's
 //! display layer landed with leg 143 (D151 — features.md C13): [`errors`]
 //! builds the windowed error page's document — the failed URL, the
-//! failure reason, and the RETRY anchor — over the D138 escape. The rest
+//! failure reason, and the RETRY anchor — over the D138 escape. The
+//! settings page's display layer landed with leg 152 (D160 —
+//! features.md C11's surface): [`settings`] maps the D160 settings
+//! store's reads onto the windowed settings page's document — the
+//! per-setting rows over the D138 house band vocabulary. The rest
 //! of the crate stays the Phase 0 skeleton — see docs/from-scratch-plan.md
 //! §2 (crate table) and docs/decisions.md (tiers).
 
@@ -23,3 +27,4 @@ pub mod bookmarks;
 pub mod downloads;
 pub mod errors;
 pub mod history;
+pub mod settings;
