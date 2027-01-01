@@ -1,9 +1,10 @@
 //! The bookmark store (D139 — features.md C5's data layer): one row per
 //! saved bookmark — ULID id (D10), url, the optional title, and the
 //! creation time — over the v3 schema's `bookmarks` table. The
-//! add/list/search/remove/clear surface is the data layer the bookmark
-//! UI (the add affordance + the listing) rides; folders and the
-//! bookmarks bar are optional (C5) and stand as recorded refinements.
+//! add/list/search/update/remove/clear surface is the data layer the
+//! bookmark UI (the add affordance + the listing + the edit surface) rides;
+//! folders and the bookmarks bar are optional (C5) and stand as recorded
+//! refinements.
 //!
 //! The store stays thin (the D77/D136 posture): urls are opaque strings —
 //! normalization and validation belong to the producer layer (the add
@@ -137,6 +138,32 @@ impl Storage {
              ORDER BY created_at DESC, rowid DESC LIMIT ?2",
             params![query, limit],
         )
+    }
+
+    /// Updates the bookmark with id `id`: writes `url` + the optional
+    /// `title` (the D142 [`Storage::update_download`] mirror — the
+    /// full-state write of the two editable fields; the creation time
+    /// rides untouched — editing a bookmark does not reorder it).
+    ///
+    /// Idempotent posture: updating a bookmark that was never added (or
+    /// was already removed) succeeds as a no-op (the D142 sibling shape
+    /// — the stale id is a race the v0 does not model; a "not found"
+    /// report is a recorded refinement). Url validation belongs to the
+    /// producer layer (the D77/D139 posture — the store trusts its
+    /// caller; the app's edit intercept gates the empty url).
+    pub fn update_bookmark(
+        &self,
+        id: &str,
+        url: &str,
+        title: Option<&str>,
+    ) -> Result<(), StorageError> {
+        self.conn
+            .execute(
+                "UPDATE bookmarks SET url = ?2, title = ?3 WHERE id = ?1",
+                params![id, url, title],
+            )
+            .map_err(|error| query_error("updating the bookmark", error))?;
+        Ok(())
     }
 
     /// Removes the bookmark with id `id`. Idempotent: removing a bookmark
@@ -372,6 +399,54 @@ mod tests {
                 .expect("the search lands")
                 .is_empty(),
             "a non-matching query reads empty"
+        );
+    }
+
+    #[test]
+    fn should_update_the_bookmark_fields_when_update_bookmark() {
+        // The edit surface (D148 — the D142 `update_download` mirror):
+        // the update writes the url + the title (both transitions ride:
+        // Some→Some, Some→None, None→Some); the creation time rides
+        // untouched (editing does not reorder).
+        let storage = memory();
+        let id = add(&storage, "https://example.test/a", Some("A page"), 1000);
+        storage
+            .update_bookmark(&id, "https://example.test/b", Some("B page"))
+            .expect("the update lands");
+        let bookmarks = storage.bookmarks(10).expect("the listing lands");
+        assert_eq!(bookmarks.len(), 1, "the update adds no row");
+        assert_eq!(bookmarks[0].url, "https://example.test/b");
+        assert_eq!(bookmarks[0].title.as_deref(), Some("B page"));
+        assert_eq!(bookmarks[0].created_at_ms, 1000, "the time rides untouched");
+        // The title clears (Some→None) and comes back (None→Some).
+        storage
+            .update_bookmark(&id, "https://example.test/b", None)
+            .expect("the titleless update lands");
+        let bookmarks = storage.bookmarks(10).expect("the listing lands");
+        assert_eq!(bookmarks[0].title, None, "the title cleared");
+        storage
+            .update_bookmark(&id, "https://example.test/c", Some("C page"))
+            .expect("the retitled update lands");
+        let bookmarks = storage.bookmarks(10).expect("the listing lands");
+        assert_eq!(bookmarks[0].url, "https://example.test/c");
+        assert_eq!(bookmarks[0].title.as_deref(), Some("C page"));
+    }
+
+    #[test]
+    fn should_no_op_when_the_bookmark_is_absent_on_update() {
+        // The D142 `update_download` mirror: updating a bookmark that was
+        // never added (or was already removed) succeeds as a no-op (the
+        // stale id is a race the v0 does not model).
+        let storage = memory();
+        add(&storage, "https://example.test/a", None, 1000);
+        storage
+            .update_bookmark("01JR0000000000000000000000", "https://example.test/z", None)
+            .expect("the absent update succeeds as a no-op");
+        let bookmarks = storage.bookmarks(10).expect("the listing lands");
+        assert_eq!(bookmarks.len(), 1, "the listing keeps its row");
+        assert_eq!(
+            bookmarks[0].url, "https://example.test/a",
+            "the absent id wrote nothing"
         );
     }
 

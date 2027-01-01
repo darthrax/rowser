@@ -106,7 +106,8 @@ use rowser_storage::{Storage, StorageError};
 use rowser_ui::bookmarks::{
     CLEAR_FORM_ACTION as BOOKMARK_CLEAR_FORM_ACTION,
     DELETE_FORM_ACTION as BOOKMARK_DELETE_FORM_ACTION,
-    SEARCH_FORM_ACTION as BOOKMARK_SEARCH_FORM_ACTION,
+    EDIT_FORM_ACTION as BOOKMARK_EDIT_FORM_ACTION, EDIT_TITLE_FIELD as BOOKMARK_EDIT_TITLE_FIELD,
+    EDIT_URL_FIELD as BOOKMARK_EDIT_URL_FIELD, SEARCH_FORM_ACTION as BOOKMARK_SEARCH_FORM_ACTION,
     SEARCH_QUERY_FIELD as BOOKMARK_SEARCH_QUERY_FIELD,
 };
 use rowser_ui::downloads::{
@@ -1725,19 +1726,27 @@ impl WindowApp {
     }
 
     /// Handles one form submission on the internal bookmark listing page
-    /// (D140/D141 — the D146 download-clear sibling shape): the search
-    /// action re-renders the listing for the submitted query; the
-    /// per-row delete action (the [`BOOKMARK_DELETE_FORM_ACTION`] token +
-    /// `:` + the bookmark's ULID id — the hidden input does not submit,
-    /// the D71 v0 limit, so the id rides the action itself) removes the
-    /// row by id and re-renders; the clear action (the
-    /// [`BOOKMARK_CLEAR_FORM_ACTION`] token) clears the store and
-    /// re-renders (the D138 clear-form fail-open posture on both store
-    /// calls). Every re-render preserves the presented query (D145 —
-    /// the search context survives the re-render; every navigation
-    /// resets it). The action token decides (the generated document's
-    /// forms carry the `rowser_ui::bookmarks` constants — the single
-    /// source); an unknown or missing token reports and the page
+    /// (D140/D141 — the D146 download-clear sibling shape; D148 — the
+    /// edit surface): the search action re-renders the listing for the
+    /// submitted query; the per-row delete action (the
+    /// [`BOOKMARK_DELETE_FORM_ACTION`] token + `:` + the bookmark's ULID
+    /// id — the hidden input does not submit, the D71 v0 limit, so the
+    /// id rides the action itself) removes the row by id and re-renders;
+    /// the per-row edit action (the [`BOOKMARK_EDIT_FORM_ACTION`] token +
+    /// `:` + the id — the D148 edit surface) collects the form's
+    /// title/url inputs at their current values (the seed or the live
+    /// edit — the D71 collection shape) and updates the row (the
+    /// producer-layer gates per the D139 posture — the store stays thin:
+    /// an empty/blank url reports and survives (the D26 posture — a
+    /// bookmark without a url is a dead row); an empty/blank title rides
+    /// as `None` (the row label falls back to the url — the D140 shape));
+    /// the clear action (the [`BOOKMARK_CLEAR_FORM_ACTION`] token) clears
+    /// the store and re-renders (the D138 clear-form fail-open posture on
+    /// both store calls). Every re-render preserves the presented query
+    /// (D145 — the search context survives the re-render; every
+    /// navigation resets it). The action token decides (the generated
+    /// document's forms carry the `rowser_ui::bookmarks` constants — the
+    /// single source); an unknown or missing token reports and the page
     /// survives (the D26 posture — the D138/D140 sibling shape). The
     /// query value rides the laid-out form data (the seed value or the
     /// live edit — the D71 collection shape).
@@ -1786,6 +1795,83 @@ impl WindowApp {
             }
             Some(action) => {
                 if let Some(id) = action
+                    .strip_prefix(BOOKMARK_EDIT_FORM_ACTION)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                {
+                    // The edit arm (D148 — the D141 delete sibling
+                    // shape): the id rides the action token; the
+                    // title/url ride the laid-out form data at their
+                    // current values (the seed or the live edit — the
+                    // D71 collection shape — the search arm's sibling).
+                    if id.is_empty() {
+                        eprintln!(
+                            "rowser-app: the bookmark page's edit action carried no id; \
+                             the page survives"
+                        );
+                    } else {
+                        let pairs = self
+                            .page
+                            .as_ref()
+                            .map(|page| {
+                                submit::collect_form_data(
+                                    &page.result().root,
+                                    &self.form,
+                                    facts.form_index,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let field = |name: &str| {
+                            pairs
+                                .iter()
+                                .find(|(field, _)| field == name)
+                                .map(|(_, value)| value.clone())
+                        };
+                        // The producer-layer validation (the D139
+                        // posture — the store stays thin): an
+                        // empty/blank url is a dead row — report and
+                        // survive (the D26 posture); the url's
+                        // surrounding whitespace never rides
+                        // meaningful (the tokenizer's attribute
+                        // stripping is the precedent).
+                        let url = field(BOOKMARK_EDIT_URL_FIELD).unwrap_or_default();
+                        if url.trim().is_empty() {
+                            eprintln!(
+                                "rowser-app: the bookmark edit carried no url; the page \
+                                 survives (the store was not written)"
+                            );
+                        } else {
+                            // An empty/blank title rides as `None`
+                            // (the row label falls back to the url —
+                            // the D140 shape); the title itself rides
+                            // opaque as collected (the D139 posture).
+                            let title = field(BOOKMARK_EDIT_TITLE_FIELD)
+                                .filter(|title| !title.trim().is_empty());
+                            match self.storage.as_ref() {
+                                Some(store) => {
+                                    if let Err(err) =
+                                        store.update_bookmark(id, url.trim(), title.as_deref())
+                                    {
+                                        eprintln!(
+                                            "rowser-app: updating the bookmark failed ({err}); \
+                                             the listing re-renders from the store's state"
+                                        );
+                                    }
+                                }
+                                None => {
+                                    eprintln!(
+                                        "rowser-app: the bookmark listing carries no store (the \
+                                         open already reported); the listing re-renders"
+                                    );
+                                }
+                            }
+                            // D145: the edit re-render preserves the
+                            // presented query (the search context
+                            // survives the row edit).
+                            let presented = self.presented_query.clone();
+                            self.present_bookmarks_listing(presented.as_deref());
+                        }
+                    }
+                } else if let Some(id) = action
                     .strip_prefix(BOOKMARK_DELETE_FORM_ACTION)
                     .and_then(|rest| rest.strip_prefix(':'))
                 {
@@ -10021,6 +10107,260 @@ mod tests {
             input.attribute("value"),
             Some("test"),
             "the query survives the clear re-render"
+        );
+    }
+
+    /// The laid-out tree's first edit-form title control's run path + its
+    /// enclosing form's submission facts (the leg-140 test shape — the
+    /// D148 edit surface): the edit arm collects the form data at
+    /// `form_index`, so the hand-built facts resolve the parser-assigned
+    /// id from the presented tree instead of guessing it (the D141
+    /// hand-built shape extends — the edit form's controls ride the
+    /// row's edit form; the D60 element id is the form's index).
+    fn edit_form_controls(page: &Page) -> (RunPath, rowser_layout::FormFacts) {
+        fn walk(
+            laid: &rowser_layout::LaidBox,
+            prefix: &mut Vec<usize>,
+        ) -> Option<(RunPath, rowser_layout::FormFacts)> {
+            for (index, child) in laid.children.iter().enumerate() {
+                match child {
+                    rowser_layout::LaidChild::Block(block) => {
+                        prefix.push(index);
+                        if let Some(found) = walk(block, prefix) {
+                            return Some(found);
+                        }
+                        prefix.pop();
+                    }
+                    rowser_layout::LaidChild::Inline(inline) => {
+                        for (segment, segment_laid) in inline.segments.iter().enumerate() {
+                            for (run_index, run) in segment_laid.runs.iter().enumerate() {
+                                prefix.push(index);
+                                prefix.push(segment);
+                                prefix.push(run_index);
+                                if let Some(facts) = run
+                                    .identity
+                                    .as_ref()
+                                    .filter(|identity| {
+                                        identity.name.as_deref() == Some(BOOKMARK_EDIT_TITLE_FIELD)
+                                    })
+                                    .and_then(|identity| identity.form.clone())
+                                {
+                                    return Some((prefix.clone(), facts));
+                                }
+                                prefix.pop();
+                                prefix.pop();
+                                prefix.pop();
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        walk(&page.result().root, &mut Vec::new())
+            .expect("the listing carries an edit form's title control")
+    }
+
+    #[test]
+    fn should_update_the_bookmark_on_the_edit_action() {
+        // The edit intercept (D148 — the D141 delete sibling shape):
+        // the row edit form's action token carries the bookmark's ULID
+        // id; the title edit rides the live form state (the D71
+        // collection shape — the overlay seeds at the run text's end),
+        // the store updates url + title (the creation time untouched),
+        // and the re-rendered listing carries the new label.
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        let (title_path, facts) =
+            edit_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        assert!(
+            app.form
+                .apply_key(&title_path, "A page", &FormKey::Character("edited".into())),
+            "the title edit lands in the form state"
+        );
+        app.submit_bookmarks_form(&facts);
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(bookmarks.len(), 1, "the edit adds no row");
+        assert_eq!(
+            bookmarks[0].url, "https://example.test/a",
+            "the url rides unchanged"
+        );
+        assert_eq!(
+            bookmarks[0].title.as_deref(),
+            Some("A pageedited"),
+            "the edited title lands"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("A pageedited"),
+            "the re-rendered listing carries the new label: {text}"
+        );
+    }
+
+    #[test]
+    fn should_not_write_an_empty_url_on_the_edit_action() {
+        // The producer-layer validation (D148 — the D139 posture: the
+        // store stays thin, the producer owns validation): the edit
+        // form's url input carries the empty url — the intercept
+        // reports and survives (the D26 posture), the store was not
+        // written (the title overlay would have landed without the
+        // gate).
+        let store = memory_store();
+        seed_bookmark(&store, "", Some("T"), 0);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        let (title_path, facts) =
+            edit_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        assert!(
+            app.form
+                .apply_key(&title_path, "T", &FormKey::Character("2".into())),
+            "the title edit lands in the form state"
+        );
+        app.submit_bookmarks_form(&facts);
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(bookmarks.len(), 1, "the gated edit adds no row");
+        assert_eq!(bookmarks[0].url, "", "the empty url stays");
+        assert_eq!(
+            bookmarks[0].title.as_deref(),
+            Some("T"),
+            "the gated edit wrote nothing"
+        );
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(
+            text.contains("BOOKMARKS"),
+            "the presented listing survives: {text}"
+        );
+    }
+
+    #[test]
+    fn should_normalize_the_empty_title_on_the_edit_action() {
+        // The title gate (D148): the titleless bookmark's edit form
+        // carries the empty title input — the submitted empty title
+        // rides as `None` (the row label falls back to the url — the
+        // D140 shape; a stored empty title would render an empty
+        // label). The url rides unchanged (the seed value).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", None, 0);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        let (_title_path, facts) =
+            edit_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        app.submit_bookmarks_form(&facts);
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(bookmarks.len(), 1, "the edit adds no row");
+        assert_eq!(
+            bookmarks[0].url, "https://example.test/a",
+            "the url rides unchanged"
+        );
+        assert_eq!(
+            bookmarks[0].title, None,
+            "the empty title rides as None (not Some(\"\"))"
+        );
+    }
+
+    #[test]
+    fn should_survive_an_edit_action_that_carries_no_id() {
+        // The empty-id guard (D148 — the D141 delete sibling shape):
+        // the edit action `rowser-bookmarks:edit:` carries no id after
+        // the colon — the intercept reports and the page survives (the
+        // D26 posture: no store call, no re-render).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", None, 0);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        app.submit_bookmarks_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{BOOKMARK_EDIT_FORM_ACTION}:")),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(bookmarks.len(), 1, "the store stays untouched");
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(
+            text.contains("https://example.test/a"),
+            "the presented listing survives: {text}"
+        );
+    }
+
+    #[test]
+    fn should_preserve_the_query_across_an_edit_re_render() {
+        // The query preservation (D145 over the D148 edit arm): the
+        // edit re-render carries the presented query — the search
+        // context survives the row edit (the uniform rule: every
+        // page-originated re-render preserves the query; only
+        // navigation resets it).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        seed_bookmark(&store, "https://other.test/b", None, 1000);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        // The typed search — both rows match "test".
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        // The edit — the newest row (b, titleless) rides the first
+        // edit form; the overlay seeds the empty title input.
+        let (title_path, facts) =
+            edit_form_controls(app.page.as_ref().expect("the presented page must exist"));
+        assert!(
+            app.form
+                .apply_key(&title_path, "", &FormKey::Character("B page".into())),
+            "the title edit lands in the form state"
+        );
+        app.submit_bookmarks_form(&facts);
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(text.contains("B page"), "the edited row rides: {text}");
+        assert!(text.contains("A page"), "the other row rides: {text}");
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("test"),
+            "the query survives the edit re-render"
         );
     }
 

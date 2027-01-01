@@ -4,11 +4,14 @@
 //! ([`Bookmark`]) onto the document the windowed presentation builds —
 //! the row label (the title with the URL fallback) and the escaped
 //! listing HTML (the search form + the bookmark rows with their
-//! per-row delete forms + the clear-all form + the empty state). The
+//! per-row delete forms + the per-row edit forms + the clear-all form +
+//! the empty state). The
 //! consumer wiring rides the D138/D140/D141 sibling shapes: the search
 //! form + the per-row delete form (the id rides the action token — the
 //! D71 hidden-input limit) + the clear-all form (the D138
-//! history-clear / D146 download-clear sibling shape, D147).
+//! history-clear / D146 download-clear sibling shape, D147) + the
+//! per-row edit form (the D148 edit surface — the title/url inputs ride
+//! pre-filled, the id rides the action token — the D141 shape).
 //!
 //! The layer stays pure (the D86/D88/D138 pure-helper precedent): the
 //! store's rows in, strings out — no store handle, no FS/IO, no windowed
@@ -51,6 +54,24 @@ pub const DELETE_FORM_ACTION: &str = "rowser-bookmarks:delete";
 /// app's intercept matches it and clears the store (the D147 bookmark
 /// clear-all surface).
 pub const CLEAR_FORM_ACTION: &str = "rowser-bookmarks:clear";
+
+/// The per-row edit form's action token (the D148 edit surface — the
+/// D141 delete sibling shape): the row's edit form carries
+/// `"{EDIT_FORM_ACTION}:{id}"` — the bookmark's ULID id rides the
+/// action token itself (the D71 hidden-input limit — the D141 shape).
+/// The app's intercept strips the prefix, collects the form's title/url
+/// inputs at their current values, and updates the row by id.
+pub const EDIT_FORM_ACTION: &str = "rowser-bookmarks:edit";
+
+/// The edit form's title field name — the app's intercept reads the
+/// submitted pair under this name (one source with the generated
+/// document).
+pub const EDIT_TITLE_FIELD: &str = "title";
+
+/// The edit form's url field name — the app's intercept reads the
+/// submitted pair under this name (one source with the generated
+/// document).
+pub const EDIT_URL_FIELD: &str = "url";
 
 /// One bookmark listing row: the display shape mapped from a D139
 /// [`Bookmark`] (the fields ride as-is — the D139 opaque posture
@@ -119,10 +140,12 @@ pub fn entries_from_bookmarks(bookmarks: &[Bookmark]) -> Vec<BookmarkEntry> {
 ///   query survives the re-render);
 /// - one row per entry — the anchor (the label over the
 ///   [`BookmarkEntry::label`] fallback), the URL line (only when the
-///   title differs), the formatted time, and the per-row delete form
+///   title differs), the formatted time, the per-row delete form
 ///   (the [`DELETE_FORM_ACTION`] token + the row's id — the app's
-///   intercept removes the row by id) — or the empty-state band when
-///   there are none;
+///   intercept removes the row by id), and the per-row edit form (the
+///   [`EDIT_FORM_ACTION`] token + the row's id + the title/url inputs
+///   pre-filled with the row's current values — the D148 edit surface)
+///   — or the empty-state band when there are none;
 /// - the clear-all form (the [`CLEAR_FORM_ACTION`] token — the D138
 ///   history-clear / D146 download-clear sibling shape, riding the rows
 ///   listing and the empty state alike).
@@ -147,6 +170,9 @@ pub fn entries_from_bookmarks(bookmarks: &[Bookmark]) -> Vec<BookmarkEntry> {
 /// assert!(html.contains("2025-01-01 00:00:00"));
 /// assert!(html.contains(
 ///     "action=\"rowser-bookmarks:delete:01JR0000000000000000000000\""
+/// ));
+/// assert!(html.contains(
+///     "action=\"rowser-bookmarks:edit:01JR0000000000000000000000\""
 /// ));
 /// assert!(html.contains("action=\"rowser-bookmarks:clear\""));
 /// ```
@@ -181,6 +207,20 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
             ));
             rows.push_str("      <button type=\"submit\">REMOVE</button>\n");
             rows.push_str("    </form>\n");
+            rows.push_str(&format!(
+                "    <form class=\"edit\" method=\"get\" action=\"{EDIT_FORM_ACTION}:{}\">\n",
+                crate::history::escape_html(&entry.id)
+            ));
+            rows.push_str(&format!(
+                "      <input type=\"text\" name=\"{EDIT_TITLE_FIELD}\" value=\"{}\">\n",
+                crate::history::escape_html(entry.title.as_deref().unwrap_or(""))
+            ));
+            rows.push_str(&format!(
+                "      <input type=\"text\" name=\"{EDIT_URL_FIELD}\" value=\"{}\">\n",
+                crate::history::escape_html(&entry.url)
+            ));
+            rows.push_str("      <button type=\"submit\">SAVE</button>\n");
+            rows.push_str("    </form>\n");
             rows.push_str("  </div>\n");
         }
     }
@@ -204,6 +244,7 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
   .bookmark a {{ font-size: 16px; color: #1a237e }}
   .bookmark p {{ font-size: 12px; margin: 4px 0 0 }}
   .delete {{ margin: 8px 0 0 }}
+  .edit {{ margin: 8px 0 0 }}
   .empty {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px }}
   .empty p {{ font-size: 14px; margin: 0 }}
   .clear {{ margin-top: 16px }}
@@ -232,8 +273,9 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BookmarkEntry, CLEAR_FORM_ACTION, DELETE_FORM_ACTION, SEARCH_FORM_ACTION,
-        SEARCH_QUERY_FIELD, entries_from_bookmarks, listing_html,
+        BookmarkEntry, CLEAR_FORM_ACTION, DELETE_FORM_ACTION, EDIT_FORM_ACTION, EDIT_TITLE_FIELD,
+        EDIT_URL_FIELD, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD, entries_from_bookmarks,
+        listing_html,
     };
     use rowser_storage::Bookmark;
 
@@ -493,6 +535,106 @@ mod tests {
                 "action=\"{DELETE_FORM_ACTION}:01JR&quot;&lt;x&gt;\""
             )),
             "the escaped id rides the action: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_an_edit_form_per_row() {
+        // The row edit affordance (the D148 edit surface — the D141
+        // delete sibling shape): every bookmark row carries an edit form
+        // whose action rides the [`EDIT_FORM_ACTION`] token followed by
+        // `:` and the row's ULID id (the id rides the action token — the
+        // D71 hidden-input limit — the D141 shape), the title + url
+        // inputs pre-filled with the row's current values (the titleless
+        // row's title input rides empty), and the SAVE submit button.
+        let entries = entries_from_bookmarks(&[
+            bookmark_with_id(
+                "01JR0000000000000000000001",
+                "https://example.test/a",
+                Some("A page"),
+                0,
+            ),
+            bookmark_with_id(
+                "01JR0000000000000000000002",
+                "https://example.test/b",
+                None,
+                86_400_000,
+            ),
+        ]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!(
+                "action=\"{EDIT_FORM_ACTION}:01JR0000000000000000000001\""
+            )),
+            "the first row's edit action carries its id: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "action=\"{EDIT_FORM_ACTION}:01JR0000000000000000000002\""
+            )),
+            "the second row's edit action carries its id: {html}"
+        );
+        assert_eq!(
+            html.matches("class=\"edit\"").count(),
+            2,
+            "one edit form per row: {html}"
+        );
+        assert_eq!(
+            html.matches(">SAVE</button>").count(),
+            2,
+            "the SAVE submit button rides per row: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "<input type=\"text\" name=\"{EDIT_TITLE_FIELD}\" value=\"A page\">"
+            )),
+            "the titled row's title input pre-fills: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "<input type=\"text\" name=\"{EDIT_URL_FIELD}\" value=\"https://example.test/a\">"
+            )),
+            "the row's url input pre-fills: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "<input type=\"text\" name=\"{EDIT_TITLE_FIELD}\" value=\"\">"
+            )),
+            "the titleless row's title input rides empty: {html}"
+        );
+    }
+
+    #[test]
+    fn should_escape_the_values_in_the_edit_form() {
+        // The edit form's pre-filled values ride escaped like every
+        // other document-sourced string (the D138 escape shape — the
+        // tokenizer decodes the references back at parse time).
+        let entries = entries_from_bookmarks(&[bookmark(
+            "https://example.test/?a=1&b=2",
+            Some("A < B & \"C\""),
+            0,
+        )]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains("value=\"A &lt; B &amp; &quot;C&quot;\""),
+            "the escaped title rides the input: {html}"
+        );
+        assert!(
+            html.contains("value=\"https://example.test/?a=1&amp;b=2\""),
+            "the escaped url rides the input: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_no_edit_form_in_the_empty_state() {
+        // The empty state carries no rows, so no edit form rides (the
+        // D141 lesson shape — the assertion rides the form/button
+        // absence; the CSS rule may ride).
+        let html = listing_html(&[], None);
+        assert!(
+            !html.contains("<form class=\"edit\"") && !html.contains(">SAVE</button>"),
+            "no edit form on the empty listing (the CSS rule may ride — and the \
+             header's SAVED BOOKMARKS substring is not the SAVE button): {html}"
         );
     }
 
