@@ -306,6 +306,18 @@ impl JsEngine {
         Ok(())
     }
 
+    /// The host-visible discovery pass over the realm's media elements
+    /// (the D172 load-intent discovery seam — the host wiring leg's read
+    /// side): every media element in tree order with its kind/src/posture
+    /// record — the host reads it to find the pending loads (the loading
+    /// posture + a present source) and the playing postures (the clock
+    /// pass). Fail-closed on a malformed hidden state (the D56 class).
+    pub fn media_load_intents(
+        &mut self,
+    ) -> Result<Vec<crate::media::MediaLoadIntent>, ScriptError> {
+        crate::media::load_intents(&mut self.context).map_err(|error| classify(&error))
+    }
+
     /// The number of realm media elements in tree order (the D172
     /// host-feed enumeration — the decoder/output wiring leg loops it to
     /// feed every pending element).

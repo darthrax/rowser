@@ -76,6 +76,25 @@ const EVENT_SEEKED: &str = "seeked";
 const EVENT_TIMEUPDATE: &str = "timeupdate";
 const EVENT_ENDED: &str = "ended";
 
+/// The host-visible discovery record for one realm media element (the
+/// D172 load-intent discovery seam — the host wiring leg's read side):
+/// plain primitives only — no media-crate type crosses the realm boundary
+/// (the D56 hidden-state discipline's corollary — the host legs decode
+/// the tokens at their wiring).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaLoadIntent {
+    /// The element's tree-order index (the D172 feed seams' which-th key).
+    pub which: usize,
+    /// The element kind token (`"audio"`/`"video"` — the D167 vocabulary).
+    pub kind: String,
+    /// The source as set (`None` — the element never carried one).
+    pub src: Option<String>,
+    /// The posture token (the D167 vocabulary: unloaded/loading/paused/
+    /// playing/ended — the host reads it to find the pending loads and
+    /// the playing postures).
+    pub state: String,
+}
+
 /// Whether a tag names a media element (`<audio>`/`<video>` — the
 /// case-insensitive comparison; the parser's lowercased contract rides,
 /// and the hand-built document's verbatim names align).
@@ -798,6 +817,35 @@ fn autoplay_set_shim(this: &JsValue, args: &[JsValue], context: &mut Context) ->
 
 // --- the host-feed enumeration ---------------------------------------------
 
+/// The host-visible discovery pass (the D172 gap's read side): every
+/// realm media element in tree order with its kind/src/posture record —
+/// the host wiring leg reads it to find the pending loads (the loading
+/// posture + a present source) and the playing postures (the clock
+/// pass). Fail-closed on a malformed hidden state or body/tree (the D56
+/// class).
+pub(crate) fn load_intents(context: &mut Context) -> JsResult<Vec<MediaLoadIntent>> {
+    let elements = media_elements(context)?;
+    let mut intents = Vec::with_capacity(elements.len());
+    for (which, element) in elements.iter().enumerate() {
+        let (_, state) = require_media(
+            &JsValue::from(element.clone()),
+            "the media load intents",
+            context,
+        )?;
+        let kind = match state_get(&state, FIELD_KIND, context)?.as_string() {
+            Some(text) => text.to_std_string_lossy(),
+            None => return Err(type_error("the media state's kind is malformed")),
+        };
+        intents.push(MediaLoadIntent {
+            which,
+            kind,
+            src: get_src(&state, context)?,
+            state: get_state(&state, context)?,
+        });
+    }
+    Ok(intents)
+}
+
 /// The realm's media elements in tree order (the document-order DFS over
 /// the realm body — the host-feed enumeration the decoder/output wiring
 /// leg loops). Fail-closed on a malformed body/tree (the D56 class).
@@ -838,6 +886,7 @@ fn collect_media(
 
 #[cfg(test)]
 mod tests {
+    use super::MediaLoadIntent;
     use crate::{JsEngine, ScriptValue};
     use rowser_dom::parse;
 
@@ -1272,6 +1321,67 @@ mod tests {
             ScriptValue::Number(2.0),
             "the advance is rate-scaled (the D167 shape) and a non-positive \
              delta is ignored"
+        );
+    }
+
+    // --- the load-intent discovery seam (the D172 gap's read side) -------
+
+    #[test]
+    fn should_enumerate_the_media_load_intents_in_tree_order() {
+        let mut engine = hydrate(
+            "<div id=\"wrap\"><audio id=\"a\" src=\"a.wav\"></audio></div>\
+             <video id=\"v\"></video>",
+        );
+        let intents = engine
+            .media_load_intents()
+            .expect("the discovery pass rides");
+        assert_eq!(
+            intents,
+            vec![
+                MediaLoadIntent {
+                    which: 0,
+                    kind: "audio".to_owned(),
+                    src: Some("a.wav".to_owned()),
+                    state: "loading".to_owned(),
+                },
+                MediaLoadIntent {
+                    which: 1,
+                    kind: "video".to_owned(),
+                    src: None,
+                    state: "unloaded".to_owned(),
+                },
+            ],
+            "the discovery pass is the tree-order DFS with the kind/src/\
+             posture record (the seeded src rides the loading posture; the \
+             source-less element rides the unloaded posture)"
+        );
+    }
+
+    #[test]
+    fn should_report_the_posture_after_a_host_feed_transition() {
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        engine
+            .media_note_metadata(0, Some(3.0))
+            .expect("the metadata feed rides");
+        let intents = engine.media_load_intents().expect("the discovery rides");
+        assert_eq!(
+            intents[0].state, "paused",
+            "the discovery pass observes the posture transition (the \
+             loading posture accepted the metadata note — the D167 shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_hidden_media_state_is_tampered() {
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        eval(
+            &mut engine,
+            "document.getElementById('v').__rowser_script_media.src = 42;",
+        );
+        assert!(
+            engine.media_load_intents().is_err(),
+            "a tampered hidden field fails closed (the D56 class — the \
+             host reads the record fail-closed)"
         );
     }
 }
