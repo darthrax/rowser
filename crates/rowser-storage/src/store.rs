@@ -11,8 +11,9 @@
 //!
 //! The schema ladder (the D77 recorded shape — "the ladder lands with the
 //! first migration"): each rung is a `version < N` step; step 1 is the v0
-//! entries table, step 2 (D136) adds the history's `visits` table. A
-//! database stamped newer than [`SCHEMA_VERSION`] fails closed.
+//! entries table, step 2 (D136) adds the history's `visits` table, and
+//! step 3 (D139) adds the bookmark store's `bookmarks` table. A database
+//! stamped newer than [`SCHEMA_VERSION`] fails closed.
 //!
 //! Tests: the unit tests at the bottom drive an in-memory database (no
 //! FS/IO — AGENTS.md); the persistence boundary (entries survive
@@ -28,7 +29,7 @@ use crate::StorageError;
 /// The schema version this build writes and understands. Bumped by a
 /// migration leg; a database stamped higher fails closed
 /// ([`StorageError::SchemaVersion`]).
-pub(crate) const SCHEMA_VERSION: u64 = 2;
+pub(crate) const SCHEMA_VERSION: u64 = 3;
 
 /// The v0 table: origin-scoped entries. The `(origin, key)` primary key
 /// doubles as the upsert's conflict target; the rowid keeps insertion
@@ -53,6 +54,20 @@ const CREATE_VISITS_TABLE: &str = "CREATE TABLE IF NOT EXISTS visits (
     site       TEXT NOT NULL,
     title      TEXT,
     visited_at INTEGER NOT NULL
+)";
+
+/// The v3 table (D139 — the second migration rung): one row per saved
+/// bookmark. The `id` is the bookmark's ULID (D10 — the primary key);
+/// `created_at` is milliseconds since the Unix epoch (the host-driven
+/// wall-time shape, D68). The rowid keeps the insertion order observable
+/// (the same-millisecond tiebreak in the bookmark listings). Bookmarks
+/// carry no site key (the per-site clear is a history/settings concern —
+/// D136); a bookmark is an explicit user save.
+const CREATE_BOOKMARKS_TABLE: &str = "CREATE TABLE IF NOT EXISTS bookmarks (
+    id         TEXT PRIMARY KEY,
+    url        TEXT NOT NULL,
+    title      TEXT,
+    created_at INTEGER NOT NULL
 )";
 
 /// A SQLite-backed store of origin-scoped key-value entries — the data
@@ -269,9 +284,9 @@ pub(crate) fn query_error(operation: &str, error: rusqlite::Error) -> StorageErr
 
 /// Brings `conn` to [`SCHEMA_VERSION`] along the migration ladder: each
 /// rung is a `version < N` step (step 1 — the v0 entries table; step 2 —
-/// the D136 visits table), fresh connections run every rung, current ones
-/// pass through, and a newer schema fails closed rather than risk writing
-/// under an unknown shape.
+/// the D136 visits table; step 3 — the D139 bookmarks table), fresh
+/// connections run every rung, current ones pass through, and a newer
+/// schema fails closed rather than risk writing under an unknown shape.
 fn migrate(conn: &Connection) -> Result<(), StorageError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", params![], |row| row.get(0))
@@ -289,6 +304,10 @@ fn migrate(conn: &Connection) -> Result<(), StorageError> {
     }
     if version < 2 {
         conn.execute_batch(CREATE_VISITS_TABLE)
+            .map_err(|error| StorageError::Open(format!("creating the schema: {error}")))?;
+    }
+    if version < 3 {
+        conn.execute_batch(CREATE_BOOKMARKS_TABLE)
             .map_err(|error| StorageError::Open(format!("creating the schema: {error}")))?;
     }
     if version < SCHEMA_VERSION as i64 {
@@ -632,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn should_create_both_tables_when_opened_fresh() {
+    fn should_create_every_table_when_opened_fresh() {
         let storage = memory();
         assert!(
             table_exists(&storage.conn, "storage_entries"),
@@ -641,6 +660,10 @@ mod tests {
         assert!(
             table_exists(&storage.conn, "visits"),
             "the v2 visits table lands on a fresh database"
+        );
+        assert!(
+            table_exists(&storage.conn, "bookmarks"),
+            "the v3 bookmarks table lands on a fresh database"
         );
     }
 
@@ -681,6 +704,55 @@ mod tests {
             )
             .expect("the entry reads");
         assert_eq!(value, "1", "the v1 entry survives the migration");
+    }
+
+    #[test]
+    fn should_migrate_a_v2_database_when_migrating() {
+        // The second migration (the D139 rung): a v2-shaped database gains
+        // the bookmarks table; its entries and visits survive untouched.
+        let conn = rusqlite::Connection::open_in_memory().expect("the raw connection opens");
+        conn.execute_batch(
+            "CREATE TABLE storage_entries (
+                origin TEXT NOT NULL,
+                key    TEXT NOT NULL,
+                value  TEXT NOT NULL,
+                PRIMARY KEY (origin, key)
+            );
+            CREATE TABLE visits (
+                id         TEXT PRIMARY KEY,
+                url        TEXT NOT NULL,
+                site       TEXT NOT NULL,
+                title      TEXT,
+                visited_at INTEGER NOT NULL
+            );
+            INSERT INTO visits VALUES ('id1', 'https://example.test/a', 'example.test', NULL, 1000);
+            PRAGMA user_version = 2",
+        )
+        .expect("the v2 shape stamps");
+        super::migrate(&conn).expect("the v2 database migrates");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", rusqlite::params![], |row| row.get(0))
+            .expect("the version reads");
+        assert_eq!(
+            version,
+            super::SCHEMA_VERSION as i64,
+            "the migrated database carries this build's version"
+        );
+        assert!(
+            table_exists(&conn, "bookmarks"),
+            "the migration adds the bookmarks table"
+        );
+        let url: String = conn
+            .query_row(
+                "SELECT url FROM visits WHERE id = 'id1'",
+                rusqlite::params![],
+                |row| row.get(0),
+            )
+            .expect("the visit reads");
+        assert_eq!(
+            url, "https://example.test/a",
+            "the v2 visit survives the migration"
+        );
     }
 
     #[test]

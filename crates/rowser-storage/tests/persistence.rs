@@ -60,6 +60,37 @@ fn should_persist_visits_when_reopened_from_the_same_file() {
 }
 
 #[test]
+fn should_persist_bookmarks_when_reopened_from_the_same_file() {
+    // The D139 bookmark store's persistence boundary: bookmarks written
+    // through one open database survive closing it and reopening the same
+    // file — the v3 schema's `bookmarks` table rides the same ladder.
+    let db = TempDatabase::new("persist-bookmarks");
+    {
+        let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database opens");
+        storage
+            .add_bookmark("https://example.test/a", Some("A"), 1000)
+            .expect("the first bookmark adds");
+        storage
+            .add_bookmark("https://example.test/b", None, 2000)
+            .expect("the second bookmark adds");
+    }
+    let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database reopens");
+    let bookmarks = storage.bookmarks(10).expect("the listing lands");
+    assert_eq!(bookmarks.len(), 2, "both bookmarks survive the reopen");
+    assert_eq!(
+        bookmarks[0].url, "https://example.test/b",
+        "the newest-first order survives the reopen"
+    );
+    assert_eq!(bookmarks[0].created_at_ms, 2000);
+    assert_eq!(bookmarks[1].created_at_ms, 1000);
+    assert_eq!(
+        bookmarks[1].title.as_deref(),
+        Some("A"),
+        "the title survives the reopen"
+    );
+}
+
+#[test]
 fn should_persist_entries_when_reopened_from_the_same_file() {
     let db = TempDatabase::new("persist");
     {
