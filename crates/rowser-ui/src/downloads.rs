@@ -17,7 +17,9 @@
 //! concern (the app wiring). The consumer wiring rides the D138/D140/
 //! D141 sibling shapes: the search form + the per-row delete form (the
 //! id rides the action token — the D71 hidden-input limit) + the
-//! clear-all form (the D138 history-clear sibling shape, D146).
+//! clear-all form (the D138 history-clear sibling shape, D146) + the
+//! per-row retry form on failed rows (leg 147 — features.md C6's
+//! "retry" — the D141/D144 sibling shape).
 //!
 //! Tests: the unit tests at the bottom drive the pure functions (the
 //! D138 test shape); the doctest rides the listing shape.
@@ -45,6 +47,15 @@ pub const SEARCH_QUERY_FIELD: &str = "q";
 /// visible id field). The app's intercept strips the prefix and removes
 /// the row by id (the D138 clear-form sibling shape).
 pub const DELETE_FORM_ACTION: &str = "rowser-downloads:delete";
+
+/// The per-row retry form's action token (leg 147 — the D141/D144
+/// sibling of [`DELETE_FORM_ACTION`]): a failed row's retry form carries
+/// `"{RETRY_FORM_ACTION}:{id}"` — the download's ULID id rides the
+/// action token itself (the D71 hidden-input limit — the row carries no
+/// visible id field). The app's intercept strips the prefix and re-drives
+/// the transfer for the row (the failed row's retry affordance —
+/// features.md C6's "retry").
+pub const RETRY_FORM_ACTION: &str = "rowser-downloads:retry";
 
 /// The clear-all form's action token (the D138 history-clear sibling
 /// shape): the shelf listing always carries the clear form (the rows
@@ -197,9 +208,12 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 ///   D68 click wiring navigates it like any page link — the D153
 ///   shape), the state label, the progress text, the source-url line,
 ///   the formatted creation time, the completed-time line (when
-///   recorded — the D149 shape), and the per-row delete form (the
+///   recorded — the D149 shape), the per-row delete form (the
 ///   [`DELETE_FORM_ACTION`] token + the row's id — the app's intercept
-///   removes the row by id) — or the empty-state band when there are
+///   removes the row by id), and — on failed rows only — the per-row
+///   retry form (the [`RETRY_FORM_ACTION`] token + the row's id — the
+///   app's intercept re-drives the transfer — leg 147, features.md
+///   C6's "retry") — or the empty-state band when there are
 ///   none;
 /// - the clear-all form (the [`CLEAR_FORM_ACTION`] token — the D138
 ///   history-clear sibling shape, riding the rows listing and the empty
@@ -223,7 +237,7 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 ///     created_at_ms: 1_735_689_600_000,
 ///     completed_at_ms: Some(1_735_689_660_000),
 /// };
-/// let entries = rowser_ui::downloads::entries_from_downloads(&[download]);
+/// let entries = rowser_ui::downloads::entries_from_downloads(&[download.clone()]);
 /// let html = rowser_ui::downloads::listing_html(&entries, None);
 /// assert!(html.contains("<a href=\"https://example.test/file.bin\">file.bin</a>"));
 /// assert!(html.contains("<p class=\"state\">COMPLETED</p>"));
@@ -234,6 +248,22 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 ///     "action=\"rowser-downloads:delete:01JR0000000000000000000000\""
 /// ));
 /// assert!(html.contains("action=\"rowser-downloads:clear\""));
+/// assert!(
+///     !html.contains(">RETRY</button>"),
+///     "the completed row carries no retry form"
+/// );
+/// let failed = Download {
+///     state: DownloadState::Failed,
+///     ..download
+/// };
+/// let failed_html = rowser_ui::downloads::listing_html(
+///     &rowser_ui::downloads::entries_from_downloads(&[failed]),
+///     None,
+/// );
+/// assert!(failed_html.contains(
+///     "action=\"rowser-downloads:retry:01JR0000000000000000000000\""
+/// ));
+/// assert!(failed_html.contains(">RETRY</button>"));
 /// ```
 #[must_use]
 pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
@@ -278,6 +308,14 @@ pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
             ));
             rows.push_str("      <button type=\"submit\">REMOVE</button>\n");
             rows.push_str("    </form>\n");
+            if entry.state == DownloadState::Failed {
+                rows.push_str(&format!(
+                    "    <form class=\"retry\" method=\"get\" action=\"{RETRY_FORM_ACTION}:{}\">\n",
+                    crate::history::escape_html(&entry.id)
+                ));
+                rows.push_str("      <button type=\"submit\">RETRY</button>\n");
+                rows.push_str("    </form>\n");
+            }
             rows.push_str("  </div>\n");
         }
     }
@@ -301,6 +339,7 @@ pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
   .download a {{ font-size: 16px; color: #1a237e }}
   .download p {{ font-size: 12px; margin: 4px 0 0 }}
   .delete {{ margin: 8px 0 0 }}
+  .retry {{ margin: 8px 0 0 }}
   .empty {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px }}
   .empty p {{ font-size: 14px; margin: 0 }}
   .clear {{ margin-top: 16px }}
@@ -329,8 +368,8 @@ pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLEAR_FORM_ACTION, DELETE_FORM_ACTION, DownloadEntry, SEARCH_FORM_ACTION,
-        SEARCH_QUERY_FIELD, entries_from_downloads, format_bytes, listing_html,
+        CLEAR_FORM_ACTION, DELETE_FORM_ACTION, DownloadEntry, RETRY_FORM_ACTION,
+        SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD, entries_from_downloads, format_bytes, listing_html,
     };
     use rowser_storage::{Download, DownloadState};
 
@@ -644,6 +683,10 @@ mod tests {
             !html.contains("<form class=\"delete\"") && !html.contains("REMOVE"),
             "no delete form on the empty listing: {html}"
         );
+        assert!(
+            !html.contains(">RETRY</button>"),
+            "no retry button on the empty listing: {html}"
+        );
     }
 
     #[test]
@@ -674,6 +717,76 @@ mod tests {
         assert!(
             html.contains("value=\"&lt;x&gt;&amp;&quot;\""),
             "the escaped query value: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_a_retry_form_on_failed_rows_only() {
+        // The row retry affordance (leg 147 — the D141/D144 sibling
+        // shape): a failed row carries a retry form whose action rides
+        // the [`RETRY_FORM_ACTION`] token followed by `:` and the row's
+        // ULID id (the engine's form-data collection does not submit
+        // hidden inputs — the D71 recorded limit — so the id rides the
+        // action token itself), and the RETRY submit button triggers it;
+        // a non-failed row carries no retry form (the browser shape —
+        // retry is the failed download's affordance).
+        let entries = entries_from_downloads(&[
+            download_with_id(
+                "01JR0000000000000000000001",
+                "https://example.test/a",
+                "a.bin",
+                0,
+            ),
+            Download {
+                state: DownloadState::Failed,
+                ..download_with_id(
+                    "01JR0000000000000000000002",
+                    "https://example.test/b",
+                    "b.bin",
+                    86_400_000,
+                )
+            },
+        ]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!(
+                "action=\"{RETRY_FORM_ACTION}:01JR0000000000000000000002\""
+            )),
+            "the failed row's retry action carries its id: {html}"
+        );
+        assert!(
+            html.contains("class=\"retry\" method=\"get\""),
+            "the retry form rides: {html}"
+        );
+        assert!(
+            html.contains(">RETRY</button>"),
+            "the RETRY submit button rides: {html}"
+        );
+        assert!(
+            !html.contains(&format!("{RETRY_FORM_ACTION}:01JR0000000000000000000001")),
+            "the initiated row carries no retry form: {html}"
+        );
+        assert_eq!(
+            html.matches(">RETRY</button>").count(),
+            1,
+            "one retry form on the failed row only: {html}"
+        );
+    }
+
+    #[test]
+    fn should_escape_the_id_in_the_retry_action() {
+        // The id rides escaped like every other document-sourced string
+        // (the D138 escape shape — the D141/D148 delete sibling).
+        let entries = entries_from_downloads(&[Download {
+            state: DownloadState::Failed,
+            ..download_with_id("01JR\"<x>", "https://example.test/a", "a.bin", 0)
+        }]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!(
+                "action=\"{RETRY_FORM_ACTION}:01JR&quot;&lt;x&gt;\""
+            )),
+            "the escaped id rides the retry action: {html}"
         );
     }
 

@@ -19,8 +19,9 @@
 //! Windows-illegal punctuation, rejects `.`/`..`, caps the length, and
 //! falls back to a fixed name when nothing usable remains.
 //!
-//! Pause/resume/retry ride recorded refinements (they need incremental
-//! transfer + Range support the v0 net stack does not have); the
+//! Pause/resume ride recorded refinements (they need incremental
+//! transfer + Range support the v0 net stack does not have); retry rides
+//! [`retry_download`] (leg 147 — features.md C6's "retry"); the
 //! open-containing-folder affordance rides the platform-spawn decision.
 //!
 //! Tests: the unit tests at the bottom are FS-free (AGENTS.md) — the
@@ -230,10 +231,12 @@ impl std::error::Error for DownloadError {}
 /// from the Initiated write aborts before the fetch (no row, no
 /// transfer — the shelf is the record: no row, no invisible download).
 ///
-/// Pause/resume/retry ride recorded refinements (they need incremental
-/// transfer + Range support the v0 net stack does not have); the total
-/// rides the response's `Content-Length` when present (`None` — the
-/// indeterminate progress shape — otherwise).
+/// The transfer body rides [`drive_transfer`] (the shared body with
+/// [`retry_download`]). Pause/resume ride recorded refinements (they need
+/// incremental transfer + Range support the v0 net stack does not have);
+/// retry rides [`retry_download`]; the total rides the response's
+/// `Content-Length` when present (`None` — the indeterminate progress
+/// shape — otherwise).
 pub fn initiate_download(
     client: &mut Client,
     store: &Storage,
@@ -246,16 +249,74 @@ pub fn initiate_download(
     let id = store
         .add_download(&url.to_string(), &provisional, now_ms)
         .map_err(DownloadError::Store)?;
+    drive_transfer(client, store, downloads_dir, &id, url, suggested, now_ms)?;
+    Ok(id)
+}
+
+/// Re-drives one download transfer (leg 147 — features.md C6's
+/// "retry"): drives the transfer against the existing row
+/// ([`drive_transfer`]) — the terminal write is the record (the
+/// D138/D142 posture: the row rides the new attempt's outcome; the
+/// failed redrive's [`record_failed`] clears the stale progress). The
+/// row's filename rides as the suggestion (the D154 ladder — the row's
+/// label stays stable across retries).
+///
+/// The failure paths record a Failed row before reporting (the
+/// [`initiate_download`] posture extends). No mid-drive state
+/// visibility rides (the synchronous redrive's terminal write is the
+/// record — the row's Initiated/Running mid-drive shapes ride the
+/// async-redrive refinement; the D152 pending-state-machinery rejection
+/// extends).
+pub fn retry_download(
+    client: &mut Client,
+    store: &Storage,
+    downloads_dir: &Path,
+    id: &str,
+    url: &Url,
+    suggested: Option<&str>,
+    now_ms: u64,
+) -> Result<(), DownloadError> {
+    drive_transfer(client, store, downloads_dir, id, url, suggested, now_ms)?;
+    Ok(())
+}
+
+/// Drives one transfer against the recorded row `id` (the shared body of
+/// [`initiate_download`] + [`retry_download`]): fetches the URL as a raw
+/// GET over [`Client::fetch`] (the D66 shape — cookies attach from the
+/// jar inside the fetch; the body rides as raw bytes — no UTF-8 gate,
+/// unlike the navigation surface's document decode), gates on a 2xx
+/// status, resolves the effective file name (the D154 precedence ladder
+/// — the `<a download>` suggestion, the response's `Content-Disposition`
+/// filename, the URL basename — correcting the provisional row name when
+/// the header supplies a different one), creates the downloads
+/// directory, writes the body under it, and records the terminal state
+/// (Completed with the byte counts + the wall time; Failed on any
+/// failure — the terminal-state writes are best-effort: the transfer
+/// outcome rides the return value, the D138 fail-open posture extends).
+///
+/// The provisional name rides the same M14 ladder both callers compute
+/// (`safe_download_filename(suggested, url)` — deterministic, so the
+/// resolution stays one source).
+fn drive_transfer(
+    client: &mut Client,
+    store: &Storage,
+    downloads_dir: &Path,
+    id: &str,
+    url: &Url,
+    suggested: Option<&str>,
+    now_ms: u64,
+) -> Result<(), DownloadError> {
+    let provisional = safe_download_filename(suggested, url);
     let request = Request::get(url.clone());
     let response = match client.fetch(&request, now_ms) {
         Ok(response) => response,
         Err(err) => {
-            record_failed(store, &id, now_ms);
+            record_failed(store, id, now_ms);
             return Err(DownloadError::Net(err));
         }
     };
     if !response.is_success() {
-        record_failed(store, &id, now_ms);
+        record_failed(store, id, now_ms);
         return Err(DownloadError::Status(response.status));
     }
     let total_bytes = response
@@ -268,7 +329,7 @@ pub fn initiate_download(
     let filename =
         resolve_download_filename(suggested, response.header("content-disposition"), url);
     if filename != provisional {
-        let _ = store.rename_download(&id, &filename);
+        let _ = store.rename_download(id, &filename);
     }
     let target = downloads_dir.join(&filename);
     let write = fs::create_dir_all(downloads_dir).and_then(|()| fs::write(&target, &response.body));
@@ -277,16 +338,16 @@ pub fn initiate_download(
             // Best-effort terminal record: the file is on disk — the row
             // rides the transfer outcome either way (the D138 posture).
             let _ = store.update_download(
-                &id,
+                id,
                 DownloadState::Completed,
                 response.body.len() as u64,
                 total_bytes,
                 Some(now_ms),
             );
-            Ok(id)
+            Ok(())
         }
         Err(err) => {
-            record_failed(store, &id, now_ms);
+            record_failed(store, id, now_ms);
             Err(DownloadError::Write(err))
         }
     }
@@ -516,6 +577,153 @@ mod tests {
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].state, DownloadState::Failed);
         assert_eq!(downloads[0].completed_at_ms, Some(2_000));
+    }
+
+    // --- the retry re-drive (leg 147 — C6's "retry") --------------------
+
+    #[test]
+    fn should_redrive_the_existing_row_when_retry_download() {
+        // The retry re-drives (leg 147): the transfer drives against the
+        // existing row (no second row rides); the fetch failure
+        // re-records the terminal Failed state — the record_failed
+        // posture clears the stale progress (the bytes/total clear, the
+        // terminal time re-records, the creation time stays). The
+        // discrimination: a no-op retry would leave the seeded progress
+        // (512/1024/2000) on the row.
+        let store = Storage::open_in_memory().expect("the in-memory store opens");
+        let url = Url::parse("https://dl.test/missing.bin").expect("parses");
+        let id = store
+            .add_download(&url.to_string(), "missing.bin", 1_000)
+            .expect("the row adds");
+        store
+            .update_download(&id, DownloadState::Failed, 512, Some(1024), Some(2_000))
+            .expect("the failed row records");
+        let mut client = client_for(MockConnector::new(&[]));
+        let err = retry_download(
+            &mut client,
+            &store,
+            Path::new("/never/written"),
+            &id,
+            &url,
+            Some("missing.bin"),
+            3_000,
+        )
+        .expect_err("the connector failure must report");
+        assert!(
+            matches!(err, DownloadError::Net(_)),
+            "the fetch failure rides the Net variant: {err}"
+        );
+        let downloads = store.downloads(10).expect("the read succeeds");
+        assert_eq!(
+            downloads.len(),
+            1,
+            "the retry re-drives, it does not re-add"
+        );
+        assert_eq!(downloads[0].state, DownloadState::Failed);
+        assert_eq!(
+            downloads[0].bytes_received, 0,
+            "the redrive clears the stale progress"
+        );
+        assert_eq!(downloads[0].total_bytes, None, "the stale total clears");
+        assert_eq!(
+            downloads[0].completed_at_ms,
+            Some(3_000),
+            "the redrive records the terminal time"
+        );
+        assert_eq!(downloads[0].created_at_ms, 1_000, "the creation time stays");
+    }
+
+    #[test]
+    fn should_keep_the_row_filename_when_the_retry_suggestion_wins() {
+        // The row's filename rides the retry's suggestion (the D154
+        // ladder — the suggestion wins): the row's label stays stable
+        // across retries even when the server's Content-Disposition
+        // names another. The write fails (no directory) so the terminal
+        // row records Failed — but the rename decision already rode (the
+        // suggestion beat the header: no rename).
+        let store = Storage::open_in_memory().expect("the in-memory store opens");
+        let url = Url::parse("https://dl.test/gone.bin").expect("parses");
+        let id = store
+            .add_download(&url.to_string(), "mine.bin", 1_000)
+            .expect("the row adds");
+        store
+            .update_download(&id, DownloadState::Failed, 0, None, Some(2_000))
+            .expect("the failed row records");
+        let mut client = client_for(MockConnector::new(&[(
+            "https://dl.test/gone.bin",
+            response(
+                200,
+                "OK",
+                &[("Content-Disposition", "attachment; filename=\"server.bin\"")],
+                b"data",
+            ),
+        )]));
+        let err = retry_download(
+            &mut client,
+            &store,
+            Path::new("/never/written"),
+            &id,
+            &url,
+            Some("mine.bin"),
+            3_000,
+        )
+        .expect_err("the write failure must report");
+        assert!(
+            matches!(err, DownloadError::Write(_)),
+            "the write failure rides the Write variant: {err}"
+        );
+        let downloads = store.downloads(10).expect("the read succeeds");
+        assert_eq!(
+            downloads[0].filename, "mine.bin",
+            "the row's label stays (the suggestion wins over the header)"
+        );
+        assert_eq!(downloads[0].state, DownloadState::Failed);
+    }
+
+    #[test]
+    fn should_ride_the_ladder_when_the_retry_carries_no_suggestion() {
+        // No suggestion rides: the ladder re-resolves (the
+        // Content-Disposition tier beats the URL basename — the D154
+        // shape) and the row corrects to the effective name (the rename
+        // precedes the write — the row rides the effective name even
+        // though the write then fails).
+        let store = Storage::open_in_memory().expect("the in-memory store opens");
+        let url = Url::parse("https://dl.test/gone.bin").expect("parses");
+        let id = store
+            .add_download(&url.to_string(), "gone.bin", 1_000)
+            .expect("the row adds");
+        store
+            .update_download(&id, DownloadState::Failed, 0, None, Some(2_000))
+            .expect("the failed row records");
+        let mut client = client_for(MockConnector::new(&[(
+            "https://dl.test/gone.bin",
+            response(
+                200,
+                "OK",
+                &[("Content-Disposition", "attachment; filename=\"server.bin\"")],
+                b"data",
+            ),
+        )]));
+        let err = retry_download(
+            &mut client,
+            &store,
+            Path::new("/never/written"),
+            &id,
+            &url,
+            None,
+            3_000,
+        )
+        .expect_err("the write failure must report");
+        assert!(
+            matches!(err, DownloadError::Write(_)),
+            "the write failure rides the Write variant: {err}"
+        );
+        let downloads = store.downloads(10).expect("the read succeeds");
+        assert_eq!(
+            downloads[0].filename, "server.bin",
+            "the Content-Disposition name corrects the row (the ladder rides)"
+        );
+        assert_eq!(downloads[0].state, DownloadState::Failed);
     }
 
     // --- the Content-Disposition filename tier (D154) -----------------

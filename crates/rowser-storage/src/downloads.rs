@@ -219,6 +219,22 @@ impl Storage {
         )
     }
 
+    /// Reads the download with id `id` (the D142 surface's single-row
+    /// sibling — leg 147's retry affordance reads the row to gate the
+    /// re-drive on the recorded state). `Ok(None)` when the id was never
+    /// added (or was already removed — the consumer owns the id's
+    /// validity, the D77/D139 posture extends). The row's fields fail
+    /// closed like every listing read (the D56 tamper class rides the
+    /// shared projection).
+    pub fn download(&self, id: &str) -> Result<Option<Download>, StorageError> {
+        let mut downloads = self.query_downloads(
+            "SELECT id, url, filename, state, bytes_received, total_bytes, created_at, \
+             completed_at FROM downloads WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(downloads.pop())
+    }
+
     /// Records download `id`'s state and progress: `state` rides as the
     /// new lifecycle state, `bytes_received`/`total_bytes` as the byte
     /// progress, and `completed_at_ms` as the terminal time (`None` while
@@ -701,6 +717,56 @@ mod tests {
         assert!(
             storage.downloads(10).expect("the listing lands").is_empty(),
             "the listing stays empty"
+        );
+    }
+
+    #[test]
+    fn should_read_a_download_by_id_when_download() {
+        // The read-by-id surface (leg 147 — the retry affordance's row
+        // read): the consumer gates on the row's recorded state/url before
+        // re-driving the transfer, so the store gains the single-row read
+        // (the D142 surface's sibling; the listing/search shapes stay).
+        let storage = memory();
+        let keep = add(&storage, "https://example.test/keep", "keep", 1000);
+        let drop = add(&storage, "https://example.test/drop", "drop", 2000);
+        let found = storage.download(&drop).expect("the read succeeds");
+        let found = found.expect("the download exists");
+        assert_eq!(found.id, drop);
+        assert_eq!(found.url, "https://example.test/drop");
+        assert_eq!(found.filename, "drop");
+        assert_eq!(found.state, DownloadState::Initiated);
+        assert_eq!(found.created_at_ms, 2000);
+        let other = storage.download(&keep).expect("the read succeeds");
+        assert_eq!(
+            other.expect("the other download exists").filename,
+            "keep",
+            "the id decides the row"
+        );
+    }
+
+    #[test]
+    fn should_return_none_when_the_download_is_absent() {
+        // The absent-id read (the D77/D139 idempotent-read posture
+        // extends): an id that was never added (or was already removed)
+        // reads `None` — the consumer owns the id's validity.
+        let storage = memory();
+        add(&storage, "https://example.test/a", "a", 1000);
+        assert!(
+            storage
+                .download("01JR0000000000000000000000")
+                .expect("the read succeeds")
+                .is_none(),
+            "the absent id reads none"
+        );
+        let id = storage
+            .downloads(10)
+            .expect("the listing lands")
+            .remove(0)
+            .id;
+        storage.remove_download(&id).expect("the removal lands");
+        assert!(
+            storage.download(&id).expect("the read succeeds").is_none(),
+            "the removed id reads none"
         );
     }
 

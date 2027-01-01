@@ -8,5 +8,5 @@
 mod downloads;
 mod navigation;
 
-pub use downloads::{DownloadError, initiate_download, safe_download_filename};
+pub use downloads::{DownloadError, initiate_download, retry_download, safe_download_filename};
 pub use navigation::{NavError, Navigation, NavigationResult};

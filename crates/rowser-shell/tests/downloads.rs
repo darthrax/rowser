@@ -297,3 +297,44 @@ fn should_prefer_the_suggestion_over_the_content_disposition_filename() {
     let downloads = store.downloads(10).expect("the read succeeds");
     assert_eq!(downloads[0].filename, "mine.pdf");
 }
+
+#[test]
+fn should_retry_a_failed_download_and_complete_it() {
+    // The retry's success path (leg 147 — C6's "retry"): the failed row
+    // resets + re-drives; the body lands under the row's filename (the
+    // row's label stays stable — the suggestion rides the retry) + the
+    // row records Completed with the byte counts + the wall time.
+    let dir = TempDownloadsDir::new("retry");
+    let connector = CannedConnector::new(response(200, "OK", &[], b"retried"));
+    let mut client = Client::new(connector.clone(), CookieJar::new());
+    let store = Storage::open_in_memory().expect("the in-memory store opens");
+    let url = Url::parse("https://dl.test/files/retry.bin").expect("parses");
+    let id = store
+        .add_download(&url.to_string(), "retry.bin", 1_000)
+        .expect("the row adds");
+    store
+        .update_download(&id, DownloadState::Failed, 512, Some(1024), Some(2_000))
+        .expect("the failed row records");
+
+    rowser_shell::retry_download(
+        &mut client,
+        &store,
+        dir.0.as_path(),
+        &id,
+        &url,
+        Some("retry.bin"),
+        3_000,
+    )
+    .expect("the retry completes");
+
+    assert_eq!(connector.call_count(), 1, "exactly one GET rides");
+    let written = std::fs::read(dir.0.join("retry.bin")).expect("the file rides the row's name");
+    assert_eq!(written, b"retried", "the raw body bytes land whole");
+    let downloads = store.downloads(10).expect("the read succeeds");
+    assert_eq!(downloads.len(), 1, "the retry re-drives the same row");
+    assert_eq!(downloads[0].state, DownloadState::Completed);
+    assert_eq!(downloads[0].bytes_received, 7);
+    assert_eq!(downloads[0].total_bytes, Some(7));
+    assert_eq!(downloads[0].completed_at_ms, Some(3_000));
+    assert_eq!(downloads[0].filename, "retry.bin");
+}

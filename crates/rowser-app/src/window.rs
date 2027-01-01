@@ -108,8 +108,8 @@ use rowser_script::{
     FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, ScriptSlot, ScriptValue,
     StorageWriteKind, StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest, collect_script_slots,
 };
-use rowser_shell::{NavError, Navigation, NavigationResult, initiate_download};
-use rowser_storage::{Storage, StorageError};
+use rowser_shell::{NavError, Navigation, NavigationResult, initiate_download, retry_download};
+use rowser_storage::{DownloadState, Storage, StorageError};
 use rowser_ui::bookmarks::{
     CLEAR_FORM_ACTION as BOOKMARK_CLEAR_FORM_ACTION,
     DELETE_FORM_ACTION as BOOKMARK_DELETE_FORM_ACTION,
@@ -120,6 +120,7 @@ use rowser_ui::bookmarks::{
 use rowser_ui::downloads::{
     CLEAR_FORM_ACTION as DOWNLOAD_CLEAR_FORM_ACTION,
     DELETE_FORM_ACTION as DOWNLOAD_DELETE_FORM_ACTION,
+    RETRY_FORM_ACTION as DOWNLOAD_RETRY_FORM_ACTION,
     SEARCH_FORM_ACTION as DOWNLOAD_SEARCH_FORM_ACTION,
     SEARCH_QUERY_FIELD as DOWNLOAD_SEARCH_QUERY_FIELD,
 };
@@ -2008,7 +2009,12 @@ impl WindowApp {
     /// id rides the action itself) removes the row by id and re-renders;
     /// the clear action (the [`DOWNLOAD_CLEAR_FORM_ACTION`] token)
     /// clears the store and re-renders (the D138 clear-form fail-open
-    /// posture on both store calls). Every re-render preserves the
+    /// posture on both store calls); the per-row retry action (the
+    /// [`DOWNLOAD_RETRY_FORM_ACTION`] token + `:` + the download's ULID
+    /// id — the failed row's retry affordance — leg 147, features.md
+    /// C6's "retry") re-drives the transfer for the row
+    /// ([`Self::retry_failed_download`] — the D26 report-and-continue
+    /// gates) and re-renders. Every re-render preserves the
     /// presented query (D145 — the search context survives the
     /// re-render; every navigation resets it). The action token decides
     /// (the generated document's forms carry the `rowser_ui::downloads`
@@ -2089,6 +2095,23 @@ impl WindowApp {
                         // D145: the delete re-render preserves the
                         // presented query (the search context survives
                         // the row deletion).
+                        let presented = self.presented_query.clone();
+                        self.present_downloads_listing(presented.as_deref());
+                    }
+                } else if let Some(id) = action
+                    .strip_prefix(DOWNLOAD_RETRY_FORM_ACTION)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                {
+                    if id.is_empty() {
+                        eprintln!(
+                            "rowser-app: the download shelf's retry action \
+                             carried no id; the page survives"
+                        );
+                    } else {
+                        self.retry_failed_download(id);
+                        // D145: the retry re-render preserves the
+                        // presented query (the search context survives
+                        // the retry).
                         let presented = self.presented_query.clone();
                         self.present_downloads_listing(presented.as_deref());
                     }
@@ -2664,6 +2687,86 @@ impl WindowApp {
             wall_now_ms(),
         ) {
             eprintln!("rowser-app: the download of {url} failed ({err})");
+        }
+    }
+
+    /// Re-drives one failed download's transfer (leg 147 — features.md
+    /// C6's "retry"): reads the row the retry action's id names, gates
+    /// the re-drive on the recorded state (only a failed download
+    /// retries — the browser shape: the retry is the failed download's
+    /// affordance), parses the row's recorded url, and drives the
+    /// shell's [`retry_download`] against the same row (the row's
+    /// filename rides as the suggestion — the D154 ladder keeps the row's
+    /// label stable across retries).
+    ///
+    /// Every blocked path reports and survives (the D26
+    /// report-and-continue posture — the listing re-renders from the
+    /// store's state); the transfer's outcome rides the manager's
+    /// [`DownloadError`] (a failure reports and the window survives —
+    /// the row already records Failed — the shelf shows it).
+    fn retry_failed_download(&mut self, id: &str) {
+        let Some(store) = self.storage.as_ref() else {
+            eprintln!(
+                "rowser-app: the download listing carries no store (the \
+                 open already reported); the listing re-renders"
+            );
+            return;
+        };
+        let download = match store.download(id) {
+            Ok(Some(download)) => download,
+            Ok(None) => {
+                eprintln!(
+                    "rowser-app: the download shelf's retry action carried \
+                     an unknown id ({id}); the page survives"
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: reading the download for retry failed ({err}); \
+                     the listing re-renders from the store's state"
+                );
+                return;
+            }
+        };
+        if download.state != DownloadState::Failed {
+            eprintln!(
+                "rowser-app: the download {id} is not in a failed state; \
+                 only failed downloads retry; the page survives"
+            );
+            return;
+        }
+        let Ok(url) = Url::parse(&download.url) else {
+            eprintln!(
+                "rowser-app: the download {id}'s recorded url is malformed; \
+                 the page survives"
+            );
+            return;
+        };
+        let Some(downloads_dir) = self.downloads_dir.as_ref() else {
+            eprintln!(
+                "rowser-app: cannot retry {url} — no downloads directory \
+                 (set ROUSER_PROFILE_DIR or HOME)"
+            );
+            return;
+        };
+        let Some(client) = self.navigation.as_mut().map(Navigation::client_mut) else {
+            eprintln!(
+                "rowser-app: cannot retry {url} — the navigation surface \
+                 carries the client; the page survives"
+            );
+            return;
+        };
+        if let Err(err) = retry_download(
+            client,
+            store,
+            downloads_dir,
+            id,
+            &url,
+            Some(&download.filename),
+            wall_now_ms(),
+        ) {
+            eprintln!("rowser-app: the retry of {url} failed ({err})");
         }
     }
 
@@ -11020,9 +11123,9 @@ mod tests {
     /// through the same `download_listing_html` + `build_script_surface`
     /// shape the `--downloads` entry rides. The shelf carries row
     /// anchors (the D153 source-url navigation); the optional
-    /// navigation surface serves the row anchors' clicks (the
-    /// presentation / search / delete / clear pins pass `None` — they
-    /// never click a row anchor).
+    /// navigation surface serves the row anchors' clicks + the retry
+    /// arm's client (the pins that never click a row anchor nor drive a
+    /// transfer pass `None`).
     fn downloads_app(store: Storage, navigation: Option<Navigation>) -> WindowApp {
         let listing = download_listing_html(Some(&store), None);
         let text = TextContext {
@@ -11383,6 +11486,237 @@ mod tests {
             input.attribute("value"),
             Some("test"),
             "the query survives the clear re-render"
+        );
+    }
+
+    #[test]
+    fn should_redrive_the_transfer_on_the_retry_action() {
+        // The retry arm's drive (leg 147 — features.md C6's "retry"):
+        // the row's url rides the navigation surface's client (the
+        // captured request = the row's url); the shell re-drives the
+        // existing row (the failed redrive's record_failed clears the
+        // seeded progress); the status failure re-records the terminal
+        // Failed state (the 404 gate
+        // fires before the directory write — the FS-free unit posture
+        // rides); the listing re-renders (the row still rides — the
+        // retry does not remove it).
+        let store = memory_store();
+        let id = seed_download(&store, "https://dl.test/a.bin", "a.bin", 1_000);
+        store
+            .update_download(&id, DownloadState::Failed, 512, Some(1024), Some(2_000))
+            .expect("the failed row records");
+        let (mock, captured) = NavMock::new_raw(&[(
+            "https://dl.test/a.bin",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        )]);
+        let mut app = downloads_app(store, Some(Navigation::new(mock)));
+        app.downloads_dir = Some(PathBuf::from("/never/written"));
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_RETRY_FORM_ACTION}:{id}")),
+            method: None,
+        });
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the retry drove one fetch");
+        assert_eq!(requests[0].0, "https://dl.test/a.bin", "the row's url rode");
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(downloads.len(), 1, "the retry re-drives the same row");
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Failed,
+            "the status failure re-records the terminal state"
+        );
+        assert_eq!(
+            downloads[0].bytes_received, 0,
+            "the redrive cleared the stale progress"
+        );
+        assert_eq!(downloads[0].total_bytes, None, "the stale total clears");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("a.bin"),
+            "the re-rendered listing carries the row: {text}"
+        );
+    }
+
+    #[test]
+    fn should_not_redrive_a_download_that_is_not_failed() {
+        // The state gate (leg 147): only a failed download retries (the
+        // browser shape — the retry is the failed download's
+        // affordance); a non-failed row's retry action reports and the
+        // row stays untouched (the gate fires before any mutation — no
+        // fetch, no reset).
+        let store = memory_store();
+        let id = seed_download(&store, "https://dl.test/a.bin", "a.bin", 1_000);
+        store
+            .update_download(&id, DownloadState::Running, 512, None, None)
+            .expect("the progress write lands");
+        let (mock, captured) = NavMock::new(&[("https://dl.test/a.bin", "<b>ABC</b>")]);
+        let mut app = downloads_app(store, Some(Navigation::new(mock)));
+        app.downloads_dir = Some(PathBuf::from("/never/written"));
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_RETRY_FORM_ACTION}:{id}")),
+            method: None,
+        });
+        assert!(
+            captured
+                .lock()
+                .expect("the recorder is not poisoned")
+                .is_empty(),
+            "the gate fired before the fetch"
+        );
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Running,
+            "the row stays untouched"
+        );
+        assert_eq!(downloads[0].bytes_received, 512, "the progress stays");
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(text.contains("a.bin"), "the listing survives: {text}");
+    }
+
+    #[test]
+    fn should_survive_a_download_retry_action_with_no_id() {
+        // The empty-id guard (leg 147 — the D141/D144 sibling): the
+        // retry action `rowser-downloads:retry:` carries no id after the
+        // colon — the intercept reports and the page survives (the D26
+        // posture: no store call, no re-render).
+        let store = memory_store();
+        seed_download(&store, "https://dl.test/a.bin", "a.bin", 1_000);
+        let mut app = downloads_app(store, None);
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_RETRY_FORM_ACTION}:")),
+            method: None,
+        });
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(downloads.len(), 1, "the store stays untouched");
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(
+            text.contains("a.bin"),
+            "the presented listing survives: {text}"
+        );
+    }
+
+    #[test]
+    fn should_survive_a_download_retry_action_for_an_absent_download() {
+        // The absent-row gate (leg 147): the retry action's id names no
+        // recorded download — the intercept reports and the listing
+        // re-renders from the store's state (the D26 posture; the row
+        // the shelf carries stays).
+        let store = memory_store();
+        seed_download(&store, "https://dl.test/a.bin", "a.bin", 1_000);
+        let mut app = downloads_app(store, None);
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!(
+                "{DOWNLOAD_RETRY_FORM_ACTION}:01JR0000000000000000000000"
+            )),
+            method: None,
+        });
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(downloads.len(), 1, "the store stays untouched");
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(
+            text.contains("a.bin"),
+            "the re-rendered listing carries the row: {text}"
+        );
+    }
+
+    #[test]
+    fn should_survive_a_retry_without_a_downloads_directory() {
+        // The directory-less gate (leg 147 — the D152 posture extends):
+        // the failed row's retry with no downloads directory reports and
+        // survives; the gate fires before the manager (the row stays
+        // untouched — the redrive never rode).
+        let store = memory_store();
+        let id = seed_download(&store, "https://dl.test/a.bin", "a.bin", 1_000);
+        store
+            .update_download(&id, DownloadState::Failed, 512, Some(1024), Some(2_000))
+            .expect("the failed row records");
+        let (mock, captured) = NavMock::new(&[("https://dl.test/a.bin", "<b>ABC</b>")]);
+        let mut app = downloads_app(store, Some(Navigation::new(mock)));
+        // The helper's shape carries no downloads directory.
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_RETRY_FORM_ACTION}:{id}")),
+            method: None,
+        });
+        assert!(
+            captured
+                .lock()
+                .expect("the recorder is not poisoned")
+                .is_empty(),
+            "the gate fired before the fetch"
+        );
+        let downloads = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(downloads[0].state, DownloadState::Failed);
+        assert_eq!(downloads[0].bytes_received, 512, "the row stays untouched");
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(text.contains("a.bin"), "the listing survives: {text}");
+    }
+
+    #[test]
+    fn should_preserve_the_query_across_a_download_retry() {
+        // The query preservation (D145 over the leg-147 retry arm): the
+        // retry re-render carries the presented query — the search
+        // context survives the retry (the row stays — the retry does not
+        // remove it; the directory-less gate fires and the listing
+        // re-renders with the query baked into the search input).
+        let store = memory_store();
+        let failed_id = seed_download(&store, "https://example.test/a", "a.bin", 1_000);
+        store
+            .update_download(&failed_id, DownloadState::Failed, 0, None, Some(2_000))
+            .expect("the failed row records");
+        seed_download(&store, "https://other.test/b", "b.bin", 2_000);
+        let mut app = downloads_app(store, None);
+        // The typed search — both rows match "test".
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        // The retry action (the hand-built facts — the D144 shape).
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_RETRY_FORM_ACTION}:{failed_id}")),
+            method: None,
+        });
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(text.contains("a.bin"), "the retried row rides: {text}");
+        assert!(text.contains("b.bin"), "the other row rides: {text}");
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("test"),
+            "the query survives the retry re-render"
         );
     }
 
