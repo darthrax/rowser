@@ -15,11 +15,14 @@
 //! the band color — no interactive content of its own. The consumers
 //! ride the geometry seam ([`BAND_HEIGHT_PX`], [`band_rect`],
 //! [`page_region_height`], [`paint_band`]): the nav controls (D157),
-//! the omnibox (D158), the suggestion panel (D159), and the theme
-//! colors (D161 — [`Theme`] + the themed band/arrow paints). The
-//! production window wires the constant; the test helpers ride a zero
-//! band (the injection-seam shape — the existing pins keep their
-//! geometry; the band pins ride the constant explicitly).
+//! the omnibox (D158), the suggestion panel (D159), the theme
+//! colors (D161 — [`Theme`] + the themed band/arrow paints), and the
+//! tab strip (D162 — features.md C1's core: the tabs + the new-tab
+//! button ride the band's right edge; the omnibox shrinks to the
+//! strip's left edge). The production window wires the constant; the
+//! test helpers ride a zero band (the injection-seam shape — the
+//! existing pins keep their geometry; the band pins ride the constant
+//! explicitly).
 
 use rowser_render::{Color, Framebuffer, Rect};
 
@@ -137,6 +140,17 @@ pub(crate) enum ChromeTarget {
     /// features.md C2's input slice): the click focuses the band's text
     /// input over the window layer's omnibox state.
     Omnibox,
+    /// A tab strip body (leg 154, D162 — features.md C1's core): the
+    /// click switches the window onto the tab's frozen document state
+    /// (the D162 freeze/thaw shape). The index rides the strip's
+    /// left-to-right order.
+    Tab(usize),
+    /// The new-tab button (leg 154, D162): the click opens a fresh tab
+    /// (the default-page posture — the D162 design decision).
+    NewTab,
+    /// A tab's close zone (leg 154, D162): the click closes the tab
+    /// (the right-edge sub-rect — the browser shape's close affordance).
+    CloseTab(usize),
 }
 
 /// The enabled arrow color for `theme` (the D157/D161 design values —
@@ -168,20 +182,27 @@ fn nav_button_rect(target: ChromeTarget, band: u32) -> Rect {
     let x = match target {
         ChromeTarget::Back => NAV_MARGIN,
         ChromeTarget::Forward => NAV_MARGIN + NAV_BUTTON_SIZE + NAV_GAP,
-        // The omnibox rides its own stretch rect (omnibox_rect) — the
-        // nav-button iteration in band_target_at never passes it here;
-        // the arm keeps the match exhaustive without a panic path.
-        ChromeTarget::Omnibox => NAV_MARGIN,
+        // The omnibox rides its own stretch rect (omnibox_rect) and the
+        // tab strip rides its own rects (tab_rects / new_tab_rect) — the
+        // nav-button iteration in band_target_at never passes them here;
+        // the arms keep the match exhaustive without a panic path.
+        ChromeTarget::Omnibox
+        | ChromeTarget::Tab(_)
+        | ChromeTarget::NewTab
+        | ChromeTarget::CloseTab(_) => NAV_MARGIN,
     };
     let y = band.saturating_sub(NAV_BUTTON_SIZE) / 2;
     Rect::new(x as i32, y as i32, NAV_BUTTON_SIZE, NAV_BUTTON_SIZE)
 }
 
-/// Resolves a window point inside the band onto a nav control (leg 149,
-/// D157; the omnibox variant rides leg 150, D158): `None` outside the
-/// band's controls (the gap, the margins, and the rows below the controls
-/// — the document mapping rides those) or on a zero band (the
-/// injection-seam posture). The rects are half-open
+/// Resolves a window point inside the band onto a chrome control (leg
+/// 149, D157; the omnibox variant rides leg 150, D158; the tab strip
+/// variant rides leg 154, D162): `None` outside the band's controls
+/// (the gap, the margins, and the rows below the controls — the
+/// document mapping rides those) or on a zero band (the
+/// injection-seam posture). `tab_count` carries the window's tab count
+/// (the strip geometry + the omnibox shrink — zero tabs ride the
+/// pre-strip shape exactly). The rects are half-open
 /// (`[x0, x1) × [y0, y1)`).
 #[must_use]
 pub(crate) fn band_target_at(
@@ -189,6 +210,7 @@ pub(crate) fn band_target_at(
     win_y: f64,
     band: u32,
     surface_width: u32,
+    tab_count: usize,
 ) -> Option<ChromeTarget> {
     if band == 0 {
         return None;
@@ -205,9 +227,43 @@ pub(crate) fn band_target_at(
     {
         return Some(target);
     }
+    // The tab strip (leg 154, D162): the tab bodies + the close zones
+    // ride the strip rects; the close zone is the tab's right-edge
+    // sub-rect (the browser shape's close affordance).
+    if let Some(rects) = tab_rects(band, surface_width, tab_count) {
+        for (index, rect) in rects.iter().enumerate() {
+            if win_x >= rect.x as f64
+                && win_x < (rect.x + rect.width as i32) as f64
+                && win_y >= rect.y as f64
+                && win_y < (rect.y + rect.height as i32) as f64
+            {
+                let close_left = (rect.x + rect.width as i32) as f64 - TAB_CLOSE_ZONE as f64;
+                return Some(if win_x >= close_left {
+                    ChromeTarget::CloseTab(index)
+                } else {
+                    ChromeTarget::Tab(index)
+                });
+            }
+        }
+    }
+    // The new-tab button (leg 154, D162): the button's whole rect rides
+    // the hit (the nav button's forgiving shape). The button rides the
+    // strip — zero tabs carry no strip and no button (the pre-strip
+    // shape keeps the omnibox's full stretch).
+    if tab_count > 0
+        && let Some(rect) = new_tab_rect(band, surface_width)
+        && win_x >= rect.x as f64
+        && win_x < (rect.x + rect.width as i32) as f64
+        && win_y >= rect.y as f64
+        && win_y < (rect.y + rect.height as i32) as f64
+    {
+        return Some(ChromeTarget::NewTab);
+    }
     // The omnibox (leg 150, D158): the stretched address-bar rect — the
-    // click focuses the band's text input over the window layer.
-    if let Some(rect) = omnibox_rect(band, surface_width)
+    // click focuses the band's text input over the window layer. The
+    // box shrinks to the tab strip's left edge when the strip fits
+    // (the D162 shape).
+    if let Some(rect) = omnibox_rect(band, surface_width, tab_count)
         && win_x >= rect.x as f64
         && win_x < (rect.x + rect.width as i32) as f64
         && win_y >= rect.y as f64
@@ -323,15 +379,25 @@ pub(crate) fn omnibox_text_color() -> Color {
 
 /// The omnibox box's rect over a `band`-tall band on a `surface_width`
 /// -wide window: the stretch rect from [`OMNIBOX_LEFT`] to the right
-/// margin, riding the band's vertical center. `None` on a zero band or
-/// when the window is too narrow to carry the box (the degenerate shape
-/// — the narrow window's band keeps the nav controls only).
+/// margin, riding the band's vertical center. `tab_count` carries the
+/// window's tab count (leg 154, D162): when the strip fits, the box
+/// stops at the strip's left edge - the gap (the browser shape — the
+/// address bar yields the band's right edge to the tabs); an
+/// overflowing strip (the tabs would start left of the window) keeps
+/// the full stretch (the degenerate shape — the tabs fail closed, the
+/// box never vanishes). `None` on a zero band or when the window is
+/// too narrow to carry the box (the degenerate shape — the narrow
+/// window's band keeps the nav controls only).
 #[must_use]
-pub(crate) fn omnibox_rect(band: u32, surface_width: u32) -> Option<Rect> {
+pub(crate) fn omnibox_rect(band: u32, surface_width: u32, tab_count: usize) -> Option<Rect> {
     if band == 0 {
         return None;
     }
-    let width = surface_width.saturating_sub(OMNIBOX_LEFT + OMNIBOX_RIGHT_MARGIN);
+    let right_edge = match tab_rects(band, surface_width, tab_count) {
+        Some(rects) => (rects[0].x - TAB_GAP as i32).max(0) as u32,
+        None => surface_width.saturating_sub(OMNIBOX_RIGHT_MARGIN),
+    };
+    let width = right_edge.saturating_sub(OMNIBOX_LEFT);
     if width == 0 {
         return None;
     }
@@ -357,8 +423,9 @@ pub(crate) fn paint_omnibox(
     surface_width: u32,
     text: &str,
     focused: bool,
+    tab_count: usize,
 ) {
-    let Some(rect) = omnibox_rect(band, surface_width) else {
+    let Some(rect) = omnibox_rect(band, surface_width, tab_count) else {
         return;
     };
     let fill = omnibox_fill();
@@ -468,11 +535,16 @@ pub(crate) fn suggestion_capacity(surface_height: u32, band: u32) -> usize {
 /// band's bottom edge, `rows` tall. `None` on a zero band, zero rows, or
 /// a too-narrow window (the omnibox geometry guard rides).
 #[must_use]
-pub(crate) fn suggestion_panel_rect(band: u32, surface_width: u32, rows: usize) -> Option<Rect> {
+pub(crate) fn suggestion_panel_rect(
+    band: u32,
+    surface_width: u32,
+    rows: usize,
+    tab_count: usize,
+) -> Option<Rect> {
     if rows == 0 {
         return None;
     }
-    let omnibox = omnibox_rect(band, surface_width)?;
+    let omnibox = omnibox_rect(band, surface_width, tab_count)?;
     let rows_u32 = u32::try_from(rows).ok()?;
     let height = rows_u32.checked_mul(SUGGESTION_ROW_HEIGHT)?;
     Some(Rect::new(omnibox.x, band as i32, omnibox.width, height))
@@ -496,8 +568,9 @@ pub(crate) fn suggestion_target_at(
     band: u32,
     surface_width: u32,
     rows: usize,
+    tab_count: usize,
 ) -> Option<usize> {
-    let panel = suggestion_panel_rect(band, surface_width, rows)?;
+    let panel = suggestion_panel_rect(band, surface_width, rows, tab_count)?;
     if win_x < panel.x as f64
         || win_x >= (panel.x + panel.width as i32) as f64
         || win_y < panel.y as f64
@@ -523,8 +596,10 @@ pub(crate) fn paint_suggestions(
     surface_width: u32,
     suggestions: &[String],
     selected: Option<usize>,
+    tab_count: usize,
 ) {
-    let Some(panel) = suggestion_panel_rect(band, surface_width, suggestions.len()) else {
+    let Some(panel) = suggestion_panel_rect(band, surface_width, suggestions.len(), tab_count)
+    else {
         return;
     };
     let scale = OMNIBOX_TEXT_SCALE;
@@ -552,6 +627,196 @@ pub(crate) fn paint_suggestions(
             omnibox_text_color(),
             scale,
             clip_right,
+        );
+    }
+}
+
+// --- The tab strip (leg 154, D162) -------------------------------------------
+//
+// The band's third consumer line: the tab strip (features.md C1's core —
+// new, close, switch + the active/inactive state). The strip rides the
+// band's right edge: the tabs tile left-to-right against the new-tab
+// button (the right margin), the omnibox shrinks to the strip's left
+// edge. The close zone is the tab's right-edge sub-rect (the browser
+// shape's close affordance); the labels ride the band's pixel-art glyph
+// surface (the D158 ride — the truncation keeps them inside the tab).
+// This module stays pure geometry + paint; the window layer owns the tab
+// model + the switch/close/new actions.
+
+/// The tab body's width in px (the D162 design value — the strip tiles
+/// fixed-width tabs; the label truncates to the tab's inner width).
+pub(crate) const TAB_WIDTH: u32 = 160;
+/// The gap between two tabs (and between the last tab and the new-tab
+/// button) in px (the D162 design value).
+pub(crate) const TAB_GAP: u32 = 2;
+/// The new-tab button's size in px (the D162 design value — the nav
+/// button's sibling; the square rides the band's vertical center).
+pub(crate) const NEW_TAB_BUTTON_SIZE: u32 = 20;
+/// The close zone's width in px (the D162 design value — the tab's
+/// right-edge sub-rect; the hit + the glyph ride it).
+pub(crate) const TAB_CLOSE_ZONE: u32 = 16;
+/// The label's paint scale (the D162 design value — the scale-2 glyph
+/// surface, the omnibox sibling).
+pub(crate) const TAB_TEXT_SCALE: u32 = 2;
+/// The label's inner padding on the tab's left edge (the D162 design
+/// value — the label + the close zone inset from the tab's borders).
+pub(crate) const TAB_PAD_X: u32 = 4;
+
+/// The active tab's fill color (the D162 design value — white; the
+/// omnibox fill's sibling: the active tab reads as the raised surface).
+#[must_use]
+pub(crate) fn tab_fill_active() -> Color {
+    Color::new(255, 255, 255, 255)
+}
+
+/// The inactive tab's fill color (the D162 design value — the receding
+/// toolbar gray; the inactive tab stays visible but recedes, the nav
+/// arrow's disabled posture's sibling).
+#[must_use]
+pub(crate) fn tab_fill_inactive() -> Color {
+    Color::new(222, 222, 222, 255)
+}
+
+/// The new-tab button's rect: the right margin's square riding the
+/// band's vertical center (the nav button's shape at the band's right
+/// edge). `None` on a zero band or a surface too narrow to carry the
+/// margin + the button (the degenerate shape).
+#[must_use]
+pub(crate) fn new_tab_rect(band: u32, surface_width: u32) -> Option<Rect> {
+    if band == 0 {
+        return None;
+    }
+    let right = surface_width.checked_sub(NAV_MARGIN)?;
+    let x = right.checked_sub(NEW_TAB_BUTTON_SIZE)?;
+    let y = band.saturating_sub(NEW_TAB_BUTTON_SIZE) / 2;
+    Some(Rect::new(
+        x as i32,
+        y as i32,
+        NEW_TAB_BUTTON_SIZE,
+        NEW_TAB_BUTTON_SIZE,
+    ))
+}
+
+/// The tab bodies' rects: `tab_count` tabs tiling left-to-right against
+/// the new-tab button's left edge (the last tab stops at the button's
+/// left edge - the gap; each tab rides the full band height). `None` on
+/// a zero band, zero tabs, or an overflowing strip (the tabs would
+/// start left of the window — the degenerate shape fail-closes; the
+/// omnibox keeps its full stretch).
+#[must_use]
+pub(crate) fn tab_rects(band: u32, surface_width: u32, tab_count: usize) -> Option<Vec<Rect>> {
+    if band == 0 || tab_count == 0 {
+        return None;
+    }
+    let button = new_tab_rect(band, surface_width)?;
+    let stride = (TAB_WIDTH + TAB_GAP) as i64;
+    let first_x = button.x as i64 - tab_count as i64 * stride;
+    if first_x < 0 {
+        // The overflow shape (the D162 degenerate class).
+        return None;
+    }
+    let first_x = first_x as i32;
+    Some(
+        (0..tab_count)
+            .map(|index| Rect::new(first_x + index as i32 * stride as i32, 0, TAB_WIDTH, band))
+            .collect(),
+    )
+}
+
+/// Fits `text` to `inner_width` px at `scale`: the glyphs that fit ride
+/// whole; a longer label truncates with the ASCII ellipsis (`...` — the
+/// band font carries no unicode one); a sub-ellipsis budget truncates
+/// plain (the no-ellipsis shape).
+#[must_use]
+pub(crate) fn fit_label(text: &str, inner_width: u32, scale: u32) -> String {
+    let advance = crate::band_font::advance(scale);
+    let budget = inner_width.checked_div(advance).unwrap_or(0) as usize;
+    if text.chars().count() <= budget {
+        return text.to_owned();
+    }
+    if budget >= 3 {
+        let mut fitted: String = text.chars().take(budget - 3).collect();
+        fitted.push_str("...");
+        fitted
+    } else {
+        text.chars().take(budget).collect()
+    }
+}
+
+/// Paints the tab strip over the presented framebuffer (leg 154,
+/// D162): the tab bodies ride the active/inactive fills, the labels the
+/// band's pixel-art glyph surface (the D158 ride — truncated to the
+/// tab's inner width), the close zone the `x` glyph, and the new-tab
+/// button the `+` glyph. A zero band, an empty label list, or an
+/// overflowing strip is a no-op (the injection-seam posture extends).
+pub(crate) fn paint_tab_strip(
+    fb: &mut Framebuffer,
+    band: u32,
+    surface_width: u32,
+    labels: &[String],
+    active: usize,
+) {
+    if band == 0 || labels.is_empty() {
+        return;
+    }
+    let Some(rects) = tab_rects(band, surface_width, labels.len()) else {
+        return;
+    };
+    let scale = TAB_TEXT_SCALE;
+    let glyph_height = crate::band_font::GLYPH_HEIGHT * scale;
+    let text_y = band.saturating_sub(glyph_height) / 2;
+    let advance = crate::band_font::advance(scale);
+    for (index, rect) in rects.iter().enumerate() {
+        let fill = if index == active {
+            tab_fill_active()
+        } else {
+            tab_fill_inactive()
+        };
+        fb.fill_rect(*rect, fill);
+        // The label: inset from the tab's left edge, clipped before the
+        // close zone (the truncation keeps it inside the tab).
+        let close_left = rect.x + rect.width as i32 - TAB_CLOSE_ZONE as i32;
+        let text_x = (rect.x + TAB_PAD_X as i32).max(rect.x) as u32;
+        let clip_right = (close_left - 2).max(text_x as i32) as u32;
+        if clip_right > text_x {
+            let inner = clip_right - text_x;
+            let label = fit_label(&labels[index], inner, scale);
+            crate::band_font::blit_text(
+                fb,
+                text_x,
+                text_y,
+                &label,
+                omnibox_text_color(),
+                scale,
+                clip_right,
+            );
+        }
+        // The close glyph: the `x` centered in the close zone.
+        let close_x =
+            (close_left + (TAB_CLOSE_ZONE as i32 - advance as i32) / 2).max(close_left) as u32;
+        crate::band_font::blit_text(
+            fb,
+            close_x,
+            text_y,
+            "x",
+            omnibox_text_color(),
+            scale,
+            (rect.x + rect.width as i32).max(0) as u32,
+        );
+    }
+    // The new-tab button: the `+` glyph centered in the button rect.
+    if let Some(button) = new_tab_rect(band, surface_width) {
+        let glyph_width = crate::band_font::GLYPH_WIDTH * scale;
+        let x = (button.x + (button.width as i32 - glyph_width as i32) / 2).max(button.x) as u32;
+        let y = (button.y + (button.height as i32 - glyph_height as i32) / 2).max(button.y) as u32;
+        crate::band_font::blit_text(
+            fb,
+            x,
+            y,
+            "+",
+            omnibox_text_color(),
+            scale,
+            (button.x + button.width as i32).max(0) as u32,
         );
     }
 }
@@ -708,50 +973,50 @@ mod tests {
         // The surface width rides the omnibox rect (leg 150, D158); the
         // nav points below resolve onto the nav buttons regardless.
         assert_eq!(
-            band_target_at(10.0, 10.0, BAND_HEIGHT_PX, 640),
+            band_target_at(10.0, 10.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Back),
             "the back button's rect"
         );
         assert_eq!(
-            band_target_at(35.0, 10.0, BAND_HEIGHT_PX, 640),
+            band_target_at(35.0, 10.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Forward),
             "the forward button's rect"
         );
         // The edges ride the half-open shape.
         assert_eq!(
-            band_target_at(4.0, 4.0, BAND_HEIGHT_PX, 640),
+            band_target_at(4.0, 4.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Back),
             "the back button's top-left edge"
         );
         assert_eq!(
-            band_target_at(28.0, 10.0, BAND_HEIGHT_PX, 640),
+            band_target_at(28.0, 10.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Forward),
             "the forward button's left edge"
         );
         assert_eq!(
-            band_target_at(24.0, 10.0, BAND_HEIGHT_PX, 640),
+            band_target_at(24.0, 10.0, BAND_HEIGHT_PX, 640, 0),
             None,
             "the back button's right edge is the gap"
         );
         // The gap + the margins + below the band resolve to nothing.
         assert_eq!(
-            band_target_at(26.0, 10.0, BAND_HEIGHT_PX, 640),
+            band_target_at(26.0, 10.0, BAND_HEIGHT_PX, 640, 0),
             None,
             "the gap between the buttons"
         );
         assert_eq!(
-            band_target_at(2.0, 10.0, BAND_HEIGHT_PX, 640),
+            band_target_at(2.0, 10.0, BAND_HEIGHT_PX, 640, 0),
             None,
             "the left margin"
         );
         assert_eq!(
-            band_target_at(100.0, 30.0, BAND_HEIGHT_PX, 640),
+            band_target_at(100.0, 30.0, BAND_HEIGHT_PX, 640, 0),
             None,
             "below the band"
         );
         // A zero band carries no controls (the injection-seam posture).
         assert_eq!(
-            band_target_at(10.0, 10.0, 0, 640),
+            band_target_at(10.0, 10.0, 0, 640, 0),
             None,
             "a zero band is inert"
         );
@@ -764,21 +1029,21 @@ mod tests {
         // band's vertical center at 18 px.
         assert_eq!(OMNIBOX_LEFT, 52, "the omnibox's left edge");
         assert_eq!(
-            omnibox_rect(BAND_HEIGHT_PX, 640),
+            omnibox_rect(BAND_HEIGHT_PX, 640, 0),
             Some(Rect::new(52, 5, 584, 18)),
             "the stretch rect over a 640 px window"
         );
         assert_eq!(
-            omnibox_rect(BAND_HEIGHT_PX, 56),
+            omnibox_rect(BAND_HEIGHT_PX, 56, 0),
             None,
             "a window exactly the left edge + the margin is degenerate"
         );
         assert_eq!(
-            omnibox_rect(BAND_HEIGHT_PX, 57),
+            omnibox_rect(BAND_HEIGHT_PX, 57, 0),
             Some(Rect::new(52, 5, 1, 18)),
             "the one-px-wide box rides"
         );
-        assert_eq!(omnibox_rect(0, 640), None, "a zero band is inert");
+        assert_eq!(omnibox_rect(0, 640, 0), None, "a zero band is inert");
     }
 
     #[test]
@@ -787,50 +1052,50 @@ mod tests {
         // ([636, 640)) + the rows above/below the box stay inert, and the
         // nav buttons keep their rects (the omnibox never eats them).
         assert_eq!(
-            band_target_at(100.0, 14.0, BAND_HEIGHT_PX, 640),
+            band_target_at(100.0, 14.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Omnibox),
             "the box's interior"
         );
         assert_eq!(
-            band_target_at(52.0, 5.0, BAND_HEIGHT_PX, 640),
+            band_target_at(52.0, 5.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Omnibox),
             "the box's top-left edge"
         );
         assert_eq!(
-            band_target_at(635.0, 14.0, BAND_HEIGHT_PX, 640),
+            band_target_at(635.0, 14.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Omnibox),
             "the last in-box column"
         );
         assert_eq!(
-            band_target_at(636.0, 14.0, BAND_HEIGHT_PX, 640),
+            band_target_at(636.0, 14.0, BAND_HEIGHT_PX, 640, 0),
             None,
             "the right margin is inert"
         );
         assert_eq!(
-            band_target_at(100.0, 4.0, BAND_HEIGHT_PX, 640),
+            band_target_at(100.0, 4.0, BAND_HEIGHT_PX, 640, 0),
             None,
             "the row above the box is inert"
         );
         assert_eq!(
-            band_target_at(100.0, 23.0, BAND_HEIGHT_PX, 640),
+            band_target_at(100.0, 23.0, BAND_HEIGHT_PX, 640, 0),
             None,
             "the row below the box is inert"
         );
         assert_eq!(
-            band_target_at(100.0, 22.0, BAND_HEIGHT_PX, 640),
+            band_target_at(100.0, 22.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Omnibox),
             "the last in-box row"
         );
         // The nav buttons keep their hits (the omnibox never wins there).
         assert_eq!(
-            band_target_at(10.0, 10.0, BAND_HEIGHT_PX, 640),
+            band_target_at(10.0, 10.0, BAND_HEIGHT_PX, 640, 0),
             Some(ChromeTarget::Back),
             "the back button keeps its rect"
         );
         // A too-narrow window carries no omnibox hit (the degenerate
         // shape — the nav controls keep theirs).
         assert_eq!(
-            band_target_at(100.0, 14.0, BAND_HEIGHT_PX, 50),
+            band_target_at(100.0, 14.0, BAND_HEIGHT_PX, 50, 0),
             None,
             "a too-narrow window carries no omnibox"
         );
@@ -926,7 +1191,7 @@ mod tests {
     fn should_paint_the_omnibox_box_with_the_url_text() {
         let mut fb = Framebuffer::new(640, 360);
         paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
-        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", false);
+        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", false, 0);
         // The border rides the box's edges.
         assert_eq!(
             fb.pixel(52, 5),
@@ -970,7 +1235,7 @@ mod tests {
     fn should_paint_the_caret_only_when_focused() {
         let mut fb = Framebuffer::new(640, 360);
         paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
-        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", true);
+        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, "http://a.test/", true, 0);
         // The caret rides one grid px (2 px at scale 2) after the last
         // glyph's ink: 14 chars — the rect is
         // (text_x + 14*8 - 2, 9, 2, 10) = (166, 9, 2, 10).
@@ -1000,7 +1265,7 @@ mod tests {
         let text = "0123456789".repeat(12);
         let mut fb = Framebuffer::new(640, 360);
         paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
-        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, &text, true);
+        paint_omnibox(&mut fb, BAND_HEIGHT_PX, 640, &text, true, 0);
         // '9' row 0 is .#. (the center column) — the text pen's left
         // column stays fill while the center rides the ink.
         assert_eq!(
@@ -1039,7 +1304,7 @@ mod tests {
         // The band-0 shape (the test helpers + the headless-windowed
         // state) paints no omnibox — the injection-seam posture extends.
         let mut fb = Framebuffer::new(640, 360);
-        paint_omnibox(&mut fb, 0, 640, "http://a.test/", true);
+        paint_omnibox(&mut fb, 0, 640, "http://a.test/", true, 0);
         assert_eq!(
             fb.pixel(300, 14),
             Some(Color::TRANSPARENT),
@@ -1065,26 +1330,26 @@ mod tests {
         );
         assert_eq!(SUGGESTION_MAX_ROWS, 8, "the row cap is the design value");
         assert_eq!(
-            suggestion_panel_rect(BAND_HEIGHT_PX, 640, 2),
+            suggestion_panel_rect(BAND_HEIGHT_PX, 640, 2, 0),
             Some(Rect::new(52, 28, 584, 32)),
             "the panel rect under the band"
         );
         assert_eq!(
-            suggestion_panel_rect(BAND_HEIGHT_PX, 640, 0),
+            suggestion_panel_rect(BAND_HEIGHT_PX, 640, 0, 0),
             None,
             "zero rows carry no panel"
         );
         assert_eq!(
-            suggestion_panel_rect(0, 640, 2),
+            suggestion_panel_rect(0, 640, 2, 0),
             None,
             "a zero band is inert"
         );
         assert_eq!(
-            suggestion_panel_rect(BAND_HEIGHT_PX, 50, 2),
+            suggestion_panel_rect(BAND_HEIGHT_PX, 50, 2, 0),
             None,
             "a too-narrow window carries no panel"
         );
-        let panel = suggestion_panel_rect(BAND_HEIGHT_PX, 640, 2).expect("the panel rides");
+        let panel = suggestion_panel_rect(BAND_HEIGHT_PX, 640, 2, 0).expect("the panel rides");
         assert_eq!(
             suggestion_row_rect(panel, 0),
             Rect::new(52, 28, 584, 16),
@@ -1129,47 +1394,47 @@ mod tests {
         // Two rows tile y 28..44 and 44..60 (half-open); the band rows
         // above + the margins + the rows below resolve to nothing.
         assert_eq!(
-            suggestion_target_at(300.0, 30.0, BAND_HEIGHT_PX, 640, 2),
+            suggestion_target_at(300.0, 30.0, BAND_HEIGHT_PX, 640, 2, 0),
             Some(0),
             "the first row's interior"
         );
         assert_eq!(
-            suggestion_target_at(300.0, 44.0, BAND_HEIGHT_PX, 640, 2),
+            suggestion_target_at(300.0, 44.0, BAND_HEIGHT_PX, 640, 2, 0),
             Some(1),
             "the row seam rides the second row"
         );
         assert_eq!(
-            suggestion_target_at(300.0, 59.0, BAND_HEIGHT_PX, 640, 2),
+            suggestion_target_at(300.0, 59.0, BAND_HEIGHT_PX, 640, 2, 0),
             Some(1),
             "the second row's last row"
         );
         assert_eq!(
-            suggestion_target_at(300.0, 60.0, BAND_HEIGHT_PX, 640, 2),
+            suggestion_target_at(300.0, 60.0, BAND_HEIGHT_PX, 640, 2, 0),
             None,
             "below the panel"
         );
         assert_eq!(
-            suggestion_target_at(300.0, 27.0, BAND_HEIGHT_PX, 640, 2),
+            suggestion_target_at(300.0, 27.0, BAND_HEIGHT_PX, 640, 2, 0),
             None,
             "above the panel (the band)"
         );
         assert_eq!(
-            suggestion_target_at(51.0, 30.0, BAND_HEIGHT_PX, 640, 2),
+            suggestion_target_at(51.0, 30.0, BAND_HEIGHT_PX, 640, 2, 0),
             None,
             "left of the panel"
         );
         assert_eq!(
-            suggestion_target_at(636.0, 30.0, BAND_HEIGHT_PX, 640, 2),
+            suggestion_target_at(636.0, 30.0, BAND_HEIGHT_PX, 640, 2, 0),
             None,
             "right of the panel"
         );
         assert_eq!(
-            suggestion_target_at(300.0, 30.0, 0, 640, 2),
+            suggestion_target_at(300.0, 30.0, 0, 640, 2, 0),
             None,
             "a zero band is inert"
         );
         assert_eq!(
-            suggestion_target_at(300.0, 30.0, BAND_HEIGHT_PX, 640, 0),
+            suggestion_target_at(300.0, 30.0, BAND_HEIGHT_PX, 640, 0, 0),
             None,
             "zero rows resolve to nothing"
         );
@@ -1180,7 +1445,7 @@ mod tests {
         let mut fb = Framebuffer::new(640, 360);
         paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
         let rows = vec!["http://a.test/".to_string(), "http://b.test/".to_string()];
-        paint_suggestions(&mut fb, BAND_HEIGHT_PX, 640, &rows, Some(1));
+        paint_suggestions(&mut fb, BAND_HEIGHT_PX, 640, &rows, Some(1), 0);
         // The unselected row rides the plain fill; the selected row the
         // highlight.
         assert_eq!(
@@ -1229,17 +1494,240 @@ mod tests {
         // state) paints no panel — the injection-seam posture extends;
         // an empty list paints nothing either.
         let mut fb = Framebuffer::new(640, 360);
-        paint_suggestions(&mut fb, 0, 640, &["http://a.test/".to_string()], None);
+        paint_suggestions(&mut fb, 0, 640, &["http://a.test/".to_string()], None, 0);
         assert_eq!(
             fb.pixel(300, 28),
             Some(Color::TRANSPARENT),
             "a zero band paints no panel"
         );
-        paint_suggestions(&mut fb, BAND_HEIGHT_PX, 640, &[], None);
+        paint_suggestions(&mut fb, BAND_HEIGHT_PX, 640, &[], None, 0);
         assert_eq!(
             fb.pixel(300, 28),
             Some(Color::TRANSPARENT),
             "an empty list paints no panel"
+        );
+    }
+
+    // --- The tab strip (leg 154, D162) -------------------------------------
+
+    #[test]
+    fn should_carry_the_recorded_tab_strip_geometry() {
+        // The design values: the 160 px tabs + the 2 px gaps + the
+        // 20 px new-tab button (the nav-button sibling); the close zone
+        // is the 16 px right-edge sub-rect; the text rides the scale-2
+        // glyph surface (the omnibox sibling).
+        assert_eq!(TAB_WIDTH, 160, "the tab's width");
+        assert_eq!(TAB_GAP, 2, "the inter-tab gap");
+        assert_eq!(NEW_TAB_BUTTON_SIZE, 20, "the new-tab button's size");
+        assert_eq!(TAB_CLOSE_ZONE, 16, "the close zone's width");
+        assert_eq!(TAB_TEXT_SCALE, 2, "the label's paint scale");
+        assert_eq!(TAB_PAD_X, 4, "the label's inner padding");
+        // The strip's layout rides the rects tiling (the geometry pin's
+        // sibling pins the rects + the button against the right margin).
+    }
+
+    #[test]
+    fn should_place_the_new_tab_button_at_the_right_margin() {
+        // The button rides the band's right margin (the nav-button's
+        // sibling margin), vertically centered (the 20 px shape).
+        assert_eq!(
+            new_tab_rect(BAND_HEIGHT_PX, 640),
+            Some(Rect::new(616, 4, 20, 20)),
+            "the button at the right margin"
+        );
+        assert_eq!(new_tab_rect(0, 640), None, "a zero band is inert");
+        assert_eq!(
+            new_tab_rect(BAND_HEIGHT_PX, 20),
+            None,
+            "a surface too narrow for the margin + the button is inert"
+        );
+    }
+
+    #[test]
+    fn should_tile_the_tab_rects_against_the_new_tab_button() {
+        // Two tabs on a 640 px surface: the button rides x 616; the
+        // last tab's right edge stops at the button's left edge - the
+        // gap (614); tab 0 starts at 616 - 2*162 = 292. The tabs ride
+        // the full band height (the strip shape).
+        let rects = tab_rects(BAND_HEIGHT_PX, 640, 2).expect("the rects fit");
+        assert_eq!(rects.len(), 2, "one rect per tab");
+        assert_eq!(rects[0], Rect::new(292, 0, 160, BAND_HEIGHT_PX), "tab 0");
+        assert_eq!(rects[1], Rect::new(454, 0, 160, BAND_HEIGHT_PX), "tab 1");
+        assert_eq!(
+            rects[1].x + rects[1].width as i32,
+            614,
+            "the last tab stops at the button's left edge - the gap"
+        );
+        // The degenerate shapes: a zero band, zero tabs, and an
+        // overflowing strip (the tabs would start left of the window)
+        // all carry no rects.
+        assert_eq!(tab_rects(0, 640, 2), None, "a zero band is inert");
+        assert_eq!(tab_rects(BAND_HEIGHT_PX, 640, 0), None, "no tabs, no rects");
+        assert_eq!(
+            tab_rects(BAND_HEIGHT_PX, 300, 2),
+            None,
+            "an overflowing strip carries no rects"
+        );
+    }
+
+    #[test]
+    fn should_shrink_the_omnibox_to_the_tab_strip() {
+        // With two tabs on a 640 px surface the strip starts at 292;
+        // the omnibox stops at the strip's left edge - the gap (290).
+        assert_eq!(
+            omnibox_rect(BAND_HEIGHT_PX, 640, 2),
+            Some(Rect::new(52, 5, 238, 18)),
+            "the box shrinks to the strip"
+        );
+        // Zero tabs ride the pre-strip stretch (the D158 shape).
+        assert_eq!(
+            omnibox_rect(BAND_HEIGHT_PX, 640, 0),
+            Some(Rect::new(52, 5, 584, 18)),
+            "zero tabs keep the full stretch"
+        );
+        // An overflowing strip keeps the full stretch (the degenerate
+        // shape — the tabs fail closed, the box never vanishes).
+        assert_eq!(
+            omnibox_rect(BAND_HEIGHT_PX, 300, 2),
+            omnibox_rect(BAND_HEIGHT_PX, 300, 0),
+            "an overflowing strip keeps the full stretch"
+        );
+    }
+
+    #[test]
+    fn should_resolve_tab_strip_hits() {
+        // Two tabs on a 640 px surface: tab 0 spans [292, 452), tab 1
+        // [454, 614); the close zone is the right 16 px of each tab;
+        // the new-tab button rides [616, 636).
+        assert_eq!(
+            band_target_at(300.0, 14.0, BAND_HEIGHT_PX, 640, 2),
+            Some(ChromeTarget::Tab(0)),
+            "tab 0's body"
+        );
+        assert_eq!(
+            band_target_at(500.0, 14.0, BAND_HEIGHT_PX, 640, 2),
+            Some(ChromeTarget::Tab(1)),
+            "tab 1's body"
+        );
+        assert_eq!(
+            band_target_at(440.0, 14.0, BAND_HEIGHT_PX, 640, 2),
+            Some(ChromeTarget::CloseTab(0)),
+            "tab 0's close zone"
+        );
+        assert_eq!(
+            band_target_at(600.0, 14.0, BAND_HEIGHT_PX, 640, 2),
+            Some(ChromeTarget::CloseTab(1)),
+            "tab 1's close zone"
+        );
+        assert_eq!(
+            band_target_at(620.0, 14.0, BAND_HEIGHT_PX, 640, 2),
+            Some(ChromeTarget::NewTab),
+            "the new-tab button"
+        );
+        // The inter-tab gap + the strip's left margin stay inert.
+        assert_eq!(
+            band_target_at(453.0, 14.0, BAND_HEIGHT_PX, 640, 2),
+            None,
+            "the inter-tab gap"
+        );
+        // The omnibox shrank: a click past the strip's left edge no
+        // longer lands on the box (the strip rides those rows).
+        assert_eq!(
+            band_target_at(100.0, 14.0, BAND_HEIGHT_PX, 640, 2),
+            Some(ChromeTarget::Omnibox),
+            "the shrunken box still rides its stretch"
+        );
+        assert_eq!(
+            band_target_at(300.0, 14.0, BAND_HEIGHT_PX, 640, 0),
+            Some(ChromeTarget::Omnibox),
+            "zero tabs keep the pre-strip omnibox"
+        );
+        // A zero band carries no tab strip (the injection-seam posture).
+        assert_eq!(
+            band_target_at(300.0, 14.0, 0, 640, 2),
+            None,
+            "a zero band is inert"
+        );
+    }
+
+    #[test]
+    fn should_fit_the_label_to_the_inner_width() {
+        // The scale-2 advance is 8 px: a 100 px inner width carries 12
+        // glyphs. Short labels ride whole; long labels truncate with
+        // the ASCII ellipsis (the band font carries no unicode one);
+        // a sub-ellipsis budget truncates without it.
+        assert_eq!(fit_label("abc", 100, 2), "abc", "the short label rides");
+        assert_eq!(
+            fit_label("abcdefghijklmno", 100, 2),
+            "abcdefghi...",
+            "the truncation rides the ellipsis"
+        );
+        assert_eq!(
+            fit_label("abcdefghij", 16, 2),
+            "ab",
+            "the no-ellipsis budget truncates plain"
+        );
+        assert_eq!(
+            fit_label("abc", 0, 2),
+            "",
+            "a zero inner width carries nothing"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_tab_strip_with_the_active_highlight() {
+        // Two tabs on a 640 px surface, tab 1 active: the active tab
+        // rides the white fill (the omnibox sibling), the inactive tab
+        // the receding gray; the new-tab button rides the '+' glyph;
+        // the band-0 + empty-label shapes are no-ops.
+        let mut fb = Framebuffer::new(640, 360);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX, Theme::Light);
+        paint_tab_strip(
+            &mut fb,
+            BAND_HEIGHT_PX,
+            640,
+            &["http://a.test/".to_string(), "http://b.test/".to_string()],
+            1,
+        );
+        // The inactive tab's body (x 300 — inside tab 0's rect, away
+        // from the text) rides the receding gray; the active tab's
+        // body (x 470 — inside tab 1) rides the white fill.
+        assert_eq!(
+            fb.pixel(300, 2),
+            Some(tab_fill_inactive()),
+            "the inactive tab's fill"
+        );
+        assert_eq!(
+            fb.pixel(470, 2),
+            Some(tab_fill_active()),
+            "the active tab's fill"
+        );
+        // The '+' glyph rides the new-tab button's center: over the
+        // painted band, the button rect carries non-band pixels (the
+        // glyph's ink).
+        let button = new_tab_rect(BAND_HEIGHT_PX, 640).expect("the button");
+        let mut painted = false;
+        for y in button.y..button.y + button.height as i32 {
+            for x in button.x..button.x + button.width as i32 {
+                if fb.pixel(x, y) != Some(band_color(Theme::Light)) {
+                    painted = true;
+                }
+            }
+        }
+        assert!(painted, "the new-tab button carries its glyph");
+        // The band-0 + empty-label shapes paint nothing.
+        let mut zero = Framebuffer::new(640, 360);
+        paint_tab_strip(&mut zero, 0, 640, &["a".to_string()], 0);
+        assert_eq!(
+            zero.pixel(300, 2),
+            Some(Color::TRANSPARENT),
+            "a zero band paints no strip"
+        );
+        paint_tab_strip(&mut zero, BAND_HEIGHT_PX, 640, &[], 0);
+        assert_eq!(
+            zero.pixel(300, 2),
+            Some(Color::TRANSPARENT),
+            "an empty label list paints no strip"
         );
     }
 }

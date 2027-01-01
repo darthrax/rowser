@@ -144,6 +144,7 @@ use crate::hit::{self, FocusState, RunPath};
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 use crate::scroll::{ScrollInput, ScrollState};
 use crate::submit;
+use crate::tabs::{self, Tab};
 use crate::wpt::{WptRunOutcome, WptVerdict, classify_wpt_summary};
 
 /// Title of the window.
@@ -421,21 +422,22 @@ struct WindowApp {
     /// never waits for the next launch). The test helpers ride the
     /// default (the pre-theme posture).
     theme: chrome::Theme,
-    /// The session navigation stack (leg 149, D157 — features.md C3's
-    /// back/forward half): the top-level pages this window session has
-    /// presented, oldest first. A fresh navigation pushes its final URL
-    /// (truncating the forward entries — the D94 browser shape); the
-    /// back/forward buttons move [`Self::session_index`] over the stack
-    /// and re-present the landed entry (the re-fetch shape — no document
-    /// restoration in v0; the D94 recorded refinement). The entry URL
-    /// (the URL entry + the session restore) seeds the stack; the
-    /// file/default/listing entries carry no URL and seed an empty stack
-    /// (the buttons stay disabled).
-    session_stack: Vec<Url>,
-    /// The session stack's current index (leg 149, D157): the entry the
-    /// window presents. Meaningful while the stack is non-empty (the
-    /// back button enables at index > 0; the forward at index < len - 1).
-    session_index: usize,
+    /// The window's tabs (leg 154, D162 — features.md C1's core): the
+    /// tab model's state bundles — each tab owns its document-state
+    /// bundle (the page, the realm, the bindings, the listing markers,
+    /// the scroll offset, the label source) + its per-tab session stack
+    /// (the D157 stack rides the tab — features.md C3's per-tab shape).
+    /// The window presents [`Self::active_tab`]; switching freezes the
+    /// active tab's live state into its bundle + thaws the target's
+    /// bundle back (the D162 freeze/thaw shape — the realm survives the
+    /// switch, the page-load scripts never re-run). The strip never
+    /// empties: the entry seeds one tab + the close/new actions keep the
+    /// invariant (closing the last tab opens a fresh one).
+    tabs: Vec<tabs::Tab>,
+    /// The active tab's index (leg 154, D162): the tab the window
+    /// presents. The nav controls' action + the session stack's pushes
+    /// ride [`Self::tabs`]'s active entry directly.
+    active_tab: usize,
     /// The omnibox's focus state (leg 150, D158 — features.md C2's input
     /// slice): `true` while the band's address-bar input carries the
     /// keyboard. The click on the band's omnibox rect focuses it (the
@@ -1274,9 +1276,15 @@ impl WindowApp {
     /// the headless-windowed state). Rides every raster site (present,
     /// repaint, resize) — the controls never outlive the frame.
     fn paint_chrome_controls(&mut self) {
-        let back_enabled = !self.session_stack.is_empty() && self.session_index > 0;
-        let forward_enabled =
-            !self.session_stack.is_empty() && self.session_index + 1 < self.session_stack.len();
+        // The nav controls' enabled state rides the active tab's session
+        // stack (the D162 per-tab shape — the stack rides the tab).
+        let (back_enabled, forward_enabled) = {
+            let tab = &self.tabs[self.active_tab];
+            (
+                !tab.session_stack.is_empty() && tab.session_index > 0,
+                !tab.session_stack.is_empty() && tab.session_index + 1 < tab.session_stack.len(),
+            )
+        };
         chrome::paint_nav_controls(
             &mut self.framebuffer,
             self.band_height,
@@ -1301,6 +1309,20 @@ impl WindowApp {
             self.canvas.0,
             &display,
             self.omnibox_focused,
+            self.tabs.len(),
+        );
+        // The tab strip (leg 154, D162 — features.md C1's core): the
+        // labels ride the strip (the active tab's label reads the live
+        // document state — the bundle stays empty while the tab
+        // presents; the frozen tabs read their bundles). The band-0 /
+        // empty shapes are no-ops (the injection-seam posture extends).
+        let labels = self.tab_labels();
+        chrome::paint_tab_strip(
+            &mut self.framebuffer,
+            self.band_height,
+            self.canvas.0,
+            &labels,
+            self.active_tab,
         );
         // The suggestion panel (leg 151, D159 — features.md C4's second
         // half): the open panel rides below the band while the omnibox is
@@ -1314,8 +1336,59 @@ impl WindowApp {
                 self.canvas.0,
                 &self.omnibox_suggestions,
                 self.omnibox_selected,
+                self.tabs.len(),
             );
         }
+    }
+
+    /// The strip's labels (leg 154, D162): one per tab, left-to-right.
+    /// The active tab rides the **live** ladder (the presented document's
+    /// title → the base URL → the listing marker → "New Tab" — the
+    /// bundle stays empty while the tab presents); the frozen tabs ride
+    /// their bundles' [`Tab::label`].
+    fn tab_labels(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                if index == self.active_tab {
+                    self.live_tab_label()
+                } else {
+                    tab.label()
+                }
+            })
+            .collect()
+    }
+
+    /// The active tab's live label (leg 154, D162): the presented
+    /// document's parse-time title → the base URL → the internal
+    /// listing's name → "New Tab" (the default posture). The title
+    /// rides the parse-time shape (the D137 visit-title sibling — a
+    /// script-mutated title never rides).
+    fn live_tab_label(&self) -> String {
+        if let Some(title) = self
+            .page
+            .as_ref()
+            .and_then(|page| document_title(page.document()))
+        {
+            return title;
+        }
+        if let Some(url) = self.base_url.as_ref() {
+            return url.to_string();
+        }
+        if self.history_page {
+            return "History".to_owned();
+        }
+        if self.bookmarks_page {
+            return "Bookmarks".to_owned();
+        }
+        if self.downloads_page {
+            return "Downloads".to_owned();
+        }
+        if self.settings_page {
+            return "Settings".to_owned();
+        }
+        "New Tab".to_owned()
     }
 
     /// chrome band and re-presents it (upload + frame): the shared
@@ -2818,20 +2891,29 @@ impl WindowApp {
         let Some(cursor) = self.cursor else {
             return;
         };
-        // D157/D158: the band's consumers — the nav controls + the
-        // omnibox. A click inside the band resolves onto a nav button
-        // (back/forward — the session cursor moves + the landed entry
-        // re-presents) or the omnibox (the address-bar input takes the
-        // keyboard); a band click outside the controls stays inert chrome
-        // (the D156 posture extends) — and drops the omnibox focus (the
-        // browser shape). The degenerate surface (the band-eaten resize —
-        // the D48 class) keeps the band inert too (window_to_document's
-        // guard rides the fall-through).
+        // D157/D158/D162: the band's consumers — the nav controls + the
+        // omnibox + the tab strip. A click inside the band resolves onto
+        // a nav button (back/forward — the session cursor moves + the
+        // landed entry re-presents), the omnibox (the address-bar input
+        // takes the keyboard), or the tab strip (a tab body switches /
+        // the close zone closes / the new-tab button opens); a band click
+        // outside the controls stays inert chrome (the D156 posture
+        // extends) — and drops the omnibox focus (the browser shape). The
+        // degenerate surface (the band-eaten resize — the D48 class)
+        // keeps the band inert too (window_to_document's guard rides the
+        // fall-through).
         if self.band_height > 0
             && cursor.y < self.band_height as f64
             && chrome::page_region_height(self.surface.1, self.band_height).is_some()
         {
-            match chrome::band_target_at(cursor.x, cursor.y, self.band_height, self.surface.0) {
+            let tab_count = self.tabs.len();
+            match chrome::band_target_at(
+                cursor.x,
+                cursor.y,
+                self.band_height,
+                self.surface.0,
+                tab_count,
+            ) {
                 Some(chrome::ChromeTarget::Back) => {
                     self.unfocus_omnibox();
                     self.navigate_session(-1);
@@ -2841,6 +2923,23 @@ impl WindowApp {
                     self.navigate_session(1);
                 }
                 Some(chrome::ChromeTarget::Omnibox) => self.focus_omnibox(),
+                // The tab strip (leg 154, D162): a tab body switches onto
+                // the tab's frozen state; the close zone closes the tab;
+                // the new-tab button opens a fresh one. Every strip action
+                // drops the omnibox focus first (the browser shape — the
+                // address bar never rides a tab action).
+                Some(chrome::ChromeTarget::Tab(index)) => {
+                    self.unfocus_omnibox();
+                    self.switch_tab(index);
+                }
+                Some(chrome::ChromeTarget::CloseTab(index)) => {
+                    self.unfocus_omnibox();
+                    self.close_tab(index);
+                }
+                Some(chrome::ChromeTarget::NewTab) => {
+                    self.unfocus_omnibox();
+                    self.new_tab();
+                }
                 // The band's gap/margins: inert chrome — the click
                 // unfocuses the omnibox (the browser shape: a click
                 // outside the box drops the input focus).
@@ -2861,6 +2960,7 @@ impl WindowApp {
                 self.band_height,
                 self.surface.0,
                 self.omnibox_suggestions.len(),
+                self.tabs.len(),
             )
             && let Some(url) = self.omnibox_suggestions.get(index).cloned()
         {
@@ -3397,14 +3497,16 @@ impl WindowApp {
         if !self.commit_navigated_result(result) {
             return;
         }
-        // D157: the fresh navigation pushes the session stack — the
-        // forward entries the browser shape discards are truncated first
-        // (the D94 precedent). The commit above set `base_url` to the
+        // D157/D162: the fresh navigation pushes the active tab's session
+        // stack — the forward entries the browser shape discards are
+        // truncated first (the D94 precedent; the stack rides the tab —
+        // the D162 per-tab shape). The commit above set `base_url` to the
         // final URL (a successful commit always carries one).
         if let Some(url) = self.base_url.clone() {
-            self.session_stack.truncate(self.session_index + 1);
-            self.session_stack.push(url);
-            self.session_index = self.session_stack.len() - 1;
+            let tab = &mut self.tabs[self.active_tab];
+            tab.session_stack.truncate(tab.session_index + 1);
+            tab.session_stack.push(url);
+            tab.session_index = tab.session_stack.len() - 1;
         }
         // D137: the recording site — the presented navigation is a
         // history visit (the D136 store's first consumer). The title
@@ -3438,18 +3540,24 @@ impl WindowApp {
     /// the defensive gate (unreachable while the stack is non-empty —
     /// the stack only grows through navigations, which need the surface).
     fn navigate_session(&mut self, delta: i32) {
-        if self.session_stack.is_empty() {
+        // The stack + the cursor ride the active tab (the D162 per-tab
+        // shape — features.md C3's back/forward half).
+        let (stack_len, cursor) = {
+            let tab = &self.tabs[self.active_tab];
+            (tab.session_stack.len(), tab.session_index)
+        };
+        if stack_len == 0 {
             return;
         }
-        let target = self.session_index as i64 + delta as i64;
-        if target < 0 || target as usize >= self.session_stack.len() {
+        let target = cursor as i64 + delta as i64;
+        if target < 0 || target as usize >= stack_len {
             // Out of range: the disabled button's shape (the D94 no-op
             // posture — the browser shape).
             return;
         }
         let target = target as usize;
-        let url = self.session_stack[target].clone();
-        self.session_index = target;
+        let url = self.tabs[self.active_tab].session_stack[target].clone();
+        self.tabs[self.active_tab].session_index = target;
         if self.navigation.is_none() {
             // Defensive gate (unreachable while the stack is non-empty):
             // the cursor moved, the page keeps presenting (the D26
@@ -3482,6 +3590,299 @@ impl WindowApp {
         self.persist_cookies();
     }
 
+    // --- The tab actions (leg 154, D162 — features.md C1's core) -------------
+    //
+    // The freeze/thaw shape: switching freezes the active tab's live
+    // document state into its bundle (the `mem::take` move — the realm
+    // survives the switch, the page-load scripts never re-run) and thaws
+    // the target tab's bundle back into the window. The session stack
+    // never leaves the tab (the pushes/moves ride `tabs[active]`
+    // directly). The actions gate report-and-survive (the D26 posture):
+    // an out-of-range index is a no-op, a failed default-page build keeps
+    // the strip put, and the strip never empties.
+
+    /// Drains the outgoing realm's queued storage/cookie writes under
+    /// their origin (the D79/D84 posture — the commit's sibling): a
+    /// handler write since the last tick never dies with the realm.
+    fn drain_outgoing_realm(&mut self) {
+        let mut outgoing = self.script.take();
+        if let Some(script) = outgoing.as_mut() {
+            drain_storage_writes(
+                script,
+                &mut self.storage,
+                self.storage_origin.as_deref(),
+                &mut self.session_storage,
+            );
+            drain_cookie_writes(
+                script,
+                self.navigation.as_mut(),
+                self.cookie_host.as_deref(),
+                self.base_url.as_ref(),
+                wall_now_ms(),
+            );
+        }
+        self.script = outgoing;
+    }
+
+    /// Freezes the active tab's live document state into its bundle
+    /// (leg 154, D162): the page, the realm, the bindings, the listing
+    /// markers, the presented query, the scroll offset, and the label
+    /// source ride the tab; the session stack/index never leave it.
+    fn capture_active_tab(&mut self) {
+        let page = self.page.take();
+        let script = self.script.take();
+        let script_epoch = if script.is_some() {
+            Some(self.script_epoch)
+        } else {
+            None
+        };
+        let realm_signature = self.realm_signature.take();
+        let base_url = self.base_url.take();
+        let csp = self.csp.take();
+        let csp_report_only = self.csp_report_only.take();
+        let storage_origin = self.storage_origin.take();
+        let cookie_host = self.cookie_host.take();
+        let scroll_offset = self.scroll.offset();
+        let history_page = self.history_page;
+        let bookmarks_page = self.bookmarks_page;
+        let downloads_page = self.downloads_page;
+        let settings_page = self.settings_page;
+        let presented_query = self.presented_query.take();
+        // The label source: the parse-time title of the frozen page (the
+        // D137 visit-title shape).
+        let title = page
+            .as_ref()
+            .and_then(|page| document_title(page.document()));
+        let tab = &mut self.tabs[self.active_tab];
+        tab.page = page;
+        tab.script = script;
+        tab.script_epoch = script_epoch;
+        tab.realm_signature = realm_signature;
+        tab.base_url = base_url;
+        tab.csp = csp;
+        tab.csp_report_only = csp_report_only;
+        tab.storage_origin = storage_origin;
+        tab.cookie_host = cookie_host;
+        tab.scroll_offset = scroll_offset;
+        tab.history_page = history_page;
+        tab.bookmarks_page = bookmarks_page;
+        tab.downloads_page = downloads_page;
+        tab.settings_page = settings_page;
+        tab.presented_query = presented_query;
+        tab.title = title;
+    }
+
+    /// Thaws the active tab's bundle back into the window (leg 154,
+    /// D162): the frozen state rides back (the realm survives — the
+    /// page-load scripts never re-run), the scroll restores at the
+    /// frozen offset (clamped against the current canvas — the D37
+    /// clamp rides), the focus/form states reset (the per-tab focus
+    /// survival rides a recorded refinement), and the omnibox drops the
+    /// focus (the browser shape — the address bar shows the new tab's
+    /// URL at rest).
+    fn load_active(&mut self) {
+        self.drop_omnibox_focus();
+        // The realm restarts per tab switch (the D100 posture extends —
+        // the live WebSocket sessions die with the presented page; the
+        // per-tab survival rides a recorded refinement).
+        self.ws_sessions.clear();
+        let index = self.active_tab;
+        let page;
+        let script;
+        let script_epoch;
+        let realm_signature;
+        let base_url;
+        let csp;
+        let csp_report_only;
+        let storage_origin;
+        let cookie_host;
+        let scroll_offset;
+        let history_page;
+        let bookmarks_page;
+        let downloads_page;
+        let settings_page;
+        let presented_query;
+        {
+            let tab = &mut self.tabs[index];
+            page = tab.page.take();
+            script = tab.script.take();
+            script_epoch = tab.script_epoch.take();
+            realm_signature = tab.realm_signature.take();
+            base_url = tab.base_url.take();
+            csp = tab.csp.take();
+            csp_report_only = tab.csp_report_only.take();
+            storage_origin = tab.storage_origin.take();
+            cookie_host = tab.cookie_host.take();
+            scroll_offset = tab.scroll_offset;
+            history_page = tab.history_page;
+            bookmarks_page = tab.bookmarks_page;
+            downloads_page = tab.downloads_page;
+            settings_page = tab.settings_page;
+            presented_query = tab.presented_query.take();
+            // The session stack/index + the title stay in the tab.
+        }
+        self.page = page;
+        self.script = script;
+        self.script_epoch = script_epoch.unwrap_or_else(Instant::now);
+        self.realm_signature = realm_signature;
+        self.base_url = base_url;
+        self.csp = csp;
+        self.csp_report_only = csp_report_only;
+        self.storage_origin = storage_origin;
+        self.cookie_host = cookie_host;
+        self.history_page = history_page;
+        self.bookmarks_page = bookmarks_page;
+        self.downloads_page = downloads_page;
+        self.settings_page = settings_page;
+        self.presented_query = presented_query;
+        // The scroll restores at the frozen offset (the page-less
+        // posture rides zero content height — the D24 shape).
+        let (_, height) = self.canvas;
+        let content_height = self
+            .page
+            .as_ref()
+            .map(|page| page.content_height())
+            .unwrap_or(0.0);
+        let mut scroll = ScrollState::new(content_height, height as f32);
+        scroll.scroll_to(scroll_offset);
+        self.scroll = scroll;
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        self.present();
+    }
+
+    /// Switches the window onto `index` (leg 154, D162 — features.md
+    /// C1's switch): the tab body's action. An out-of-range index or the
+    /// active tab itself is a silent no-op (the D94 out-of-range
+    /// posture). The outgoing realm drains before the freeze (the
+    /// D79/D84 posture).
+    fn switch_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.drain_outgoing_realm();
+        self.capture_active_tab();
+        self.active_tab = index;
+        self.load_active();
+    }
+
+    /// Builds a fresh tab's default page at the current canvas (leg 154,
+    /// D162): the embedded start page (the D50 shape) + its script
+    /// surface (the D60 posture — the windowed entry always builds one).
+    /// `None` on a build failure (the caller keeps the strip put — the
+    /// D26 posture: the report rides, the window survives).
+    fn build_default_tab(&mut self) -> Option<Tab> {
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, _) = self.canvas;
+        let page = match content::build(default_page::HTML, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: a new tab's default page failed to build ({err}); \
+                     the tab stays put"
+                );
+                return None;
+            }
+        };
+        let (script, bound_origin, cookie_host, realm_signature) = match build_script_surface(
+            page.document(),
+            "the default page",
+            None,
+            self.navigation.as_mut(),
+            &mut self.storage,
+            &mut self.session_storage,
+        ) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: a new tab's default page failed to build its script \
+                     surface ({err}); the tab stays put"
+                );
+                return None;
+            }
+        };
+        Some(Tab {
+            page: Some(page),
+            script: Some(script),
+            script_epoch: Some(Instant::now()),
+            realm_signature: Some(realm_signature),
+            storage_origin: bound_origin,
+            cookie_host,
+            ..Tab::empty()
+        })
+    }
+
+    /// Opens a fresh tab (leg 154, D162 — features.md C1's new): the
+    /// new-tab button's action. The default page builds first (the
+    /// failure shape: the tab stays put — the D26 posture); the outgoing
+    /// realm drains before the freeze (the D79/D84 posture); the new tab
+    /// rides the default-page posture (the new-tab page riding the
+    /// configured homepage is a recorded refinement).
+    fn new_tab(&mut self) {
+        let Some(tab) = self.build_default_tab() else {
+            return;
+        };
+        self.drain_outgoing_realm();
+        self.capture_active_tab();
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.load_active();
+    }
+
+    /// Closes `index` (leg 154, D162 — features.md C1's close): the
+    /// close zone's action. The strip never empties — closing the last
+    /// tab opens a fresh one (the browser shape closes the window; the
+    /// window-close shape rides a recorded refinement). An active close
+    /// loads the right neighbour into the closed slot (the browser
+    /// shape); a non-active close keeps the window's presented state
+    /// (the strip re-renders at the next paint). The closed tab's state
+    /// dies with it (restore-closed rides a recorded refinement).
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            eprintln!(
+                "rowser-app: the close of tab {index} is out of range ({} tabs); \
+                 ignored",
+                self.tabs.len()
+            );
+            return;
+        }
+        let was_active = index == self.active_tab;
+        if self.tabs.len() == 1 {
+            // The strip never empties: the fresh tab replaces it (the
+            // build failure keeps the close a no-op — the D26 posture).
+            let Some(tab) = self.build_default_tab() else {
+                return;
+            };
+            self.drain_outgoing_realm();
+            self.tabs[index] = tab;
+            self.active_tab = 0;
+            self.load_active();
+            return;
+        }
+        if was_active {
+            // The outgoing realm drains before the tab dies (the
+            // D79/D84 posture — the handler writes never die with it).
+            self.drain_outgoing_realm();
+        }
+        self.tabs.remove(index);
+        if was_active {
+            // The right neighbour takes the closed slot (the browser
+            // shape — the last tab's closure rides its left neighbour).
+            self.active_tab = index.min(self.tabs.len() - 1);
+            self.load_active();
+        } else {
+            if index < self.active_tab {
+                self.active_tab -= 1;
+            }
+            // The strip's labels changed — the band re-renders (the
+            // presented page keeps presenting).
+            self.repaint();
+        }
+    }
+
     /// Focuses the omnibox (leg 150, D158 — features.md C2's input slice):
     /// the band's address-bar input takes the keyboard. The buffer seeds
     /// at the presented page's URL (the browser shape — the user edits
@@ -3512,13 +3913,20 @@ impl WindowApp {
         if !self.omnibox_focused {
             return;
         }
+        self.drop_omnibox_focus();
+        self.repaint();
+    }
+
+    /// Drops the omnibox focus state without the repaint (leg 154,
+    /// D162 — the tab switch's shape: the load's present rides the
+    /// frame, the intermediate repaint never rides).
+    fn drop_omnibox_focus(&mut self) {
         self.omnibox_focused = false;
         self.omnibox_text.clear();
         // The panel + the selection drop with the focus (leg 151, D159 —
         // the suggestions are the focused input's surface).
         self.omnibox_suggestions.clear();
         self.omnibox_selected = None;
-        self.repaint();
     }
 
     /// Routes one key to the focused omnibox (leg 150, D158): printable
@@ -5714,8 +6122,8 @@ pub(crate) fn run(
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         band_height: chrome::BAND_HEIGHT_PX,
         theme,
-        session_stack: Vec::new(),
-        session_index: 0,
+        tabs: vec![Tab::empty()],
+        active_tab: 0,
         omnibox_focused: false,
         omnibox_text: String::new(),
         omnibox_suggestions: Vec::new(),
@@ -5727,13 +6135,17 @@ pub(crate) fn run(
         settings_page: settings,
         presented_query: None,
     };
-    // D157: the session stack seeds at the entry URL — the URL entry's
-    // document and the restored session's page are the session's first
-    // back/forward stop (the restore rides the URL entry's shape — the
-    // D150 posture); the file/default/listing entries carry no URL and
-    // seed an empty stack (the nav buttons stay disabled).
+    // D157/D162: the entry tab's session stack seeds at the entry URL —
+    // the URL entry's document and the restored session's page are the
+    // session's first back/forward stop (the restore rides the URL
+    // entry's shape — the D150 posture); the file/default/listing
+    // entries carry no URL and seed an empty stack (the nav buttons
+    // stay disabled). The stack rides the tab (the D162 per-tab shape);
+    // the tab's document bundle stays empty until the first switch
+    // (the window carries the entry state live — the capture rides the
+    // switch, not the seed).
     if let Some(url) = app.base_url.clone() {
-        app.session_stack.push(url);
+        app.tabs[0].session_stack.push(url);
     }
     // D137: the URL entry's initial page records its visit — the same
     // recording-site shape the in-window navigation rides (the
@@ -5933,8 +6345,8 @@ pub(crate) fn run_wpt(
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         band_height: 0,
         theme: chrome::Theme::default(),
-        session_stack: Vec::new(),
-        session_index: 0,
+        tabs: vec![Tab::empty()],
+        active_tab: 0,
         omnibox_focused: false,
         omnibox_text: String::new(),
         omnibox_suggestions: Vec::new(),
@@ -6145,8 +6557,8 @@ mod tests {
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
             theme: chrome::Theme::default(),
-            session_stack: Vec::new(),
-            session_index: 0,
+            tabs: vec![Tab::empty()],
+            active_tab: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
@@ -6317,11 +6729,11 @@ mod tests {
     /// Seeds the session stack over the given URLs (the back/forward test
     /// shape — leg 149, D157): the cursor rides `index`.
     fn seed_session_stack(app: &mut WindowApp, urls: &[&str], index: usize) {
-        app.session_stack = urls
+        app.tabs[0].session_stack = urls
             .iter()
             .map(|url| Url::parse(url).expect("the test URLs parse"))
             .collect();
-        app.session_index = index;
+        app.tabs[0].session_index = index;
     }
 
     #[test]
@@ -6337,7 +6749,7 @@ mod tests {
         // session cursor moves to entry 0 → the landed entry re-presents.
         app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
         app.apply_click();
-        assert_eq!(app.session_index, 0, "the cursor moved back");
+        assert_eq!(app.tabs[0].session_index, 0, "the cursor moved back");
         let urls: Vec<String> = {
             let guard = captured.lock().expect("the recorder mutex is not poisoned");
             guard.iter().map(|request| request.0.clone()).collect()
@@ -6364,7 +6776,7 @@ mod tests {
         // moves to entry 1 → the landed entry re-presents.
         app.cursor = Some(PhysicalPosition::new(35.0, 10.0));
         app.apply_click();
-        assert_eq!(app.session_index, 1, "the cursor moved forward");
+        assert_eq!(app.tabs[0].session_index, 1, "the cursor moved forward");
         let urls: Vec<String> = {
             let guard = captured.lock().expect("the recorder mutex is not poisoned");
             guard.iter().map(|request| request.0.clone()).collect()
@@ -6393,7 +6805,7 @@ mod tests {
         // A fresh navigation (the D137 convergence shape) pushes the new
         // URL + truncates the forward entries (the D94 browser shape).
         app.apply_navigated_result(navigation_result_with_headers(&[]));
-        let stack: Vec<String> = app
+        let stack: Vec<String> = app.tabs[0]
             .session_stack
             .iter()
             .map(|url| url.to_string())
@@ -6403,7 +6815,10 @@ mod tests {
             vec!["http://a.test/", "http://b.test/", "http://nav.test/"],
             "the fresh navigation truncates the forward entries + pushes"
         );
-        assert_eq!(app.session_index, 2, "the cursor rides the pushed entry");
+        assert_eq!(
+            app.tabs[0].session_index, 2,
+            "the cursor rides the pushed entry"
+        );
     }
 
     #[test]
@@ -6441,7 +6856,10 @@ mod tests {
         seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 0);
         app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
         app.apply_click();
-        assert_eq!(app.session_index, 0, "the cursor stays at the bottom");
+        assert_eq!(
+            app.tabs[0].session_index, 0,
+            "the cursor stays at the bottom"
+        );
         let urls: Vec<String> = {
             let guard = captured.lock().expect("the recorder mutex is not poisoned");
             guard.iter().map(|request| request.0.clone()).collect()
@@ -6462,13 +6880,229 @@ mod tests {
         app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
         app.apply_click();
         assert_eq!(
-            app.session_index, 0,
+            app.tabs[0].session_index, 0,
             "the cursor moved over the failed entry"
         );
-        assert_eq!(app.session_stack.len(), 2, "the stack survives the failure");
+        assert_eq!(
+            app.tabs[0].session_stack.len(),
+            2,
+            "the stack survives the failure"
+        );
         assert!(
             app.base_url.is_none(),
             "the error page carries no URL (the D151 posture)"
+        );
+    }
+
+    // --- The tab actions (leg 154, D162 — features.md C1's core) -------------
+
+    #[test]
+    fn should_open_a_new_tab_and_freeze_the_active_tab() {
+        let url = Url::parse("http://a.test/").expect("a valid URL");
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, Some(url));
+        app.new_tab();
+        assert_eq!(app.tabs.len(), 2, "the strip grew");
+        assert_eq!(app.active_tab, 1, "the new tab rides the active slot");
+        // The old tab's state froze into its bundle.
+        assert!(app.tabs[0].page.is_some(), "the old tab's page froze");
+        assert_eq!(
+            app.tabs[0].base_url.as_ref().map(Url::to_string),
+            Some("http://a.test/".to_owned()),
+            "the old tab's URL froze"
+        );
+        // The new tab presents the default page (no URL — the D50 shape).
+        assert!(
+            app.base_url.is_none(),
+            "the new tab presents the default page"
+        );
+        assert!(app.page.is_some(), "the new tab's page presents");
+        // The active tab's bundle stays empty (its state rides the window).
+        assert!(
+            app.tabs[1].page.is_none(),
+            "the active tab's bundle stays empty"
+        );
+    }
+
+    #[test]
+    fn should_switch_back_to_the_frozen_tab_state() {
+        let url = Url::parse("http://a.test/").expect("a valid URL");
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, Some(url));
+        app.new_tab();
+        app.switch_tab(0);
+        assert_eq!(app.active_tab, 0, "the switch landed");
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string),
+            Some("http://a.test/".to_owned()),
+            "the frozen URL thawed"
+        );
+        assert!(
+            app.script.is_some(),
+            "the realm survived the switch (the page-load scripts never re-run)"
+        );
+        assert!(
+            app.tabs[1].page.is_some(),
+            "the new tab's state froze into its bundle on the switch away"
+        );
+        assert!(
+            app.tabs[1].base_url.is_none(),
+            "the frozen new tab carries the default page (no URL)"
+        );
+        // A switch onto the active tab is a no-op (the D94 posture).
+        app.switch_tab(0);
+        assert_eq!(app.active_tab, 0, "the active tab is a no-op");
+        // An out-of-range index is a no-op.
+        app.switch_tab(5);
+        assert_eq!(app.active_tab, 0, "the out-of-range switch is a no-op");
+    }
+
+    #[test]
+    fn should_close_an_inactive_tab_without_re_presenting() {
+        let url = Url::parse("http://a.test/").expect("a valid URL");
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, Some(url));
+        app.new_tab(); // tab 1 = default, active 1
+        app.switch_tab(0); // back to a.test, active 0
+        app.new_tab(); // tab 2 = default, active 2
+        // Close the inactive tab 0 (a.test): the window keeps presenting
+        // the active tab's state; the active index shifts down.
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 2, "the strip shrank");
+        assert_eq!(app.active_tab, 1, "the active index shifted down");
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string),
+            None,
+            "the presented default page survives the inactive close"
+        );
+    }
+
+    #[test]
+    fn should_close_the_active_tab_onto_its_right_neighbour() {
+        let url = Url::parse("http://a.test/").expect("a valid URL");
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, Some(url));
+        app.new_tab(); // tab 1 = default, active 1
+        // Close the active tab 1: the last tab's closure rides its left
+        // neighbour (the browser shape).
+        app.close_tab(1);
+        assert_eq!(app.tabs.len(), 1, "the strip shrank");
+        assert_eq!(app.active_tab, 0, "the closure rode the left neighbour");
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string),
+            Some("http://a.test/".to_owned()),
+            "the neighbour's state thawed"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_strip_non_empty_when_closing_the_last_tab() {
+        let mut app = app_over("<b>START</b>");
+        // Close the only tab: the strip never empties — a fresh default
+        // tab replaces it.
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 1, "the strip never empties");
+        assert_eq!(app.active_tab, 0, "the fresh tab rides the active slot");
+        assert!(
+            app.base_url.is_none(),
+            "the fresh tab presents the default page"
+        );
+        assert!(app.page.is_some(), "the fresh tab's page presents");
+    }
+
+    #[test]
+    fn should_gate_the_out_of_range_close_report_and_survive() {
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, None);
+        // An out-of-range close reports + survives (the D26 posture).
+        app.close_tab(5);
+        assert_eq!(app.tabs.len(), 1, "the out-of-range close changed nothing");
+        assert_eq!(app.active_tab, 0, "the active tab survived");
+    }
+
+    #[test]
+    fn should_ride_the_session_stack_per_tab() {
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/", "<b>NAV</b>")]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        // Tab 0 navigates: its session stack grows (the D157 shape).
+        app.apply_navigated_result(navigation_result_with_headers(&[]));
+        assert_eq!(app.tabs[0].session_stack.len(), 1, "tab 0's stack grew");
+        app.new_tab();
+        assert!(
+            app.tabs[1].session_stack.is_empty(),
+            "the new tab's stack starts empty"
+        );
+        app.switch_tab(0);
+        assert_eq!(
+            app.tabs[0].session_stack.len(),
+            1,
+            "tab 0's stack survived the switch"
+        );
+        assert!(
+            app.tabs[1].session_stack.is_empty(),
+            "the new tab's stack stays empty"
+        );
+    }
+
+    #[test]
+    fn should_label_the_strip_with_the_live_and_frozen_ladders() {
+        let url = Url::parse("http://a.test/").expect("a valid URL");
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, Some(url));
+        app.new_tab(); // tab 0 frozen (a.test), tab 1 active (default)
+        let labels = app.tab_labels();
+        assert_eq!(
+            labels[0], "http://a.test/",
+            "the frozen tab rides its URL (the titleless START page)"
+        );
+        assert_eq!(
+            labels[1], "rowser start",
+            "the active tab rides the live ladder (the default page's title)"
+        );
+        app.switch_tab(0);
+        let labels = app.tab_labels();
+        assert_eq!(
+            labels[0], "http://a.test/",
+            "the thawed tab rides the live URL"
+        );
+        assert_eq!(
+            labels[1], "rowser start",
+            "the frozen tab rides its bundle's title"
+        );
+    }
+
+    #[test]
+    fn should_drop_the_omnibox_focus_on_a_tab_switch() {
+        let mut app = app_navigating("<b>START</b>", NavMock::new(&[]).0, None);
+        app.new_tab();
+        app.focus_omnibox();
+        assert!(app.omnibox_focused, "the omnibox took the keyboard");
+        app.switch_tab(0);
+        assert!(
+            !app.omnibox_focused,
+            "the switch drops the input focus (the browser shape)"
+        );
+    }
+
+    #[test]
+    fn should_route_the_band_clicks_onto_the_tab_actions() {
+        // The click-driven shape: the band's tab-strip targets route onto
+        // the actions (the new-tab button opens, a tab body switches, the
+        // close zone closes — the D157/D158 consumer pattern extends).
+        let mut app = app_over("<b>START</b>");
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.surface = (640, 360);
+        // The new-tab button's click (the button rides [616, 636)).
+        app.cursor = Some(PhysicalPosition::new(620.0, 14.0));
+        app.apply_click();
+        assert_eq!(app.tabs.len(), 2, "the new-tab button opened a tab");
+        assert_eq!(app.active_tab, 1, "the new tab is active");
+        // Tab 0's body click switches back (the tab rides [292, 452)).
+        app.cursor = Some(PhysicalPosition::new(300.0, 14.0));
+        app.apply_click();
+        assert_eq!(app.active_tab, 0, "the tab body switched");
+        assert!(app.tabs[1].page.is_some(), "the new tab's state froze");
+        // Tab 1's close-zone click closes it (the zone rides [598, 614)).
+        app.cursor = Some(PhysicalPosition::new(600.0, 14.0));
+        app.apply_click();
+        assert_eq!(app.tabs.len(), 1, "the close zone closed the tab");
+        assert_eq!(
+            app.active_tab, 0,
+            "the active tab survived the inactive close"
         );
     }
 
@@ -11652,8 +12286,8 @@ mod tests {
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
             theme: chrome::Theme::default(),
-            session_stack: Vec::new(),
-            session_index: 0,
+            tabs: vec![Tab::empty()],
+            active_tab: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
@@ -12035,8 +12669,8 @@ mod tests {
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
             theme: chrome::Theme::default(),
-            session_stack: Vec::new(),
-            session_index: 0,
+            tabs: vec![Tab::empty()],
+            active_tab: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
@@ -12817,8 +13451,8 @@ mod tests {
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
             theme: chrome::Theme::default(),
-            session_stack: Vec::new(),
-            session_index: 0,
+            tabs: vec![Tab::empty()],
+            active_tab: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
@@ -13701,8 +14335,12 @@ mod tests {
         assert_eq!(requests[0].0, "http://target.test/");
         // The session stack pushed the final URL (the D157 shape — the
         // empty stack starts, the navigation pushes its entry).
-        assert_eq!(app.session_stack.len(), 1, "the stack carries one entry");
-        assert_eq!(app.session_index, 0, "the cursor rides the entry");
+        assert_eq!(
+            app.tabs[0].session_stack.len(),
+            1,
+            "the stack carries one entry"
+        );
+        assert_eq!(app.tabs[0].session_index, 0, "the cursor rides the entry");
         // The visit records (the D137 site).
         let visits = app
             .storage
@@ -14312,8 +14950,8 @@ mod tests {
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
             theme: chrome::Theme::default(),
-            session_stack: Vec::new(),
-            session_index: 0,
+            tabs: vec![Tab::empty()],
+            active_tab: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
             omnibox_suggestions: Vec::new(),
