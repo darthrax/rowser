@@ -277,6 +277,15 @@ struct WindowApp {
     /// resets it (the listing never outlives the page that built from
     /// it).
     downloads_page: bool,
+    /// The query the currently presented internal listing was rendered
+    /// for (leg 138, D145): the search rides it, and the delete/clear
+    /// re-renders preserve it (the user keeps the search context across
+    /// row deletions and clears). Every navigation resets it (the
+    /// listing's search context never outlives the page — the same
+    /// posture as the listing markers above). `None` while no query
+    /// rides the presented listing (the initial presentation and every
+    /// document-source page).
+    presented_query: Option<String>,
     /// The presented document's enforced Content Security Policy (leg 74,
     /// D82): delivered from the document's response headers, reset on
     /// every navigation (a policy never outlives the document that
@@ -1589,7 +1598,9 @@ impl WindowApp {
 
     /// Handles one form submission on the internal history listing page
     /// (D138): the search action re-renders the listing for the submitted
-    /// query; the clear action clears the store and re-renders. The
+    /// query; the clear action clears the store and re-renders. Both
+    /// re-renders preserve the presented query (D145 — the search
+    /// context survives the re-render; every navigation resets it). The
     /// action token decides (the generated document's two forms carry
     /// distinct tokens — the `rowser_ui::history` constants are the single
     /// source); an unknown or missing token reports and the page survives
@@ -1612,6 +1623,10 @@ impl WindowApp {
                             .find(|(name, _)| name == SEARCH_QUERY_FIELD)
                             .map(|(_, value)| value)
                     });
+                // D145: the search rides the presented query — the
+                // delete/clear re-renders preserve it (the navigation
+                // resets it).
+                self.presented_query = query.clone();
                 self.present_history_listing(query.as_deref());
             }
             Some(CLEAR_FORM_ACTION) => {
@@ -1631,7 +1646,10 @@ impl WindowApp {
                         );
                     }
                 }
-                self.present_history_listing(None);
+                // D145: the clear re-render preserves the presented
+                // query (the search context survives the clear).
+                let presented = self.presented_query.clone();
+                self.present_history_listing(presented.as_deref());
             }
             Some(other) => eprintln!(
                 "rowser-app: the history page's form carried an unknown action ({other}); \
@@ -1709,11 +1727,14 @@ impl WindowApp {
     /// ULID id — the hidden input does not submit, the D71 v0 limit, so
     /// the id rides the action itself) removes the row by id and
     /// re-renders (the D138 clear-form sibling shape — fail-open on the
-    /// store call). The action token decides (the generated document's
-    /// forms carry the `rowser_ui::bookmarks` constants — the single
-    /// source); an unknown or missing token reports and the page survives
-    /// (the D26 posture — the D138 sibling shape). The listing carries no
-    /// clear form (the D139 store has no bookmark clear-all surface).
+    /// store call). Both re-renders preserve the presented query
+    /// (D145 — the search context survives the re-render; every
+    /// navigation resets it). The action token decides (the generated
+    /// document's forms carry the `rowser_ui::bookmarks` constants — the
+    /// single source); an unknown or missing token reports and the page
+    /// survives (the D26 posture — the D138 sibling shape). The listing
+    /// carries no clear form (the D139 store has no bookmark clear-all
+    /// surface).
     /// The query value rides the laid-out form data (the seed value or
     /// the live edit — the D71 collection shape).
     fn submit_bookmarks_form(&mut self, facts: &rowser_layout::FormFacts) {
@@ -1731,6 +1752,10 @@ impl WindowApp {
                             .find(|(name, _)| name == BOOKMARK_SEARCH_QUERY_FIELD)
                             .map(|(_, value)| value)
                     });
+                // D145: the search rides the presented query — the
+                // delete re-render preserves it (the navigation resets
+                // it).
+                self.presented_query = query.clone();
                 self.present_bookmarks_listing(query.as_deref());
             }
             Some(action) => {
@@ -1760,7 +1785,11 @@ impl WindowApp {
                                 );
                             }
                         }
-                        self.present_bookmarks_listing(None);
+                        // D145: the delete re-render preserves the
+                        // presented query (the search context survives
+                        // the row deletion).
+                        let presented = self.presented_query.clone();
+                        self.present_bookmarks_listing(presented.as_deref());
                     }
                 } else {
                     eprintln!(
@@ -1837,12 +1866,14 @@ impl WindowApp {
     /// ULID id — the hidden input does not submit, the D71 v0 limit, so
     /// the id rides the action itself) removes the row by id and
     /// re-renders (the D138 clear-form sibling shape — fail-open on the
-    /// store call). The action token decides (the generated document's
-    /// forms carry the `rowser_ui::downloads` constants — the single
-    /// source); an unknown or missing token reports and the page survives
-    /// (the D26 posture — the D138/D140 sibling shape). The listing
-    /// carries no clear form (the D142 store has no download clear-all
-    /// surface). The query value rides the laid-out form data (the seed
+    /// store call). Both re-renders preserve the presented query
+    /// (D145 — the search context survives the re-render; every
+    /// navigation resets it). The action token decides (the generated
+    /// document's forms carry the `rowser_ui::downloads` constants — the
+    /// single source); an unknown or missing token reports and the page
+    /// survives (the D26 posture — the D138/D140 sibling shape). The
+    /// listing carries no clear form (the D142 store has no download
+    /// clear-all surface). The query value rides the laid-out form data (the seed
     /// value or the live edit — the D71 collection shape).
     fn submit_downloads_form(&mut self, facts: &rowser_layout::FormFacts) {
         match facts.action.as_deref() {
@@ -1859,6 +1890,10 @@ impl WindowApp {
                             .find(|(name, _)| name == DOWNLOAD_SEARCH_QUERY_FIELD)
                             .map(|(_, value)| value)
                     });
+                // D145: the search rides the presented query — the
+                // delete re-render preserves it (the navigation resets
+                // it).
+                self.presented_query = query.clone();
                 self.present_downloads_listing(query.as_deref());
             }
             Some(action) => {
@@ -1888,7 +1923,11 @@ impl WindowApp {
                                 );
                             }
                         }
-                        self.present_downloads_listing(None);
+                        // D145: the delete re-render preserves the
+                        // presented query (the search context survives
+                        // the row deletion).
+                        let presented = self.presented_query.clone();
+                        self.present_downloads_listing(presented.as_deref());
                     }
                 } else {
                     eprintln!(
@@ -2561,6 +2600,10 @@ impl WindowApp {
         // (the same posture — the listing never outlives the page that
         // built from it).
         self.downloads_page = false;
+        // D145: the navigation resets the presented query — the
+        // listing's search context never outlives the page (the same
+        // posture as the listing markers above).
+        self.presented_query = None;
         self.csp = csp;
         self.csp_report_only = csp_report_only;
         self.page = Some(page);
@@ -3884,6 +3927,7 @@ pub(crate) fn run(
         history_page: history,
         bookmarks_page: bookmarks,
         downloads_page: downloads,
+        presented_query: None,
     };
     // D137: the URL entry's initial page records its visit — the same
     // recording-site shape the in-window navigation rides (the
@@ -4080,6 +4124,8 @@ pub(crate) fn run_wpt(
         bookmarks_page: false,
         // D144: likewise for the internal download shelf.
         downloads_page: false,
+        // D145: the WPT page never carries a presented query.
+        presented_query: None,
     };
     // 5. The bounded tick loop: probe → budget → tick → sleep until the
     //    next wake (capped by the remaining budget). The verdict probe
@@ -4278,6 +4324,8 @@ mod tests {
             bookmarks_page: false,
             // D144: likewise for the internal download shelf.
             downloads_page: false,
+            // D145: the fixture pages never carry a presented query.
+            presented_query: None,
         }
     }
 
@@ -9101,6 +9149,7 @@ mod tests {
             history_page: true,
             bookmarks_page: false,
             downloads_page: false,
+            presented_query: None,
             csp: None,
             csp_report_only: None,
             storage,
@@ -9259,6 +9308,110 @@ mod tests {
     }
 
     #[test]
+    fn should_preserve_the_query_across_the_history_clear() {
+        // The query preservation (D145): the clear re-render carries the
+        // presented query — the search context survives the clear (the
+        // D138 clear re-render's refinement: the presented query rides
+        // the re-render instead of dropping to the plain listing).
+        let store = memory_store();
+        seed_visit(&store, "https://example.test/a", "example.test", None, 0);
+        seed_visit(&store, "https://other.test/b", "other.test", None, 1000);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = history_app(store, Some(Navigation::new(mock)));
+        // The typed search (the D138 geometry) — the query bakes into
+        // the re-rendered input.
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let baked = app
+            .page
+            .as_ref()
+            .and_then(|page| find_element(page.document(), "input"))
+            .and_then(|input| input.attribute("value"))
+            .map(str::to_owned);
+        assert_eq!(
+            baked.as_deref(),
+            Some("test"),
+            "the query bakes into the search re-render"
+        );
+        // The clear action (the hand-built facts — the action token
+        // decides, the D138 shape).
+        app.submit_history_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(CLEAR_FORM_ACTION.to_owned()),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the listing must land");
+        assert!(visits.is_empty(), "the store cleared");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("NO VISITS RECORDED"),
+            "the empty state re-renders: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("test"),
+            "the query survives the clear re-render"
+        );
+    }
+
+    #[test]
+    fn should_reset_the_presented_query_on_a_navigation() {
+        // The navigation reset (D145): the presented query never
+        // outlives the page the listing built from — the navigation
+        // replaces the internal listing (the D138 marker-reset posture
+        // extends to the query). The row anchor rides the search
+        // re-render (the identical band structure — the D39 geometry).
+        let store = memory_store();
+        seed_visit(&store, "https://example.test/a", "example.test", None, 0);
+        seed_visit(&store, "https://other.test/b", "other.test", None, 1000);
+        let (mock, captured) = NavMock::new(&[("https://other.test/b", "<b>ABC</b>")]);
+        let mut app = history_app(store, Some(Navigation::new(mock)));
+        // The typed search — the query rides the presented state.
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert_eq!(
+            app.presented_query.as_deref(),
+            Some("test"),
+            "the search rides the presented query"
+        );
+        // The first row (newest-first: b) navigates.
+        app.cursor = Some(PhysicalPosition::new(PROBE_LINK_X, PROBE_LINK_Y));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the row anchor navigated");
+        assert_eq!(requests[0].0, "https://other.test/b");
+        assert!(
+            !app.history_page,
+            "the navigation resets the listing marker"
+        );
+        assert_eq!(
+            app.presented_query, None,
+            "the navigation resets the presented query"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(
+            document_text(page.document()),
+            "ABC",
+            "the fetched page presents"
+        );
+    }
+
+    #[test]
     fn should_navigate_to_a_history_row_link() {
         // The row anchor's click (D138 over the D68 wiring): the link
         // navigates through the navigation surface, the windowed state
@@ -9369,6 +9522,7 @@ mod tests {
             history_page: false,
             bookmarks_page: true,
             downloads_page: false,
+            presented_query: None,
             csp: None,
             csp_report_only: None,
             storage,
@@ -9677,6 +9831,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn should_preserve_the_query_across_a_bookmark_delete() {
+        // The query preservation (D145 — the D141 delete re-render's
+        // refinement): the delete re-render carries the presented query
+        // — the user keeps the search context across row deletions (the
+        // survivor re-filters under the preserved query).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        seed_bookmark(&store, "https://other.test/b", None, 1000);
+        let seeded = store.bookmarks(10).expect("the seed must land").clone();
+        assert_eq!(seeded.len(), 2, "both bookmarks seed");
+        // The newest-first order (D139): the first row is `b`.
+        let drop_id = seeded[0].id.clone();
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        // The typed search — both rows match "test".
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        // The delete action (the hand-built facts — the D141 shape).
+        app.submit_bookmarks_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{BOOKMARK_DELETE_FORM_ACTION}:{drop_id}")),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let remaining = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(remaining.len(), 1, "the removed row is gone");
+        assert_eq!(
+            remaining[0].url, "https://example.test/a",
+            "the survivor rides"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("https://example.test/a"),
+            "the re-rendered listing carries the survivor: {text}"
+        );
+        assert!(
+            !text.contains("https://other.test/b"),
+            "the re-rendered listing drops the removed row: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("test"),
+            "the query survives the delete re-render"
+        );
+    }
+
     // --- Download shelf UI (leg 136, D143 + leg 137, D144) -------------------
     //
     // The display-side consumer of the D142 download store: the windowed
@@ -9739,6 +9952,7 @@ mod tests {
             history_page: false,
             bookmarks_page: false,
             downloads_page: true,
+            presented_query: None,
             csp: None,
             csp_report_only: None,
             storage,
@@ -9928,6 +10142,57 @@ mod tests {
         assert!(
             text.contains("a.bin"),
             "the presented listing survives: {text}"
+        );
+    }
+
+    #[test]
+    fn should_preserve_the_query_across_a_download_delete() {
+        // The query preservation (D145 — the D144 delete re-render's
+        // refinement): the delete re-render carries the presented query
+        // — the user keeps the search context across row deletions (the
+        // survivor re-filters under the preserved query).
+        let store = memory_store();
+        seed_download(&store, "https://example.test/a", "a.bin", 0);
+        seed_download(&store, "https://other.test/b", "b.bin", 1000);
+        let seeded = store.downloads(10).expect("the seed must land").clone();
+        assert_eq!(seeded.len(), 2, "both downloads seed");
+        // The newest-first order (D142): the first row is `b.bin`.
+        let drop_id = seeded[0].id.clone();
+        let mut app = downloads_app(store);
+        // The typed search — both rows match "test".
+        app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
+        app.apply_click();
+        app.apply_key(&Key::Character("test".into()));
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        // The delete action (the hand-built facts — the D144 shape).
+        app.submit_downloads_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{DOWNLOAD_DELETE_FORM_ACTION}:{drop_id}")),
+            method: None,
+        });
+        let remaining = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .downloads(10)
+            .expect("the listing must land");
+        assert_eq!(remaining.len(), 1, "the removed row is gone");
+        assert_eq!(remaining[0].filename, "a.bin", "the survivor rides");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("a.bin"),
+            "the re-rendered listing carries the survivor: {text}"
+        );
+        assert!(
+            !text.contains("b.bin"),
+            "the re-rendered listing drops the removed row: {text}"
+        );
+        let input = find_element(page.document(), "input").expect("the search input rides");
+        assert_eq!(
+            input.attribute("value"),
+            Some("test"),
+            "the query survives the delete re-render"
         );
     }
 
