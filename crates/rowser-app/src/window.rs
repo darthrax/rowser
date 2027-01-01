@@ -146,6 +146,7 @@ use rowser_ui::settings::{SET_FORM_ACTION, SET_VALUE_FIELD, SettingEntry};
 
 use crate::chrome;
 use crate::content::{self, ContentError, Page};
+use crate::crash::contain_tab_work;
 use crate::default_page;
 use crate::form::{FormKey, FormState, ToggleKind};
 use crate::hit::{self, FocusState, RunPath};
@@ -480,6 +481,13 @@ struct WindowApp {
     /// dismisses it (the recorded shape — the D159 panel-intercept
     /// posture extends).
     context_menu: Option<chrome::ContextMenu>,
+    /// The D165 crash-injection seam (the injection-seam shape — the
+    /// test pins drive the crash-containment seam's `Err` arm through
+    /// it; the production never sets it — every construction site rides
+    /// `None`). When set, the tab's work body panics with this message
+    /// at its head; the `take` shape fires the probe once (the recovery
+    /// navigation rides the real path).
+    crash_probe: Option<String>,
     /// The page to present: the real content raster at the current scroll
     /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
     /// semantics).
@@ -3597,10 +3605,17 @@ impl WindowApp {
     /// builds the new document at the current canvas width (the D48
     /// posture), the script surface re-hydrates it, and the interaction
     /// state resets — a new document invalidates every focus/form path,
-    /// and the scroll returns to the top. Returns whether the page
-    /// presented (the early-return failure arms keep the presented page —
+    /// and the scroll returns to the top. Returns whether the navigation
+    /// committed (the early-return failure arms keep the presented page —
     /// the D26 degrade policy — the new document never partially replaces
     /// the old).
+    ///
+    /// D165 (the crash-isolation item's v0 shape): the tab's work rides
+    /// the crash-containment seam — a panicking commit is captured: the
+    /// browser process survives, the tab presents the crashed-tab page
+    /// (features.md C13's "crashed tab with reload"), and the crash arm
+    /// returns false (the navigation never commits — the caller's
+    /// session-stack push + the visit record never ride).
     ///
     /// [`Self::apply_navigated_result`] rides this for a fresh navigation
     /// (the session-stack push + the visit record follow); the session
@@ -3608,6 +3623,33 @@ impl WindowApp {
     /// D150 posture: a session move is a cursor move over the recorded
     /// visits, not a new navigation).
     fn commit_navigated_result(&mut self, result: NavigationResult) -> bool {
+        let crashed_url = result.final_url.clone();
+        match contain_tab_work(|| self.commit_tab_work_body(result)) {
+            Ok(presented) => presented,
+            Err(report) => {
+                eprintln!(
+                    "rowser-app: the tab's work for {crashed_url} panicked ({}); \
+                     the crashed-tab page presents",
+                    report.message()
+                );
+                self.present_crashed_tab_page(&crashed_url);
+                false
+            }
+        }
+    }
+
+    /// The commit's tab-work body (leg 157, D165 — the containment
+    /// seam's work): the original commit body, unchanged — a panic
+    /// inside it is the captured tab crash.
+    fn commit_tab_work_body(&mut self, result: NavigationResult) -> bool {
+        // D165: the crash-injection seam (the injection-seam shape — the
+        // production never sets the probe; the pins drive the
+        // containment's `Err` arm through it). The probe fires before
+        // any mutation (the state stays clean for the crash
+        // presentation's reset shape).
+        if let Some(message) = self.crash_probe.take() {
+            panic!("the injected tab crash: {message}");
+        }
         // D100: the realm restarts per navigation — the live WebSocket
         // sessions die with it (the D94 posture; the recorded refinement:
         // no cross-navigation survival).
@@ -4249,7 +4291,36 @@ impl WindowApp {
     /// posture — the back button stays disabled until the tab
     /// navigates). `None` on a build failure (the caller keeps the strip
     /// put — the D26 posture).
+    ///
+    /// D165 (the crash-isolation item's v0 shape): the build rides the
+    /// crash-containment seam — a panicking build is captured: the
+    /// strip stays put (the D163 posture — the report rides the
+    /// host-side log; the presented page survives).
     fn build_fetched_tab(&mut self, result: NavigationResult) -> Option<Tab> {
+        let crashed_url = result.final_url.clone();
+        match contain_tab_work(|| self.build_fetched_tab_body(result)) {
+            Ok(tab) => tab,
+            Err(report) => {
+                eprintln!(
+                    "rowser-app: the middle-clicked tab's work for {crashed_url} \
+                     panicked ({}); the tab stays put",
+                    report.message()
+                );
+                None
+            }
+        }
+    }
+
+    /// The background build's tab-work body (leg 157, D165 — the
+    /// containment seam's work): the original build body, unchanged — a
+    /// panic inside it is the captured tab crash.
+    fn build_fetched_tab_body(&mut self, result: NavigationResult) -> Option<Tab> {
+        // D165: the crash-injection seam (the injection-seam shape — the
+        // production never sets the probe; the pins drive the
+        // containment's `Err` arm through it).
+        if let Some(message) = self.crash_probe.take() {
+            panic!("the injected tab crash: {message}");
+        }
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
@@ -4640,17 +4711,54 @@ impl WindowApp {
     /// bookkeeping rides it: the tick's navigation drain skips the realm
     /// sync when it did).
     fn present_error_page(&mut self, failed_url: &Url, error: &NavError) -> bool {
-        let html = rowser_ui::errors::error_page_html(&failed_url.to_string(), &error.to_string());
+        self.present_internal_page(
+            &rowser_ui::errors::error_page_html(&failed_url.to_string(), &error.to_string()),
+            "error page",
+            failed_url,
+        )
+    }
+
+    /// Presents the crashed-tab page (leg 157, D165 — features.md C13's
+    /// "crashed tab with reload" + the N15 crash-detection/reload-UI
+    /// shape): the crash-containment seam's active-tab arm — a panicking
+    /// tab's work is captured, and this page presents over the attempted
+    /// URL with the RELOAD anchor (the D151 RETRY shape's sibling — the
+    /// absolute URL, the D68 absolute-only branch; the recovery
+    /// re-navigates through the ordinary link-click wiring).
+    ///
+    /// The crash presentation is not a navigation (the D150/D151
+    /// posture): no visit records, no session-stack push (the caller's
+    /// commit gate rides the false return), no URL binding (the D50
+    /// default-page shape). The panic detail never rides the page (the
+    /// D151 two-report posture — the host-side log carries it; the N15
+    /// "no PII" shape).
+    fn present_crashed_tab_page(&mut self, crashed_url: &Url) -> bool {
+        self.present_internal_page(
+            &rowser_ui::errors::crashed_tab_page_html(&crashed_url.to_string()),
+            "crashed-tab page",
+            crashed_url,
+        )
+    }
+
+    /// The shared internal-page presentation body (leg 157, D165 — the
+    /// D151 error-page body's shared shape): builds `html` at the
+    /// current canvas, restarts the realm (the D94/D100 posture), drains
+    /// the outgoing realm's queued writes (the D79/D84 posture), resets
+    /// every navigation-shape field (the D151 posture — a half-built
+    /// state from a captured crash never survives), and presents. The
+    /// `label` names the page in the host-side reports (the D26
+    /// degrade — a failed build keeps the presented page).
+    fn present_internal_page(&mut self, html: &str, label: &str, failed_url: &Url) -> bool {
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
         };
         let (width, height) = self.canvas;
-        let page = match content::build(&html, width, &text) {
+        let page = match content::build(html, width, &text) {
             Ok(page) => page,
             Err(err) => {
                 eprintln!(
-                    "rowser-app: the error page for {failed_url} failed to build ({err}); \
+                    "rowser-app: the {label} for {failed_url} failed to build ({err}); \
                      keeping the presented page"
                 );
                 return false;
@@ -4677,7 +4785,7 @@ impl WindowApp {
                 wall_now_ms(),
             );
         }
-        // The error page's realm (the D50 default-page shape — no URL
+        // The internal page's realm (the D50 default-page shape — no URL
         // binding: no storage/cookie preload, no history entry beyond
         // the empty-url seed; the page carries no scripts, so the
         // page-load script pass never rides). A realm failure restores
@@ -4687,7 +4795,7 @@ impl WindowApp {
             Ok(script) => script,
             Err(err) => {
                 eprintln!(
-                    "rowser-app: the error page for {failed_url} could not build its script \
+                    "rowser-app: the {label} for {failed_url} could not build its script \
                      surface ({err}); keeping the presented page"
                 );
                 self.script = outgoing;
@@ -4696,7 +4804,7 @@ impl WindowApp {
         };
         if let Err(err) = script.bind_history(None) {
             eprintln!(
-                "rowser-app: the error page for {failed_url} could not bind its history ({err}); \
+                "rowser-app: the {label} for {failed_url} could not bind its history ({err}); \
                  keeping the presented page"
             );
             self.script = outgoing;
@@ -4704,7 +4812,7 @@ impl WindowApp {
         }
         if let Err(err) = script.hydrate(page.document()) {
             eprintln!(
-                "rowser-app: the error page for {failed_url} failed to hydrate ({err}); \
+                "rowser-app: the {label} for {failed_url} failed to hydrate ({err}); \
                  keeping the presented page"
             );
             self.script = outgoing;
@@ -4717,7 +4825,7 @@ impl WindowApp {
             Ok(signature) => signature,
             Err(err) => {
                 eprintln!(
-                    "rowser-app: the error page for {failed_url} could not read its realm \
+                    "rowser-app: the {label} for {failed_url} could not read its realm \
                      baseline ({err}); keeping the presented page"
                 );
                 self.script = outgoing;
@@ -4726,7 +4834,7 @@ impl WindowApp {
         };
         let content_height = page.content_height();
         // The navigation-shape resets (the apply_navigated_result
-        // posture — the error page never carries a page origin).
+        // posture — the internal page never carries a page origin).
         self.base_url = None;
         self.history_page = false;
         self.bookmarks_page = false;
@@ -6563,6 +6671,7 @@ pub(crate) fn run(
         omnibox_suggestions: Vec::new(),
         omnibox_selected: None,
         context_menu: None,
+        crash_probe: None,
         framebuffer,
         history_page: history,
         bookmarks_page: bookmarks,
@@ -6787,6 +6896,7 @@ pub(crate) fn run_wpt(
         omnibox_suggestions: Vec::new(),
         omnibox_selected: None,
         context_menu: None,
+        crash_probe: None,
         framebuffer: resolved.framebuffer,
         // D138: the WPT runner's page is never the internal history
         // listing — the form intercept stays off.
@@ -7000,6 +7110,7 @@ mod tests {
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
             context_menu: None,
+            crash_probe: None,
             framebuffer,
             // D138: the fixture pages are never the internal history
             // listing — the form intercept stays off.
@@ -13507,6 +13618,7 @@ mod tests {
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
             context_menu: None,
+            crash_probe: None,
             framebuffer,
         }
     }
@@ -13891,6 +14003,7 @@ mod tests {
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
             context_menu: None,
+            crash_probe: None,
             framebuffer,
         }
     }
@@ -14674,6 +14787,7 @@ mod tests {
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
             context_menu: None,
+            crash_probe: None,
             framebuffer,
         }
     }
@@ -16174,6 +16288,7 @@ mod tests {
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
             context_menu: None,
+            crash_probe: None,
             framebuffer,
         }
     }
@@ -16683,6 +16798,180 @@ mod tests {
             app.theme,
             chrome::Theme::Light,
             "the unset setting reset the theme to the default"
+        );
+    }
+
+    // --- The crash-isolation pins (leg 157, D165 — the Phase 4
+    // crash-isolation item's v0 shape: per-tab fault containment + the
+    // C13 "crashed tab with reload" page) -------------------------------
+    //
+    // The pins ride the D165 crash-injection seam (the injection-seam
+    // shape — the probe fires once via `take`, so the recovery pins
+    // ride the real path after the capture).
+
+    #[test]
+    fn should_capture_a_panicking_navigation_and_present_the_crashed_tab_page() {
+        // The D165 core shape: a navigation whose tab work panics is
+        // captured at the containment seam — the process survives, the
+        // crashed-tab page presents over the attempted URL (the C13
+        // "crashed tab with reload" shape), and the navigation never
+        // commits (the base URL resets — the D151 error-page posture).
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/b.html", "<b>B</b>")]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.crash_probe = Some("the injected boom".to_owned());
+        // The bare anchor at the document origin (the D151 click shape —
+        // the probe-settled geometry).
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let page = app
+            .page
+            .as_ref()
+            .expect("the crashed-tab page must present");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("http://nav.test/b.html"),
+            "the crashed URL rides the page: {text:?}"
+        );
+        assert!(
+            text.contains("TAB CRASHED"),
+            "the crashed band rides: {text:?}"
+        );
+        assert_eq!(
+            app.base_url, None,
+            "the crashed-tab page carries no base URL"
+        );
+    }
+
+    #[test]
+    fn should_record_no_visit_for_the_crashed_tab_page() {
+        // The crash presentation records no visit (the D150/D151 posture
+        // — a crash presentation is not a navigation; the visits table
+        // never grows the crashed attempt).
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/b.html", "<b>B</b>")]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.crash_probe = Some("the injected boom".to_owned());
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the visit read must not fail");
+        assert!(
+            visits.is_empty(),
+            "the crash presentation records no visit: {visits:?}"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_session_stack_when_the_navigation_crashes() {
+        // The crash arm returns false — the caller's session-stack push
+        // + the visit record never ride (the crash never pushes).
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/b.html", "<b>B</b>")]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.crash_probe = Some("the injected boom".to_owned());
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let tab = &app.tabs[0];
+        let urls: Vec<String> = tab.session_stack.iter().map(Url::to_string).collect();
+        assert_eq!(
+            urls,
+            vec!["http://a.test/".to_owned(), "http://b.test/".to_owned()],
+            "the crashed navigation never pushes the stack"
+        );
+        assert_eq!(tab.session_index, 1, "the cursor stays put");
+    }
+
+    #[test]
+    fn should_move_the_session_cursor_and_present_the_crashed_page_when_the_session_move_crashes() {
+        // The D157 posture extends to the crash: the session move rides
+        // even when the tab work crashes (the cursor moves; the
+        // crashed-tab page carries the failure).
+        let (mock, _captured) = NavMock::new(&[("http://a.test/", "<b>A</b>")]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.crash_probe = Some("the injected boom".to_owned());
+        app.navigate_session(-1);
+        assert_eq!(
+            app.tabs[0].session_index, 0,
+            "the cursor moves even when the tab work crashes"
+        );
+        let page = app
+            .page
+            .as_ref()
+            .expect("the crashed-tab page must present");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("http://a.test/"),
+            "the crashed URL rides the page: {text:?}"
+        );
+        assert!(
+            text.contains("TAB CRASHED"),
+            "the crashed band rides: {text:?}"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_strip_put_when_the_background_build_crashes() {
+        // The background-build arm: a panicking build is captured — the
+        // strip stays put (the D163 posture — the report rides the
+        // host-side log; the presented page survives).
+        let (mock, _captured) = NavMock::new(&[("http://b.test/", "<b>B</b>")]);
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            mock,
+            Some(Url::parse("http://nav.test/a.html").expect("the test URL parses")),
+        );
+        app.crash_probe = Some("the injected boom".to_owned());
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_middle_click();
+        assert_eq!(app.tabs.len(), 1, "the strip stays put (the D163 posture)");
+        assert_eq!(app.active_tab, 0, "the active tab never switches");
+        assert_eq!(
+            document_text(app.page.expect("the presented page must exist").document()),
+            "D",
+            "the presented page survives the captured build"
+        );
+    }
+
+    #[test]
+    fn should_recover_the_crashed_tab_through_a_fresh_navigation() {
+        // The recovery shape: the crash probe fires once (the `take`
+        // shape) — the reload navigation rides the real path: the page
+        // presents, the base URL rides, the visit records (the D157/D137
+        // tails). The crashed page's RELOAD href resolves through the
+        // absolute-only branch (the D151 RETRY shape).
+        let (mock, _captured) = NavMock::new(&[("http://nav.test/b.html", "<b>B</b>")]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.crash_probe = Some("the injected boom".to_owned());
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(
+            app.resolve_link_url("http://nav.test/b.html").is_some(),
+            "the reload href resolves without a base"
+        );
+        // The reload navigation rides the real path (the probe fired
+        // once — the take shape): the tab recovers.
+        app.apply_navigated_result(navigation_result_with_headers(&[]));
+        let text = document_text(app.page.expect("the recovered page must exist").document());
+        assert!(text.contains("AB"), "the recovered page presents: {text:?}");
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string),
+            Some("http://nav.test/".to_owned()),
+            "the recovered navigation carries its base URL"
+        );
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the visit read must not fail");
+        assert_eq!(
+            visits.len(),
+            1,
+            "the recovery navigation records its visit: {visits:?}"
         );
     }
 }

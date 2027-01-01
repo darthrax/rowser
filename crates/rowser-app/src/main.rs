@@ -28,6 +28,7 @@ use rowser_net::Url;
 mod band_font;
 mod chrome;
 mod content;
+mod crash;
 mod default_page;
 mod form;
 mod hit;
