@@ -7,7 +7,8 @@
 //! from a `--url` URL (leg 61, D69) — or the internal history listing built
 //! from the D136 visit store (`--history`, leg 131, D138) — or the internal
 //! bookmark listing built from the D139 bookmark store (`--bookmarks`,
-//! leg 133, D140) — through the
+//! leg 133, D140) — or the internal download shelf built from the D142
+//! download store (`--downloads`, leg 136, D143) — through the
 //! wgpu backend when a usable GPU exists and falls back to the empty window
 //! otherwise (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run
 //! for headless/CI use, a headless screenshot of the placeholder page
@@ -64,6 +65,12 @@ enum Mode {
         /// with the positional page, `--url`, and `--history` (one document
         /// source per run).
         bookmarks: bool,
+        /// Present the internal download shelf (leg 136, D143 — features.md
+        /// C6's listing half): the windowed page builds from the D142
+        /// download store instead of a document source. Mutually exclusive
+        /// with the positional page, `--url`, `--history`, and
+        /// `--bookmarks` (one document source per run).
+        downloads: bool,
         exit_after: Option<Duration>,
         /// Initial scroll offset in px (leg 18, D37), clamped to the page's
         /// scrollable range; 0 = top.
@@ -149,15 +156,18 @@ fn wpt_mode(args: &[String]) -> Option<Mode> {
 /// to present), an optional `--url <url>` document source (leg 61, D69 —
 /// mutually exclusive with the positional and `--history`), an optional
 /// `--history` internal listing source (leg 131, D138 — mutually exclusive
-/// with the other two), an optional `--exit-after <ms>` bound, and an
-/// optional `--scroll <px>` initial offset, in any order.
-/// Anything else — unknown flags, duplicate options, extra positionals,
-/// empty or non-positive values, an unparseable URL — is a usage error.
+/// with the other two), an optional `--bookmarks` internal listing source
+/// (leg 133, D140), an optional `--downloads` internal shelf source (leg
+/// 136, D143), an optional `--exit-after <ms>` bound, and an optional
+/// `--scroll <px>` initial offset, in any order. Anything else — unknown
+/// flags, duplicate options, extra positionals, empty or non-positive
+/// values, an unparseable URL — is a usage error.
 fn window_mode(args: &[String]) -> Option<Mode> {
     let mut html: Option<PathBuf> = None;
     let mut url: Option<Url> = None;
     let mut history = false;
     let mut bookmarks = false;
+    let mut downloads = false;
     let mut exit_after: Option<Duration> = None;
     let mut scroll: Option<f32> = None;
     let mut index = 0;
@@ -182,7 +192,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 index += 2;
             }
             "--url" => {
-                if url.is_some() || html.is_some() || history || bookmarks {
+                if url.is_some() || html.is_some() || history || bookmarks || downloads {
                     return None;
                 }
                 let value = args.get(index + 1)?;
@@ -194,21 +204,28 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 index += 2;
             }
             "--history" => {
-                if history || html.is_some() || url.is_some() || bookmarks {
+                if history || html.is_some() || url.is_some() || bookmarks || downloads {
                     return None;
                 }
                 history = true;
                 index += 1;
             }
             "--bookmarks" => {
-                if bookmarks || html.is_some() || url.is_some() || history {
+                if bookmarks || html.is_some() || url.is_some() || history || downloads {
                     return None;
                 }
                 bookmarks = true;
                 index += 1;
             }
+            "--downloads" => {
+                if downloads || html.is_some() || url.is_some() || history || bookmarks {
+                    return None;
+                }
+                downloads = true;
+                index += 1;
+            }
             value if !value.is_empty() && !value.starts_with('-') => {
-                if html.is_some() || url.is_some() || history || bookmarks {
+                if html.is_some() || url.is_some() || history || bookmarks || downloads {
                     return None;
                 }
                 html = Some(PathBuf::from(value));
@@ -222,6 +239,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
         url,
         history,
         bookmarks,
+        downloads,
         exit_after,
         scroll: scroll.unwrap_or(0.0),
     })
@@ -243,6 +261,7 @@ fn main() -> ExitCode {
             url,
             history,
             bookmarks,
+            downloads,
             exit_after,
             scroll,
         } => match window::run(
@@ -252,6 +271,7 @@ fn main() -> ExitCode {
             scroll,
             history,
             bookmarks,
+            downloads,
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -295,7 +315,7 @@ fn main() -> ExitCode {
         Mode::Usage => {
             eprintln!(
                 "usage: rowser-app [--smoke | --version | [<html>] [--url <http-or-https-url>] \
-                 [--history] [--bookmarks] [--exit-after <ms>] [--scroll <px>] \
+                 [--history] [--bookmarks] [--downloads] [--exit-after <ms>] [--scroll <px>] \
                  | --screenshot <path> | --render <html> <png> \
                  | --wpt-run <http-or-https-url> [--budget <ms>]]"
             );
@@ -332,6 +352,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -347,6 +368,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -362,6 +384,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -381,6 +404,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -400,6 +424,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -473,6 +498,7 @@ mod tests {
                 scroll: 250.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -494,6 +520,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -559,6 +586,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -628,6 +656,7 @@ mod tests {
                 scroll: 100.0,
                 history: false,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -646,6 +675,7 @@ mod tests {
                 scroll: 0.0,
                 history: true,
                 bookmarks: false,
+                downloads: false,
             }
         );
     }
@@ -702,6 +732,7 @@ mod tests {
                 scroll: 0.0,
                 history: false,
                 bookmarks: true,
+                downloads: false,
             }
         );
     }
@@ -770,6 +801,7 @@ mod tests {
                 scroll: 100.0,
                 history: false,
                 bookmarks: true,
+                downloads: false,
             }
         );
     }
@@ -791,6 +823,104 @@ mod tests {
                 scroll: 100.0,
                 history: true,
                 bookmarks: false,
+                downloads: false,
+            }
+        );
+    }
+
+    #[test]
+    fn should_accept_downloads_flag_in_window_mode() {
+        // The download shelf entry (leg 136, D143): `--downloads` opens
+        // the window on the internal shelf built from the D142 download
+        // store — the fifth document source, mutually exclusive with the
+        // other four.
+        assert_eq!(
+            parse(&["--downloads".to_string()]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: None,
+                scroll: 0.0,
+                history: false,
+                bookmarks: false,
+                downloads: true,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_downloads_together_with_the_other_document_sources() {
+        // One document source per run: the download shelf is mutually
+        // exclusive with the positional page, `--url`, `--history`, and
+        // `--bookmarks`, in either order.
+        assert_eq!(
+            parse(&["--downloads".to_string(), "page.html".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["page.html".to_string(), "--downloads".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--downloads".to_string(),
+                "--url".to_string(),
+                "http://example.test/".to_string()
+            ]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&[
+                "--url".to_string(),
+                "http://example.test/".to_string(),
+                "--downloads".to_string()
+            ]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["--downloads".to_string(), "--history".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["--history".to_string(), "--downloads".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["--downloads".to_string(), "--bookmarks".to_string()]),
+            Mode::Usage
+        );
+        assert_eq!(
+            parse(&["--bookmarks".to_string(), "--downloads".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_reject_duplicate_downloads() {
+        assert_eq!(
+            parse(&["--downloads".to_string(), "--downloads".to_string()]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_downloads_with_the_other_window_options() {
+        assert_eq!(
+            parse(&[
+                "--exit-after".to_string(),
+                "250".to_string(),
+                "--downloads".to_string(),
+                "--scroll".to_string(),
+                "100".to_string()
+            ]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: Some(Duration::from_millis(250)),
+                scroll: 100.0,
+                history: false,
+                bookmarks: false,
+                downloads: true,
             }
         );
     }

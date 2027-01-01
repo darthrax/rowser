@@ -8,9 +8,14 @@
 //! landed with leg 133 (D140 — features.md C5's listing half): [`bookmarks`]
 //! maps the D139 bookmark store's rows onto the windowed bookmark page's
 //! document — the same label fallback, the D138 timestamp formatting,
-//! and the escaped listing HTML. The rest of the crate stays the Phase 0
-//! skeleton — see docs/from-scratch-plan.md §2 (crate table) and
-//! docs/decisions.md (tiers).
+//! and the escaped listing HTML. The download shelf's display layer
+//! landed with leg 136 (D143 — features.md C6's listing half): [`downloads`]
+//! maps the D142 download store's rows onto the windowed download shelf
+//! page's document — the state labels, the progress text, the D138
+//! timestamp formatting, and the escaped listing HTML. The rest of the
+//! crate stays the Phase 0 skeleton — see docs/from-scratch-plan.md §2
+//! (crate table) and docs/decisions.md (tiers).
 
 pub mod bookmarks;
+pub mod downloads;
 pub mod history;

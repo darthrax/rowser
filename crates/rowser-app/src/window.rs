@@ -3117,6 +3117,38 @@ fn bookmark_listing_html(storage: Option<&Storage>, query: Option<&str>) -> Stri
     )
 }
 
+/// The download shelf listing's row cap (D143 v0 — the listing reads at
+/// most this many downloads; pagination rides a measured need — the
+/// D138/D140 caps' siblings). The store's limit cuts at the query level
+/// (D142).
+const DOWNLOAD_LISTING_LIMIT: usize = 200;
+
+/// Builds the windowed download shelf's HTML from the store's current
+/// state (D143): the plain read — [`Storage::downloads`] — capped at
+/// [`DOWNLOAD_LISTING_LIMIT`], mapped through the display layer
+/// (`rowser_ui::downloads` — the D143 pure surface). The v0 shelf carries
+/// no search surface (the D142 store has no search shape — the search
+/// rides a store-search refinement). Report-and-continue (the D26
+/// posture): a failed read reports and the shelf renders empty; no store
+/// (the open already reported — the D26 degrade) renders the empty state
+/// without a second report.
+fn download_listing_html(storage: Option<&Storage>) -> String {
+    let downloads = match storage {
+        None => Vec::new(),
+        Some(store) => match store.downloads(DOWNLOAD_LISTING_LIMIT) {
+            Ok(downloads) => downloads,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the download shelf listing read failed ({err}); the shelf \
+                     renders empty"
+                );
+                Vec::new()
+            }
+        },
+    };
+    rowser_ui::downloads::listing_html(&rowser_ui::downloads::entries_from_downloads(&downloads))
+}
+
 /// Records one visit of the presented page (D137 — the D136 history
 /// store's first consumer): the site key is the URL's host (the
 /// D136-recorded v0 producer shape — the eTLD+1/registrable-domain
@@ -3417,9 +3449,11 @@ fn wall_now_ms() -> u64 {
 /// HTML file at `html` when given (leg 17, D36), the document fetched
 /// from `url` (leg 61, D69), the internal history listing built from
 /// the D136 visit store when `history` is set (leg 131, D138 — features.md
-/// C4's listing half), or the internal bookmark listing built from
+/// C4's listing half), the internal bookmark listing built from
 /// the D139 bookmark store when `bookmarks` is set (leg 133, D140 —
-/// features.md C5's listing half), through the wgpu
+/// features.md C5's listing half), or the internal download shelf built
+/// from the D142 download store when `downloads` is set (leg 136, D143 —
+/// features.md C6's listing half), through the wgpu
 /// backend when a usable GPU exists; otherwise keeps the plain empty
 /// window (D4 fallback). The page's script surface (engine + hydration,
 /// D60) resolves with it — fail-fast. `initial_scroll` (px) is the starting
@@ -3443,6 +3477,7 @@ pub(crate) fn run(
     initial_scroll: f32,
     history: bool,
     bookmarks: bool,
+    downloads: bool,
 ) -> Result<(), WindowError> {
     // Resolve the document before the event loop starts (D36/D50/D69): a
     // missing, unreadable, unfetchable, or invalid page fails fast with a
@@ -3509,6 +3544,38 @@ pub(crate) fn run(
         let nav = Navigation::with_jar(connector.clone(), jar);
         let listing_store = open_profile_storage();
         let listing_html = bookmark_listing_html(listing_store.as_ref(), None);
+        let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
+        (
+            page,
+            scroll,
+            framebuffer,
+            Some(nav),
+            None,
+            cookie_path,
+            saved_revision,
+            None,
+            None,
+            Some(connector),
+        )
+    } else if downloads {
+        // D143: the download shelf entry — the windowed page presents the
+        // internal shelf built from the D142 download store. The profile
+        // store opens like the sibling entries' (the open reports and the
+        // shelf renders the empty state when it fails — the D26 degrade);
+        // the navigation surface rides like the sibling entries' (the v0
+        // shelf carries no row anchors — the open affordance rides the
+        // download manager's leg — but the surface shape stays uniform
+        // and the D68 wiring comes free if a row anchor ever rides).
+        // The shelf itself carries no URL: no base URL (the recorded
+        // source urls are opaque strings, not the page's base), no cookie
+        // binding, no visit recorded for its own presentation.
+        let cookie_path = profile_cookies_path();
+        let jar = load_profile_cookies(cookie_path.as_deref());
+        let saved_revision = jar.revision();
+        let connector = Arc::new(SocketConnector::new(bundled_roots()));
+        let nav = Navigation::with_jar(connector.clone(), jar);
+        let listing_store = open_profile_storage();
+        let listing_html = download_listing_html(listing_store.as_ref());
         let (page, scroll, framebuffer) = build_initial_page(&listing_html, initial_scroll)?;
         (
             page,
@@ -3589,6 +3656,10 @@ pub(crate) fn run(
         // D140: the bookmark entry's label — the same internal-page
         // posture.
         "the bookmarks page".to_owned()
+    } else if downloads {
+        // D143: the download shelf entry's label — the same internal-page
+        // posture.
+        "the downloads page".to_owned()
     } else {
         match (url, html) {
             (Some(url), _) => url.to_string(),
@@ -3892,6 +3963,7 @@ mod tests {
         WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame, ws_accept_key,
     };
     use rowser_render::Color;
+    use rowser_storage::DownloadState;
 
     #[test]
     fn should_fail_fast_when_the_html_file_cannot_be_read() {
@@ -3902,6 +3974,7 @@ mod tests {
             Some(Path::new("/nonexistent/rowser-page.html")),
             None,
             0.0,
+            false,
             false,
             false,
         )
@@ -7782,7 +7855,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let err = run(None, None, Some(&url), 0.0, false, false)
+        let err = run(None, None, Some(&url), 0.0, false, false, false)
             .expect_err("an unreachable URL must fail the run");
         assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
     }
@@ -9424,6 +9497,185 @@ mod tests {
         assert!(
             text.contains("https://example.test/a"),
             "the presented listing survives: {text}"
+        );
+    }
+
+    // --- Download shelf UI (leg 136, D143) ------------------------------------
+    //
+    // The display-side consumer of the D142 download store: the windowed
+    // download shelf listing (the `--downloads` entry's page — the
+    // D138/D140 listing shape's sibling). The v0 shelf carries no forms
+    // (the store carries no search surface; the per-row delete rides the
+    // D141 sibling shape as a recorded refinement) and no row anchors
+    // (the open affordance rides the download manager's leg).
+
+    /// Seeds one download into the store and returns its ULID id (the
+    /// leg-136 test fixture shape — the D142 API).
+    fn seed_download(store: &Storage, url: &str, filename: &str, created_at_ms: u64) -> String {
+        store
+            .add_download(url, filename, created_at_ms)
+            .expect("the download must add")
+    }
+
+    /// Builds a windowed app presenting the internal download shelf page
+    /// (leg 136 — the test shape): the store seeds the shelf (injected —
+    /// the real profile never rides, the D137 posture). The shelf builds
+    /// through the same `download_listing_html` + `build_script_surface`
+    /// shape the `--downloads` entry rides. The v0 shelf carries no row
+    /// anchors, so no navigation surface rides.
+    fn downloads_app(store: Storage) -> WindowApp {
+        let listing = download_listing_html(Some(&store));
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let page =
+            content::build(&listing, SAMPLE_WIDTH, &text).expect("the pipeline must not fail");
+        let scroll = ScrollState::new(page.content_height(), SAMPLE_HEIGHT as f32);
+        let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+        let mut storage = Some(store);
+        let mut session = BTreeMap::new();
+        let mut navigation: Option<Navigation> = None;
+        let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
+            page.document(),
+            "the downloads page",
+            None,
+            navigation.as_mut(),
+            &mut storage,
+            &mut session,
+        )
+        .expect("the script surface builds");
+        WindowApp {
+            deadline: None,
+            failure: None,
+            window: None,
+            window_id: None,
+            renderer: None,
+            degraded: false,
+            page: Some(page),
+            script: Some(script),
+            script_epoch: Instant::now(),
+            realm_signature: Some(realm_signature),
+            navigation,
+            base_url: None,
+            history_page: false,
+            bookmarks_page: false,
+            csp: None,
+            csp_report_only: None,
+            storage,
+            storage_origin: bound_origin,
+            session_storage: session,
+            cookie_host,
+            cookie_path: None,
+            cookies_saved_revision: 0,
+            ws_connector: None,
+            ws_sessions: Vec::new(),
+            scroll,
+            focus: FocusState::new(),
+            form: FormState::new(),
+            cursor: None,
+            surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+            framebuffer,
+        }
+    }
+
+    #[test]
+    fn should_present_the_downloads_listing_from_the_store() {
+        // The listing presentation (D143): the store's downloads ride as
+        // rows — the filename, the state label, the progress text, the
+        // source url — newest-first (the store's order, D142).
+        let store = memory_store();
+        let completed = store
+            .add_download("https://example.test/a", "a.bin", 0)
+            .expect("the download adds");
+        store
+            .update_download(
+                &completed,
+                DownloadState::Completed,
+                1024,
+                Some(1024),
+                Some(2000),
+            )
+            .expect("the terminal write lands");
+        seed_download(&store, "https://example.test/b", "b.bin", 1000);
+        let app = downloads_app(store);
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(text.contains("DOWNLOADS"), "the header rides: {text}");
+        assert!(
+            text.contains("a.bin"),
+            "the older row's filename rides: {text}"
+        );
+        assert!(
+            text.contains("b.bin"),
+            "the newer row's filename rides: {text}"
+        );
+        assert!(
+            text.contains("COMPLETED") && text.contains("INITIATED"),
+            "the state labels ride: {text}"
+        );
+        assert!(
+            text.contains("1024 / 1024 bytes") && text.contains("0 bytes"),
+            "the progress texts ride: {text}"
+        );
+        assert!(
+            text.contains("https://example.test/a") && text.contains("https://example.test/b"),
+            "the source urls ride: {text}"
+        );
+        let newer = text.find("b.bin").expect("the newer row's filename rides");
+        let older = text.find("a.bin").expect("the older row's filename rides");
+        assert!(newer < older, "the newer download lists first: {text}");
+    }
+
+    #[test]
+    fn should_present_the_empty_state_when_no_downloads_exist() {
+        // The empty state (D143): the empty band rides (the v0 shelf
+        // carries no forms — the search/delete surfaces ride their
+        // recorded refinements).
+        let app = downloads_app(memory_store());
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(text.contains("NO DOWNLOADS"), "the empty band: {text}");
+        assert!(!text.contains("bytes"), "no download rows ride: {text}");
+    }
+
+    #[test]
+    fn should_render_the_indeterminate_progress_when_no_total_is_known() {
+        // The indeterminate progress (D143): a running download without
+        // a total renders the received-bytes shape (the browser's shelf
+        // shape for unknown sizes).
+        let store = memory_store();
+        let id = seed_download(&store, "https://example.test/a", "a.bin", 0);
+        store
+            .update_download(&id, DownloadState::Running, 512, None, None)
+            .expect("the progress write lands");
+        let app = downloads_app(store);
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("512 bytes"),
+            "the indeterminate progress: {text}"
+        );
+        assert!(text.contains("RUNNING"), "the state label rides: {text}");
+    }
+
+    #[test]
+    fn should_render_the_determinate_progress_when_the_total_is_known() {
+        // The determinate progress (D143): a known total renders the
+        // received/total shape (the raw byte counts — the percentage +
+        // the human-readable units ride a recorded refinement).
+        let store = memory_store();
+        let id = seed_download(&store, "https://example.test/a", "a.bin", 0);
+        store
+            .update_download(&id, DownloadState::Running, 512, Some(1024), None)
+            .expect("the progress write lands");
+        let app = downloads_app(store);
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("512 / 1024 bytes"),
+            "the determinate progress: {text}"
         );
     }
 }
