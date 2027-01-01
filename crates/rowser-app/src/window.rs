@@ -421,6 +421,20 @@ struct WindowApp {
     /// the unfocused paint reads the base URL instead (the browser
     /// shape: the address bar shows the presented page's URL at rest).
     omnibox_text: String,
+    /// The omnibox suggestion list (leg 151, D159 — features.md C4's
+    /// second half: "visited state feeds omnibox suggestions"): the URLs
+    /// the bookmark + visit stores suggest for the focused buffer —
+    /// bookmarks first (newest-first within each), then visits,
+    /// deduplicated by URL, capped by the panel capacity. Meaningful
+    /// only while [`Self::omnibox_focused`]; the list recomputes on every
+    /// buffer edit (the selection resets with it).
+    omnibox_suggestions: Vec<String>,
+    /// The selected suggestion's index (leg 151, D159): the keyboard
+    /// selection over [`Self::omnibox_suggestions`] — `None` while no row
+    /// is selected (the arrow keys move it; Enter navigates to the
+    /// selection or submits the buffer with none). Resets on every
+    /// recompute + the focus drop.
+    omnibox_selected: Option<usize>,
     /// The page to present: the real content raster at the current scroll
     /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
     /// semantics).
@@ -1260,6 +1274,20 @@ impl WindowApp {
             &display,
             self.omnibox_focused,
         );
+        // The suggestion panel (leg 151, D159 — features.md C4's second
+        // half): the open panel rides below the band while the omnibox is
+        // focused (the rows + the selection ride the list state; the
+        // band-0/empty-list shapes are no-ops — the injection-seam
+        // posture extends).
+        if self.omnibox_focused && !self.omnibox_suggestions.is_empty() {
+            chrome::paint_suggestions(
+                &mut self.framebuffer,
+                self.band_height,
+                self.canvas.0,
+                &self.omnibox_suggestions,
+                self.omnibox_selected,
+            );
+        }
     }
 
     /// chrome band and re-presents it (upload + frame): the shared
@@ -1307,6 +1335,11 @@ impl WindowApp {
         self.surface = (width, height);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.resize_surface(width, height);
+        }
+        // The suggestion capacity rides the new surface (leg 151, D159 —
+        // the focused panel re-caps; the unfocused window is a no-op).
+        if self.omnibox_focused {
+            self.compute_omnibox_suggestions();
         }
         if width == 0
             || height == 0
@@ -2621,6 +2654,25 @@ impl WindowApp {
             }
             return;
         }
+        // The open suggestion panel intercepts the page region's clicks
+        // (leg 151, D159 — the browser shape: the dropdown rides over the
+        // content): a click on a row navigates to the row's URL; a click
+        // outside the panel drops the focus (the D158 shape — the panel
+        // + the selection drop with it).
+        if self.omnibox_focused
+            && !self.omnibox_suggestions.is_empty()
+            && let Some(index) = chrome::suggestion_target_at(
+                cursor.x,
+                cursor.y,
+                self.band_height,
+                self.surface.0,
+                self.omnibox_suggestions.len(),
+            )
+            && let Some(url) = self.omnibox_suggestions.get(index).cloned()
+        {
+            self.navigate_omnibox_entry(&url);
+            return;
+        }
         // A click on the page drops the omnibox focus (leg 150, D158 —
         // the browser shape: the address bar's input never survives a
         // click away from it).
@@ -3248,6 +3300,9 @@ impl WindowApp {
             .as_ref()
             .map(|url| url.to_string())
             .unwrap_or_default();
+        // The panel opens with the focused buffer (leg 151, D159 — the
+        // seeded URL matches the current page's rows; the browser shape).
+        self.compute_omnibox_suggestions();
         self.repaint();
     }
 
@@ -3261,36 +3316,146 @@ impl WindowApp {
         }
         self.omnibox_focused = false;
         self.omnibox_text.clear();
+        // The panel + the selection drop with the focus (leg 151, D159 —
+        // the suggestions are the focused input's surface).
+        self.omnibox_suggestions.clear();
+        self.omnibox_selected = None;
         self.repaint();
     }
 
     /// Routes one key to the focused omnibox (leg 150, D158): printable
-    /// text appends, Backspace pops the last character, Enter submits
-    /// the entry, Escape unfocuses. Every other key is consumed without
-    /// acting (the caret-vocabulary refinement rides the list below —
-    /// the page's scroll/bookmark/form keys never ride while focused).
+    /// text appends, Backspace pops the last character (the buffer edits
+    /// recompute the suggestion panel — leg 151, D159), ArrowUp/ArrowDown
+    /// move the selection, Enter navigates to the selected suggestion (or
+    /// submits the buffer with no selection), Escape unfocuses. Every
+    /// other key is consumed without acting (the caret-vocabulary
+    /// refinement rides the list below — the page's scroll/bookmark/form
+    /// keys never ride while focused).
     fn apply_omnibox_key(&mut self, key: &Key) {
         match key {
             Key::Character(text) => {
                 self.omnibox_text.push_str(text);
+                self.compute_omnibox_suggestions();
                 self.repaint();
             }
             Key::Named(NamedKey::Backspace) => {
                 self.omnibox_text.pop();
+                self.compute_omnibox_suggestions();
                 self.repaint();
             }
-            Key::Named(NamedKey::Enter) => self.submit_omnibox(),
+            Key::Named(NamedKey::Enter) => {
+                // The selection wins (leg 151, D159): Enter navigates to
+                // the selected suggestion; with no selection the D158
+                // buffer submit rides.
+                if let Some(index) = self.omnibox_selected
+                    && let Some(url) = self.omnibox_suggestions.get(index).cloned()
+                {
+                    self.navigate_omnibox_entry(&url);
+                } else {
+                    self.submit_omnibox();
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => self.move_omnibox_selection(1),
+            Key::Named(NamedKey::ArrowUp) => self.move_omnibox_selection(-1),
             Key::Named(NamedKey::Escape) => self.unfocus_omnibox(),
             _ => {}
         }
     }
 
+    /// Moves the omnibox selection (leg 151, D159): Down steps toward
+    /// the first row (from no selection it rides the first), Up toward
+    /// the last (from no selection it rides the last); both saturate at
+    /// the ends. An empty list is a silent no-op (the browser shape).
+    fn move_omnibox_selection(&mut self, delta: i32) {
+        if self.omnibox_suggestions.is_empty() {
+            return;
+        }
+        let last = self.omnibox_suggestions.len() - 1;
+        self.omnibox_selected = match (self.omnibox_selected, delta) {
+            (None, d) if d > 0 => Some(0),
+            (None, _) => Some(last),
+            (Some(index), d) if d > 0 => Some((index + 1).min(last)),
+            (Some(index), _) => Some(index.saturating_sub(1)),
+        };
+        self.repaint();
+    }
+
+    /// Computes the omnibox suggestion list (leg 151, D159 — features.md
+    /// C4's second half: "visited state feeds omnibox suggestions"). The
+    /// focused buffer queries the bookmark store + the visit store (the
+    /// D139/D136 search surfaces — the ASCII case-insensitive substring
+    /// matches); the bookmarks ride first (the user's explicit intent
+    /// rises to the top), then the visits, deduplicated by URL (the first
+    /// occurrence wins — the bookmark's), capped by the panel capacity
+    /// ([`chrome::suggestion_capacity`] — the row cap + the page-region
+    /// fit). The selection resets (the new list invalidates it).
+    ///
+    /// Fail-open gates (the D26/D140 postures): an absent store suggests
+    /// nothing silently (the store open already reported — the D140
+    /// sibling); a read failure reports + the panel stays empty (the
+    /// navigation surface never rides).
+    fn compute_omnibox_suggestions(&mut self) {
+        self.omnibox_selected = None;
+        self.omnibox_suggestions.clear();
+        let capacity = chrome::suggestion_capacity(self.surface.1, self.band_height);
+        if capacity == 0 {
+            return;
+        }
+        let Some(store) = self.storage.as_ref() else {
+            return;
+        };
+        let query = self.omnibox_text.clone();
+        let bookmark_urls: Vec<String> = match store.search_bookmarks(&query, capacity) {
+            Ok(rows) => rows.into_iter().map(|row| row.url).collect(),
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the omnibox suggestion read failed ({err}); \
+                     the panel stays empty"
+                );
+                Vec::new()
+            }
+        };
+        let visit_urls: Vec<String> = match store.search(&query, capacity) {
+            Ok(rows) => rows.into_iter().map(|row| row.url).collect(),
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the omnibox suggestion read failed ({err}); \
+                     the panel stays empty"
+                );
+                Vec::new()
+            }
+        };
+        let mut suggestions: Vec<String> = Vec::new();
+        for url in bookmark_urls.into_iter().chain(visit_urls) {
+            if suggestions.len() >= capacity {
+                break;
+            }
+            // The empty-url gate is defensive (the recording sites write
+            // parsed URLs — an empty row would paint nothing); the dedup
+            // keeps the first occurrence (the bookmark's over the visit's).
+            if url.is_empty() || suggestions.contains(&url) {
+                continue;
+            }
+            suggestions.push(url);
+        }
+        self.omnibox_suggestions = suggestions;
+    }
+
     /// Submits the omnibox entry (leg 150, D158 — features.md C2's URL
-    /// entry): the trimmed buffer navigates as a fresh top-level
-    /// navigation — the link-navigation sibling's shape (the D85
-    /// top-level-safe site gate + the D80 cookie persist) + the
-    /// [`Self::apply_navigated_result`] convergence (the session-stack
-    /// push + the D137 visit record).
+    /// entry): the trimmed buffer rides
+    /// [`Self::navigate_omnibox_entry`] (the D159 split — the suggestion
+    /// selection shares the body).
+    fn submit_omnibox(&mut self) {
+        let entry = self.omnibox_text.trim().to_string();
+        self.navigate_omnibox_entry(&entry);
+    }
+
+    /// Navigates to an omnibox entry (leg 151, D159 — the shared body the
+    /// D158 buffer submit + the suggestion selection ride): the entry
+    /// navigates as a fresh top-level navigation — the link-navigation
+    /// sibling's shape (the D85 top-level-safe site gate + the D80 cookie
+    /// persist) + the [`Self::apply_navigated_result`] convergence (the
+    /// session-stack push + the D137 visit record).
     ///
     /// Fail-open gates (the D26/D140 postures): an empty entry is a
     /// silent no-op (the browser shape — the focus stays); an absent
@@ -3302,8 +3467,7 @@ impl WindowApp {
     /// presents the error page (the D151 shape) + unfocuses; a success
     /// unfocuses (the buffer drops — the unfocused paint reads the new
     /// base URL).
-    fn submit_omnibox(&mut self) {
-        let entry = self.omnibox_text.trim().to_string();
+    fn navigate_omnibox_entry(&mut self, entry: &str) {
         if entry.is_empty() {
             return;
         }
@@ -3314,7 +3478,7 @@ impl WindowApp {
             );
             return;
         }
-        let url = match Url::parse(&entry) {
+        let url = match Url::parse(entry) {
             Ok(url) => url,
             Err(err) => {
                 eprintln!(
@@ -4937,6 +5101,8 @@ pub(crate) fn run(
         session_index: 0,
         omnibox_focused: false,
         omnibox_text: String::new(),
+        omnibox_suggestions: Vec::new(),
+        omnibox_selected: None,
         framebuffer,
         history_page: history,
         bookmarks_page: bookmarks,
@@ -5149,6 +5315,8 @@ pub(crate) fn run_wpt(
         session_index: 0,
         omnibox_focused: false,
         omnibox_text: String::new(),
+        omnibox_suggestions: Vec::new(),
+        omnibox_selected: None,
         framebuffer: resolved.framebuffer,
         // D138: the WPT runner's page is never the internal history
         // listing — the form intercept stays off.
@@ -5355,6 +5523,8 @@ mod tests {
             session_index: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
+            omnibox_suggestions: Vec::new(),
+            omnibox_selected: None,
             framebuffer,
             // D138: the fixture pages are never the internal history
             // listing — the form intercept stays off.
@@ -10770,6 +10940,8 @@ mod tests {
             session_index: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
+            omnibox_suggestions: Vec::new(),
+            omnibox_selected: None,
             framebuffer,
         }
     }
@@ -11149,6 +11321,8 @@ mod tests {
             session_index: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
+            omnibox_suggestions: Vec::new(),
+            omnibox_selected: None,
             framebuffer,
         }
     }
@@ -11927,6 +12101,8 @@ mod tests {
             session_index: 0,
             omnibox_focused: false,
             omnibox_text: String::new(),
+            omnibox_suggestions: Vec::new(),
+            omnibox_selected: None,
             framebuffer,
         }
     }
@@ -12959,6 +13135,319 @@ mod tests {
             app.framebuffer.pixel(62, 9),
             Some(chrome::omnibox_text_color()),
             "the caret rides after the buffer"
+        );
+    }
+
+    // --- The omnibox suggestions (leg 151, D159) ------------------------------
+    //
+    // The C4 second half ("visited state feeds omnibox suggestions"): the
+    // focused omnibox's buffer queries the bookmark + visit stores; the
+    // panel rides below the band; the arrow keys move the selection; Enter
+    // navigates to the selection (the buffer submit rides with no
+    // selection); a row click navigates; a click away drops the panel.
+
+    /// Seeds the suggestion fixture store (the shared test shape): two
+    /// bookmarks (b newest) + three visits (a newest — the a-URL
+    /// duplicates the bookmark, the dedup case).
+    fn seed_suggestion_store(store: &Storage) {
+        seed_bookmark(store, "http://example.test/b", Some("B page"), 2000);
+        seed_bookmark(store, "http://example.test/a", None, 1000);
+        seed_visit(store, "http://example.test/a", "example.test", None, 3000);
+        seed_visit(store, "http://example.test/c", "example.test", None, 1500);
+        seed_visit(store, "http://example.test/d", "example.test", None, 500);
+    }
+
+    /// The focused-suggestion test shape: the seeded store + the base URL
+    /// the buffer seeds at (the query matches every seeded row).
+    fn suggestion_app() -> WindowApp {
+        let store = memory_store();
+        seed_suggestion_store(&store);
+        let mut app = app_over_with("<b>START</b>", None, Some(store), BTreeMap::new());
+        app.base_url = Some(Url::parse("http://example.test/").expect("the test URL parses"));
+        focus_omnibox_for_test(&mut app);
+        app
+    }
+
+    #[test]
+    fn should_suggest_the_matching_bookmarks_then_visits_on_focus() {
+        // The focus seeds the panel from the buffer (the seeded URL):
+        // the bookmarks ride first (newest-first within each), then the
+        // visits — the duplicate URL (the a-visit) drops behind the
+        // bookmark. The selection starts empty.
+        let app = suggestion_app();
+        assert_eq!(
+            app.omnibox_suggestions,
+            vec![
+                "http://example.test/b".to_string(),
+                "http://example.test/a".to_string(),
+                "http://example.test/c".to_string(),
+                "http://example.test/d".to_string(),
+            ],
+            "bookmarks ride first, then visits; the duplicate URL drops"
+        );
+        assert_eq!(app.omnibox_selected, None, "the selection starts empty");
+    }
+
+    #[test]
+    fn should_refresh_suggestions_as_the_buffer_edits() {
+        // The panel recomputes on every edit: a typed character narrows
+        // the query (the match list empties + the selection resets);
+        // Backspace restores the list. An empty list carries no
+        // selection movement.
+        let mut app = suggestion_app();
+        assert_eq!(
+            app.omnibox_suggestions.len(),
+            4,
+            "the focus seeds the panel"
+        );
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(app.omnibox_selected, Some(0), "the selection rides Down");
+        app.apply_key(&Key::Character("z".into()));
+        assert!(
+            app.omnibox_suggestions.is_empty(),
+            "the typed character narrows the list to nothing"
+        );
+        assert_eq!(app.omnibox_selected, None, "the selection resets on edit");
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(
+            app.omnibox_selected, None,
+            "an empty list carries no selection"
+        );
+        app.apply_key(&Key::Named(NamedKey::Backspace));
+        assert_eq!(
+            app.omnibox_suggestions.len(),
+            4,
+            "Backspace restores the list"
+        );
+    }
+
+    #[test]
+    fn should_move_the_selection_with_the_arrow_keys() {
+        // Down steps toward the first row (from no selection it rides
+        // the first); Up steps toward the last (from no selection it
+        // rides the last); both saturate at the ends.
+        let mut app = suggestion_app();
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(
+            app.omnibox_selected,
+            Some(0),
+            "Down from no selection rides the first row"
+        );
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(app.omnibox_selected, Some(1), "Down steps the selection");
+        app.apply_key(&Key::Named(NamedKey::ArrowUp));
+        assert_eq!(app.omnibox_selected, Some(0), "Up steps the selection back");
+        app.apply_key(&Key::Named(NamedKey::ArrowUp));
+        assert_eq!(
+            app.omnibox_selected,
+            Some(0),
+            "Up saturates at the first row"
+        );
+        // Escape drops the panel; the refocus reseeds it; Up from no
+        // selection rides the last row; Down saturates there.
+        app.apply_key(&Key::Named(NamedKey::Escape));
+        focus_omnibox_for_test(&mut app);
+        app.apply_key(&Key::Named(NamedKey::ArrowUp));
+        assert_eq!(
+            app.omnibox_selected,
+            Some(3),
+            "Up from no selection rides the last row"
+        );
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(
+            app.omnibox_selected,
+            Some(3),
+            "Down saturates at the last row"
+        );
+    }
+
+    #[test]
+    fn should_navigate_to_the_selected_suggestion_on_enter() {
+        // The selection wins over the buffer: Enter navigates to the
+        // selected row's URL (the fetch rides + the target presents + the
+        // visit records); the focus + the panel drop.
+        let (mock, captured) = NavMock::new(&[("http://example.test/c", "<b>C</b>")]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://example.test/").expect("the test URL parses")),
+        );
+        seed_visit(
+            app.storage.as_ref().expect("the store is injected"),
+            "http://example.test/c",
+            "example.test",
+            None,
+            1000,
+        );
+        focus_omnibox_for_test(&mut app);
+        assert_eq!(
+            app.omnibox_suggestions,
+            vec!["http://example.test/c".to_string()],
+            "the visit suggests the row"
+        );
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(app.omnibox_selected, Some(0), "the selection rides Down");
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        assert!(!app.omnibox_focused, "the selection navigates unfocuses");
+        assert!(
+            app.omnibox_suggestions.is_empty(),
+            "the panel drops with the focus"
+        );
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(
+            text.contains("C"),
+            "the suggestion's target presents: {text:?}"
+        );
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the suggestion rode the wire once");
+        assert_eq!(requests[0].0, "http://example.test/c");
+    }
+
+    #[test]
+    fn should_submit_the_buffer_when_no_suggestion_is_selected() {
+        // The guard (the D158 behavior survives): with the panel open but
+        // no selection, Enter submits the buffer — not the first row.
+        let (mock, captured) = NavMock::new(&[("http://example.test/", "<b>START</b>")]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://example.test/").expect("the test URL parses")),
+        );
+        seed_visit(
+            app.storage.as_ref().expect("the store is injected"),
+            "http://example.test/c",
+            "example.test",
+            None,
+            1000,
+        );
+        focus_omnibox_for_test(&mut app);
+        assert_eq!(
+            app.omnibox_selected, None,
+            "the selection starts empty — the buffer submit rides"
+        );
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the buffer rode the wire once");
+        assert_eq!(
+            requests[0].0, "http://example.test/",
+            "the buffer submits, not the suggestion"
+        );
+    }
+
+    #[test]
+    fn should_navigate_to_a_clicked_suggestion_row() {
+        // The panel intercepts the page region's clicks (the browser
+        // shape — the dropdown rides over the content): a click on a row
+        // navigates to the row's URL; the focus + the panel drop.
+        let (mock, captured) = NavMock::new(&[("http://example.test/c", "<b>C</b>")]);
+        let mut app = app_navigating(
+            "<b>START</b>",
+            mock,
+            Some(Url::parse("http://example.test/").expect("the test URL parses")),
+        );
+        seed_visit(
+            app.storage.as_ref().expect("the store is injected"),
+            "http://example.test/c",
+            "example.test",
+            None,
+            1000,
+        );
+        focus_omnibox_for_test(&mut app);
+        // The row 0 tiles y 28..44 (the band's bottom edge + the row
+        // height); the click rides the row's interior.
+        app.cursor = Some(PhysicalPosition::new(300.0, 36.0));
+        app.apply_click();
+        assert!(!app.omnibox_focused, "the row click unfocuses");
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the row rode the wire once");
+        assert_eq!(requests[0].0, "http://example.test/c");
+        let text = document_text(
+            app.page
+                .as_ref()
+                .expect("the presented page must exist")
+                .document(),
+        );
+        assert!(text.contains("C"), "the row's target presents: {text:?}");
+    }
+
+    #[test]
+    fn should_drop_suggestions_on_a_click_away() {
+        // A click outside the panel (the page region + the band's inert
+        // chrome) drops the focus — the panel + the selection drop with
+        // it (the D158 shape extends).
+        let mut app = suggestion_app();
+        assert!(!app.omnibox_suggestions.is_empty(), "the panel rides");
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        assert_eq!(app.omnibox_selected, Some(0), "the selection rides");
+        // The page region below the panel.
+        app.cursor = Some(PhysicalPosition::new(300.0, 200.0));
+        app.apply_click();
+        assert!(!app.omnibox_focused, "the page click unfocuses");
+        assert!(
+            app.omnibox_suggestions.is_empty(),
+            "the panel drops with the focus"
+        );
+        assert_eq!(app.omnibox_selected, None, "the selection drops");
+        // Refocus; the band's gap (the inert chrome) drops it too.
+        focus_omnibox_for_test(&mut app);
+        app.cursor = Some(PhysicalPosition::new(26.0, 10.0));
+        app.apply_click();
+        assert!(!app.omnibox_focused, "the gap click unfocuses");
+        assert!(app.omnibox_suggestions.is_empty(), "the panel drops");
+    }
+
+    #[test]
+    fn should_suggest_nothing_without_a_store() {
+        // The absent-store gate (the D140 sibling posture — the store
+        // open already reported): the panel stays empty + the focus
+        // shape rides unchanged.
+        let mut app = app_over("<b>START</b>");
+        app.base_url = Some(Url::parse("http://example.test/").expect("the test URL parses"));
+        focus_omnibox_for_test(&mut app);
+        assert!(
+            app.omnibox_suggestions.is_empty(),
+            "the absent store suggests nothing"
+        );
+        assert_eq!(app.omnibox_selected, None, "the selection stays empty");
+    }
+
+    #[test]
+    fn should_paint_the_suggestion_panel_while_focused() {
+        // The window paint path (the D157/D158 consumer pattern rides):
+        // the open panel rides the framebuffer below the band — the
+        // selected row's highlight (the discriminable fill over the white
+        // page background) + the glyph ink.
+        let mut app = suggestion_app();
+        app.apply_key(&Key::Named(NamedKey::ArrowDown));
+        app.repaint();
+        assert_eq!(
+            app.framebuffer.pixel(300, 30),
+            Some(chrome::suggestion_row_selected_color()),
+            "the selected row's highlight rides below the band"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(56, 31),
+            Some(chrome::omnibox_text_color()),
+            "the row's glyph rides the pen"
+        );
+        // The unfocused window paints no panel — the page background
+        // rides the rows (the white fill's sibling shape).
+        app.unfocus_omnibox();
+        app.repaint();
+        assert_eq!(
+            app.framebuffer.pixel(300, 30),
+            Some(Color::WHITE),
+            "the page background rides — no panel"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(56, 31),
+            Some(Color::WHITE),
+            "the glyph ink drops with the panel"
         );
     }
 }

@@ -364,6 +364,143 @@ pub(crate) fn paint_omnibox(
     }
 }
 
+// --- The omnibox suggestions (leg 151, D159) ----------------------------------
+//
+// The C4 second half ("visited state feeds omnibox suggestions"): while
+// the omnibox is focused, the suggestion panel rides below the band — the
+// visit history + the bookmarks matching the entered buffer (the window
+// layer owns the list; this module stays pure geometry + paint). The panel
+// overlays the page region's top rows (the browser shape — the dropdown
+// rides over the content); the rows tile the panel exactly (the hit + the
+// draw share the rects); the text rides the band's pixel-art glyph surface
+// (the D158 ride).
+
+/// The suggestion row's height in px (the D159 design value — the scale-2
+/// glyph (10 px) + the 3 px top/bottom padding).
+pub(crate) const SUGGESTION_ROW_HEIGHT: u32 = 16;
+/// The suggestion list's row cap (the D159 design value — the panel stays
+/// a short list; the capacity also rides the page region
+/// ([`suggestion_capacity`])).
+pub(crate) const SUGGESTION_MAX_ROWS: usize = 8;
+
+/// The unselected suggestion row's fill color (the D159 design value —
+/// white; the omnibox fill's sibling).
+#[must_use]
+pub(crate) fn suggestion_row_color() -> Color {
+    Color::new(255, 255, 255, 255)
+}
+
+/// The selected suggestion row's highlight color (the D159 design value —
+/// the light selection blue; the keyboard-selection shape).
+#[must_use]
+pub(crate) fn suggestion_row_selected_color() -> Color {
+    Color::new(190, 215, 240, 255)
+}
+
+/// The suggestion panel's capacity: at most [`SUGGESTION_MAX_ROWS`] rows,
+/// also capped by what fits the page region (the rows below the surface
+/// never paint — the degenerate shape carries none).
+#[must_use]
+pub(crate) fn suggestion_capacity(surface_height: u32, band: u32) -> usize {
+    let Some(height) = page_region_height(surface_height, band) else {
+        return 0;
+    };
+    let fits = (height / SUGGESTION_ROW_HEIGHT) as usize;
+    fits.min(SUGGESTION_MAX_ROWS)
+}
+
+/// The suggestion panel's rect: the omnibox's x/width starting at the
+/// band's bottom edge, `rows` tall. `None` on a zero band, zero rows, or
+/// a too-narrow window (the omnibox geometry guard rides).
+#[must_use]
+pub(crate) fn suggestion_panel_rect(band: u32, surface_width: u32, rows: usize) -> Option<Rect> {
+    if rows == 0 {
+        return None;
+    }
+    let omnibox = omnibox_rect(band, surface_width)?;
+    let rows_u32 = u32::try_from(rows).ok()?;
+    let height = rows_u32.checked_mul(SUGGESTION_ROW_HEIGHT)?;
+    Some(Rect::new(omnibox.x, band as i32, omnibox.width, height))
+}
+
+/// One suggestion row's rect over the panel: the rows tile the panel
+/// exactly (the hit + the draw share the shape).
+fn suggestion_row_rect(panel: Rect, index: usize) -> Rect {
+    let y = panel.y + index as i32 * SUGGESTION_ROW_HEIGHT as i32;
+    Rect::new(panel.x, y, panel.width, SUGGESTION_ROW_HEIGHT)
+}
+
+/// Resolves a window point inside the suggestion panel onto a row index
+/// (leg 151, D159): `None` outside the panel, on a zero band, or with
+/// zero rows. The rows tile the panel exactly (the half-open shape — the
+/// row seam rides the upper row's end / the lower row's start).
+#[must_use]
+pub(crate) fn suggestion_target_at(
+    win_x: f64,
+    win_y: f64,
+    band: u32,
+    surface_width: u32,
+    rows: usize,
+) -> Option<usize> {
+    let panel = suggestion_panel_rect(band, surface_width, rows)?;
+    if win_x < panel.x as f64
+        || win_x >= (panel.x + panel.width as i32) as f64
+        || win_y < panel.y as f64
+        || win_y >= (panel.y + panel.height as i32) as f64
+    {
+        return None;
+    }
+    // The rows tile the panel exactly — the index stays inside; the min
+    // keeps the fractional-dust shape fail-closed (the D130 class).
+    let index = ((win_y - panel.y as f64) / SUGGESTION_ROW_HEIGHT as f64) as usize;
+    Some(index.min(rows - 1))
+}
+
+/// Paints the suggestion panel over the presented framebuffer (leg 151,
+/// D159): the rows tile the panel under the band — the unselected rows
+/// ride the plain fill, the selected row rides the highlight; the URL
+/// text rides the band's pixel-art glyph surface (the D158 ride) clipped
+/// to the panel. A zero band, an empty list, or a too-narrow window is a
+/// no-op (the injection-seam posture extends).
+pub(crate) fn paint_suggestions(
+    fb: &mut Framebuffer,
+    band: u32,
+    surface_width: u32,
+    suggestions: &[String],
+    selected: Option<usize>,
+) {
+    let Some(panel) = suggestion_panel_rect(band, surface_width, suggestions.len()) else {
+        return;
+    };
+    let scale = OMNIBOX_TEXT_SCALE;
+    let text_height = crate::band_font::GLYPH_HEIGHT * scale;
+    let text_y_offset = SUGGESTION_ROW_HEIGHT.saturating_sub(text_height) / 2;
+    for (index, url) in suggestions.iter().enumerate() {
+        let row = suggestion_row_rect(panel, index);
+        let fill = if selected == Some(index) {
+            suggestion_row_selected_color()
+        } else {
+            suggestion_row_color()
+        };
+        fb.fill_rect(row, fill);
+        let text_x = (row.x + OMNIBOX_PAD_X as i32) as u32;
+        let clip_right = (row.x + row.width as i32 - OMNIBOX_PAD_X as i32) as u32;
+        if clip_right <= text_x {
+            continue;
+        }
+        let text_y = (row.y + text_y_offset as i32) as u32;
+        crate::band_font::blit_text(
+            fb,
+            text_x,
+            text_y,
+            url,
+            omnibox_text_color(),
+            scale,
+            clip_right,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +897,202 @@ mod tests {
             fb.pixel(300, 14),
             Some(Color::TRANSPARENT),
             "a zero band paints no omnibox"
+        );
+    }
+
+    // --- The omnibox suggestions (leg 151, D159) ------------------------------
+    //
+    // The C4 second half ("visited state feeds omnibox suggestions"): the
+    // panel rides below the band while the omnibox is focused — the rows
+    // tile the panel exactly (the hit + the draw share the rects), the
+    // text rides the band's pixel-art glyph surface (the D158 ride).
+
+    #[test]
+    fn should_carry_the_recorded_suggestion_geometry() {
+        // The D159 design values: the 16 px row + the 8-row cap; the
+        // panel rides the omnibox's x/width starting at the band's
+        // bottom edge.
+        assert_eq!(
+            SUGGESTION_ROW_HEIGHT, 16,
+            "the row height is the design value"
+        );
+        assert_eq!(SUGGESTION_MAX_ROWS, 8, "the row cap is the design value");
+        assert_eq!(
+            suggestion_panel_rect(BAND_HEIGHT_PX, 640, 2),
+            Some(Rect::new(52, 28, 584, 32)),
+            "the panel rect under the band"
+        );
+        assert_eq!(
+            suggestion_panel_rect(BAND_HEIGHT_PX, 640, 0),
+            None,
+            "zero rows carry no panel"
+        );
+        assert_eq!(
+            suggestion_panel_rect(0, 640, 2),
+            None,
+            "a zero band is inert"
+        );
+        assert_eq!(
+            suggestion_panel_rect(BAND_HEIGHT_PX, 50, 2),
+            None,
+            "a too-narrow window carries no panel"
+        );
+        let panel = suggestion_panel_rect(BAND_HEIGHT_PX, 640, 2).expect("the panel rides");
+        assert_eq!(
+            suggestion_row_rect(panel, 0),
+            Rect::new(52, 28, 584, 16),
+            "the first row tiles the panel"
+        );
+        assert_eq!(
+            suggestion_row_rect(panel, 1),
+            Rect::new(52, 44, 584, 16),
+            "the second row tiles the panel"
+        );
+    }
+
+    #[test]
+    fn should_cap_the_suggestion_capacity_by_the_page_region() {
+        // 360 - 28 = 332 page rows → 20 rows fit → the cap rides 8.
+        assert_eq!(
+            suggestion_capacity(360, BAND_HEIGHT_PX),
+            8,
+            "the row cap rides"
+        );
+        // 60 - 28 = 32 page rows → exactly 2 rows fit.
+        assert_eq!(
+            suggestion_capacity(60, BAND_HEIGHT_PX),
+            2,
+            "the short page region caps the rows"
+        );
+        // The degenerate shape (no page extent) carries no capacity.
+        assert_eq!(
+            suggestion_capacity(28, BAND_HEIGHT_PX),
+            0,
+            "the degenerate surface carries no rows"
+        );
+        assert_eq!(
+            suggestion_capacity(360, 0),
+            8,
+            "a zero band leaves the full surface"
+        );
+    }
+
+    #[test]
+    fn should_resolve_suggestion_row_hits() {
+        // Two rows tile y 28..44 and 44..60 (half-open); the band rows
+        // above + the margins + the rows below resolve to nothing.
+        assert_eq!(
+            suggestion_target_at(300.0, 30.0, BAND_HEIGHT_PX, 640, 2),
+            Some(0),
+            "the first row's interior"
+        );
+        assert_eq!(
+            suggestion_target_at(300.0, 44.0, BAND_HEIGHT_PX, 640, 2),
+            Some(1),
+            "the row seam rides the second row"
+        );
+        assert_eq!(
+            suggestion_target_at(300.0, 59.0, BAND_HEIGHT_PX, 640, 2),
+            Some(1),
+            "the second row's last row"
+        );
+        assert_eq!(
+            suggestion_target_at(300.0, 60.0, BAND_HEIGHT_PX, 640, 2),
+            None,
+            "below the panel"
+        );
+        assert_eq!(
+            suggestion_target_at(300.0, 27.0, BAND_HEIGHT_PX, 640, 2),
+            None,
+            "above the panel (the band)"
+        );
+        assert_eq!(
+            suggestion_target_at(51.0, 30.0, BAND_HEIGHT_PX, 640, 2),
+            None,
+            "left of the panel"
+        );
+        assert_eq!(
+            suggestion_target_at(636.0, 30.0, BAND_HEIGHT_PX, 640, 2),
+            None,
+            "right of the panel"
+        );
+        assert_eq!(
+            suggestion_target_at(300.0, 30.0, 0, 640, 2),
+            None,
+            "a zero band is inert"
+        );
+        assert_eq!(
+            suggestion_target_at(300.0, 30.0, BAND_HEIGHT_PX, 640, 0),
+            None,
+            "zero rows resolve to nothing"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_suggestion_rows_with_the_selection() {
+        let mut fb = Framebuffer::new(640, 360);
+        paint_band(&mut fb, 640, BAND_HEIGHT_PX);
+        let rows = vec!["http://a.test/".to_string(), "http://b.test/".to_string()];
+        paint_suggestions(&mut fb, BAND_HEIGHT_PX, 640, &rows, Some(1));
+        // The unselected row rides the plain fill; the selected row the
+        // highlight.
+        assert_eq!(
+            fb.pixel(300, 30),
+            Some(suggestion_row_color()),
+            "the unselected row's fill"
+        );
+        assert_eq!(
+            fb.pixel(300, 50),
+            Some(suggestion_row_selected_color()),
+            "the selected row's highlight"
+        );
+        // The text ink rides the pen: row 0's 'h' (the left stem, the
+        // top row) at (56, 31); the selected row's 'h' at (56, 47).
+        assert_eq!(
+            fb.pixel(56, 31),
+            Some(omnibox_text_color()),
+            "the first row's glyph"
+        );
+        assert_eq!(
+            fb.pixel(56, 47),
+            Some(omnibox_text_color()),
+            "the selected row's glyph"
+        );
+        // The band rides above the panel; the rows below stay untouched.
+        assert_eq!(
+            fb.pixel(300, 27),
+            Some(band_color()),
+            "the band rides above the panel"
+        );
+        assert_eq!(
+            fb.pixel(300, 60),
+            Some(Color::TRANSPARENT),
+            "the rows below the panel are untouched"
+        );
+        assert_ne!(
+            suggestion_row_color(),
+            suggestion_row_selected_color(),
+            "the highlight differs from the plain fill"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_band_0_suggestion_panel_as_a_no_op() {
+        // The band-0 shape (the test helpers + the headless-windowed
+        // state) paints no panel — the injection-seam posture extends;
+        // an empty list paints nothing either.
+        let mut fb = Framebuffer::new(640, 360);
+        paint_suggestions(&mut fb, 0, 640, &["http://a.test/".to_string()], None);
+        assert_eq!(
+            fb.pixel(300, 28),
+            Some(Color::TRANSPARENT),
+            "a zero band paints no panel"
+        );
+        paint_suggestions(&mut fb, BAND_HEIGHT_PX, 640, &[], None);
+        assert_eq!(
+            fb.pixel(300, 28),
+            Some(Color::TRANSPARENT),
+            "an empty list paints no panel"
         );
     }
 }
