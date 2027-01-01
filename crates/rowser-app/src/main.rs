@@ -32,6 +32,7 @@ mod crash;
 mod default_page;
 mod form;
 mod hit;
+mod media;
 mod page;
 mod render_page;
 mod sample;

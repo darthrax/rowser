@@ -31,6 +31,10 @@ rowser-script = { path = "../rowser-script" }
 # click→navigate wiring rides (docs/decisions.md D68) — the shell owns wall
 # time and the cookie jar's lifetime over the net stack.
 rowser-shell = { path = "../rowser-shell" }
+# Our own media crate (Phase 5 — plan §2's crate table): the host wiring
+# drives the realm's pending media loads through the D169 source seam +
+# the D171 pipeline (docs/decisions.md D173).
+rowser-media = { path = "../rowser-media" }
 # Our own net stack (Tier-C policy over the Tier-A connector seam): the
 # URL model the navigation surface resolves link hrefs against (D65/D68).
 rowser-net = { path = "../rowser-net" }

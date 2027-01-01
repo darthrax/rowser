@@ -150,6 +150,7 @@ use crate::crash::contain_tab_work;
 use crate::default_page;
 use crate::form::{FormKey, FormState, ToggleKind};
 use crate::hit::{self, FocusState, RunPath};
+use crate::media;
 use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 use crate::scroll::{ScrollInput, ScrollState};
 use crate::submit;
@@ -393,6 +394,12 @@ struct WindowApp {
     /// live; they die with the realm (the realm restarts per navigation
     /// — the D94 posture).
     ws_sessions: Vec<WsSession>,
+    /// The media host state (leg 165, D173 — the Phase 5 host-wiring leg):
+    /// the per-realm drive record + the clock base — the window-level
+    /// state that dies with the realm swap (the D100 ws_sessions
+    /// precedent — the reset rides the three realm-restart sites; the
+    /// per-tab survival rides a recorded refinement).
+    media_host: media::MediaHostState,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
     scroll: ScrollState,
@@ -598,11 +605,108 @@ impl WindowApp {
         if self.drain_navigations() {
             return;
         }
+        // D173: the media host wiring — the tick discovers the realm's
+        // media elements (the D172 discovery seam), advances the playing
+        // postures' clock, and drives the pending loads through the
+        // D169/D170/D171 layers (the feed seams carry the metadata + the
+        // clock back). The realm→layout sync rides after it — the media
+        // events' listener writes land on the presented page.
+        self.tick_media(elapsed_ms);
         // D83: the realm→layout sync — the DOM writes the tick's steps
         // made (timer/fetch/XHR handler writes, the classList surface)
         // ride the page: the snapshot's signature gate decides the
         // re-layout.
         self.sync_realm_to_page();
+    }
+
+    /// One windowed media host pass (leg 165, D173): the discovery pass
+    /// (the D172 load-intent read) over the realm's media elements; the
+    /// clock pass advances the playing postures over the tick delta (the
+    /// D172 advance-time feed — the snapshot pre-dates the load pass, so
+    /// an autoplay element starts at zero this pass and rides the next
+    /// tick's delta); the load pass drives the pending loads through the
+    /// D169/D170/D171 layers and feeds the decoder duration back through
+    /// the D172 metadata seam (autoplay starts playback at the feed —
+    /// the D167 shape).
+    ///
+    /// Report-and-continue (the D26 posture): a failing step reports and
+    /// the window survives; a stale tree-order index fail-closes the
+    /// feed (the D172 recorded index-shape refinement — the enumeration
+    /// re-walks per feed call).
+    fn tick_media(&mut self, elapsed_ms: u64) {
+        // The discovery pass (the D172 seam's read side).
+        let intents = {
+            let Some(script) = self.script.as_mut() else {
+                return;
+            };
+            match script.media_load_intents() {
+                Ok(intents) => intents,
+                Err(err) => {
+                    eprintln!("rowser-app: the media tick could not read the load intents ({err})");
+                    return;
+                }
+            }
+        };
+        if intents.is_empty() {
+            // The clock base still rides every pass (a later pass may add
+            // elements — the delta stays honest).
+            self.media_host.clock_delta_seconds(elapsed_ms);
+            return;
+        }
+        // The clock pass: the playing postures over the tick delta.
+        let delta = self.media_host.clock_delta_seconds(elapsed_ms);
+        if delta > 0.0 {
+            let playing: Vec<usize> = intents
+                .iter()
+                .filter(|intent| intent.state == "playing")
+                .map(|intent| intent.which)
+                .collect();
+            if let Some(script) = self.script.as_mut() {
+                for which in playing {
+                    if let Err(err) = script.media_advance_time(which, delta) {
+                        eprintln!(
+                            "rowser-app: the media tick could not advance element {which} ({err})"
+                        );
+                    }
+                }
+            }
+        }
+        // The load pass: the pending loads drive through the Phase 5
+        // layers; the decoder duration feeds the metadata seam.
+        for intent in &intents {
+            if intent.state != "loading" {
+                continue;
+            }
+            let Some(src) = intent.src.as_deref().filter(|src| !src.trim().is_empty()) else {
+                continue;
+            };
+            if !self.media_host.should_drive(intent.which, src) {
+                continue;
+            }
+            let outcome = {
+                let client = self.navigation.as_mut().map(Navigation::client_mut);
+                media::drive_load(intent, self.base_url.as_ref(), client, wall_now_ms())
+            };
+            match outcome {
+                Ok(duration) => {
+                    let Some(script) = self.script.as_mut() else {
+                        break;
+                    };
+                    match script.media_note_metadata(intent.which, duration) {
+                        Ok(()) => self.media_host.note_settled(intent.which),
+                        Err(err) => {
+                            eprintln!(
+                                "rowser-app: the media tick could not feed element {}'s metadata ({err})",
+                                intent.which
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("rowser-app: the media tick could not drive {src:?} ({err})");
+                }
+            }
+        }
     }
 
     /// One windowed realm→layout sync pass (leg 75, D83): snapshot the
@@ -3652,8 +3756,10 @@ impl WindowApp {
         }
         // D100: the realm restarts per navigation — the live WebSocket
         // sessions die with it (the D94 posture; the recorded refinement:
-        // no cross-navigation survival).
+        // no cross-navigation survival). D173: the media host state dies
+        // with the realm too (the same posture extends).
         self.ws_sessions.clear();
+        self.media_host.reset();
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
@@ -4026,8 +4132,10 @@ impl WindowApp {
         self.drop_omnibox_focus();
         // The realm restarts per tab switch (the D100 posture extends —
         // the live WebSocket sessions die with the presented page; the
-        // per-tab survival rides a recorded refinement).
+        // per-tab survival rides a recorded refinement). D173: the media
+        // host state dies with the switch too (the same posture extends).
         self.ws_sessions.clear();
+        self.media_host.reset();
         let index = self.active_tab;
         let page;
         let script;
@@ -4765,8 +4873,10 @@ impl WindowApp {
             }
         };
         // The realm restarts per navigation (the D94/D100 posture): the
-        // live WebSocket sessions die with the presented page.
+        // live WebSocket sessions die with the presented page. D173: the
+        // media host state dies with the realm too.
         self.ws_sessions.clear();
+        self.media_host.reset();
         // D79/D84: the outgoing realm's queued writes drain under their
         // origin before the swap (the apply_navigated_result posture).
         let mut outgoing = self.script.take();
@@ -6656,6 +6766,7 @@ pub(crate) fn run(
         downloads_dir,
         ws_connector,
         ws_sessions: Vec::new(),
+        media_host: media::MediaHostState::new(),
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -6881,6 +6992,7 @@ pub(crate) fn run_wpt(
         downloads_dir: None,
         ws_connector: None,
         ws_sessions: Vec::new(),
+        media_host: media::MediaHostState::new(),
         scroll: resolved.scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -7095,6 +7207,7 @@ mod tests {
             downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
+            media_host: media::MediaHostState::new(),
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -13603,6 +13716,7 @@ mod tests {
             downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
+            media_host: media::MediaHostState::new(),
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -13988,6 +14102,7 @@ mod tests {
             downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
+            media_host: media::MediaHostState::new(),
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -14772,6 +14887,7 @@ mod tests {
             downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
+            media_host: media::MediaHostState::new(),
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -16273,6 +16389,7 @@ mod tests {
             downloads_dir: None,
             ws_connector: None,
             ws_sessions: Vec::new(),
+            media_host: media::MediaHostState::new(),
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -16972,6 +17089,307 @@ mod tests {
             visits.len(),
             1,
             "the recovery navigation records its visit: {visits:?}"
+        );
+    }
+
+    // --- the media host wiring (leg 165, D173) ----------------------------
+
+    /// Builds one RIFF chunk: the 4-byte tag + the little-endian size +
+    /// the body (+ one padding byte when the body is odd — the RIFF
+    /// word-alignment rule — the D168/D171 fixture shape).
+    fn wav_chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = tag.to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// A minimal valid 16-bit mono 8 kHz WAV carrying exactly one second
+    /// of data (8,000 frames = 16,000 bytes — the D171 fixture shape).
+    fn one_second_wav() -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM format tag
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&8_000u32.to_le_bytes()); // sample rate
+        fmt.extend_from_slice(&16_000u32.to_le_bytes()); // byte rate
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // block align
+        fmt.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        let mut body = b"WAVE".to_vec();
+        body.extend_from_slice(&wav_chunk(b"fmt ", &fmt));
+        body.extend_from_slice(&wav_chunk(b"data", &vec![0u8; 16_000]));
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Standard-alphabet base64 (the D169 wiring-pin shape).
+    fn base64_of(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPHABET[(triple >> 18) as usize] as char);
+            out.push(ALPHABET[((triple >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[((triple >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(triple & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    /// A one-second WAV as a `data:` URL with the inline mediatype (the
+    /// v0 end-to-end proof shape — the fetched-resource mediatype seam
+    /// has not landed — the D170/D171 recorded refinement).
+    fn data_url_wav() -> String {
+        format!("data:audio/wav;base64,{}", base64_of(&one_second_wav()))
+    }
+
+    /// Evaluates `source` on the app's realm (the test seam — the pins
+    /// read the JS-observable element state).
+    fn eval_app(app: &mut WindowApp, source: &str) -> ScriptValue {
+        app.script
+            .as_mut()
+            .expect("the windowed app owns a script surface")
+            .evaluate(source)
+            .unwrap_or_else(|err| panic!("valid source expected: {err:?}"))
+    }
+
+    /// A 404 raw response (the failed-media-fetch test shape).
+    fn not_found_response() -> Vec<u8> {
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+    }
+
+    #[test]
+    fn should_drive_a_data_url_media_load_through_the_tick() {
+        // The client-less posture: the file/default entries carry no
+        // navigation surface — the data: band rides it (the D173 reshape).
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        eval_app(
+            &mut app,
+            "var v = document.getElementById('v'); window.__got = ''; \
+             v.addEventListener('loadstart', function () { window.__got += 'loadstart'; }); \
+             v.addEventListener('loadedmetadata', function () { window.__got += ',loadedmetadata'; });",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("loadstart,loadedmetadata".to_owned()),
+            "the tick drives the pending load: the seeded loadstart + the \
+             metadata feed's loadedmetadata deliver (the D172 feed seam)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').duration"),
+            ScriptValue::Number(1.0),
+            "the decoder duration feeds the element (the D171 pipeline)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(true),
+            "the element rides paused after the metadata (no autoplay)"
+        );
+    }
+
+    #[test]
+    fn should_start_playback_when_autoplay_rides_the_data_url_load() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\" autoplay></video>",
+            data_url_wav()
+        ));
+        eval_app(
+            &mut app,
+            "var v = document.getElementById('v'); window.__got = ''; \
+             v.addEventListener('play', function () { window.__got += 'play'; });",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(false),
+            "autoplay starts playback at the metadata seam (the D167 shape)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("play".to_owned()),
+            "the play event delivers"
+        );
+    }
+
+    #[test]
+    fn should_advance_the_clock_and_fire_ended_for_a_playing_element() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        eval_app(
+            &mut app,
+            "var v = document.getElementById('v'); window.__got = ''; \
+             v.addEventListener('timeupdate', function () { window.__got += 'timeupdate'; }); \
+             v.addEventListener('ended', function () { window.__got += ',ended'; });",
+        );
+        // The first tick drives the load (the metadata feed — paused);
+        // the play rides between ticks; the second advances the
+        // one-second clock to the end.
+        app.tick_scripts_at(0);
+        eval_app(&mut app, "document.getElementById('v').play();");
+        app.tick_scripts_at(1000);
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("timeupdate,ended".to_owned()),
+            "the clock advance fires the timeupdate + the end fires ended"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').currentTime"),
+            ScriptValue::Number(1.0),
+            "the position clamps at the duration (the D167 end shape)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(true),
+            "the ended posture reads paused (the D167 shape)"
+        );
+    }
+
+    #[test]
+    fn should_restart_at_zero_without_ended_when_loop_rides() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\" autoplay loop></video>",
+            data_url_wav()
+        ));
+        eval_app(
+            &mut app,
+            "var v = document.getElementById('v'); window.__got = ''; \
+             v.addEventListener('ended', function () { window.__got += 'ended'; }); \
+             v.addEventListener('timeupdate', function () { window.__got += 'timeupdate'; });",
+        );
+        app.tick_scripts_at(0);
+        app.tick_scripts_at(1500);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').currentTime"),
+            ScriptValue::Number(0.0),
+            "the loop restarts at zero (the D167 shape — the remainder does \
+             not carry)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(false),
+            "playback keeps playing across the loop"
+        );
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("timeupdate".to_owned()),
+            "the loop fires the timeupdate without the ended"
+        );
+    }
+
+    #[test]
+    fn should_not_redrive_a_failed_media_source() {
+        let (mock, captured) =
+            NavMock::new_raw(&[("http://media.test/tone.wav", not_found_response())]);
+        let mut app = app_navigating(
+            "<video id=\"v\" src=\"http://media.test/tone.wav\"></video>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        app.tick_scripts_at(0);
+        assert_eq!(
+            captured
+                .lock()
+                .expect("the recorder mutex is not poisoned")
+                .len(),
+            1,
+            "the failed source's drive record stops the re-drive (the \
+             fail-closed posture keeps the loading gate — the tick would \
+             otherwise re-fetch every pass)"
+        );
+        assert_eq!(
+            eval_app(
+                &mut app,
+                "Number.isNaN(document.getElementById('v').duration)"
+            ),
+            ScriptValue::Boolean(true),
+            "the failed load leaves the element in the loading gate (the \
+             recorded no-error-posture shape)"
+        );
+    }
+
+    #[test]
+    fn should_redrive_when_the_source_changes() {
+        let (mock, captured) = NavMock::new_raw(&[
+            ("http://media.test/a.wav", not_found_response()),
+            ("http://media.test/b.wav", not_found_response()),
+        ]);
+        let mut app = app_navigating(
+            "<video id=\"v\" src=\"http://media.test/a.wav\"></video>",
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        eval_app(
+            &mut app,
+            "document.getElementById('v').src = 'http://media.test/b.wav';",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            captured
+                .lock()
+                .expect("the recorder mutex is not poisoned")
+                .len(),
+            2,
+            "the changed source rides a re-drive (the D167 re-set reloads)"
+        );
+    }
+
+    #[test]
+    fn should_redrive_an_identical_source_after_a_settled_load() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').duration"),
+            ScriptValue::Number(1.0),
+            "the first drive settles (the metadata feeds)"
+        );
+        // The identical re-set reloads (the D167 shape — the posture
+        // returns to the loading gate); the settled record rides the
+        // re-drive.
+        eval_app(
+            &mut app,
+            "var v = document.getElementById('v'); v.src = v.src;",
+        );
+        assert_eq!(
+            eval_app(
+                &mut app,
+                "Number.isNaN(document.getElementById('v').duration)"
+            ),
+            ScriptValue::Boolean(true),
+            "the re-set returns the element to the loading gate (the \
+             duration unknown)"
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').duration"),
+            ScriptValue::Number(1.0),
+            "the settled record's identical source rides the re-drive (the \
+             D167 re-set reloads — the browser shape)"
         );
     }
 }

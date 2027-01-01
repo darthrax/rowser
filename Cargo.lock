@@ -2296,6 +2296,7 @@ dependencies = [
  "rowser-css",
  "rowser-dom",
  "rowser-layout",
+ "rowser-media",
  "rowser-net",
  "rowser-render",
  "rowser-script",
