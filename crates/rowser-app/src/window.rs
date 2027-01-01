@@ -104,6 +104,7 @@ use rowser_script::{
 use rowser_shell::{NavError, Navigation, NavigationResult};
 use rowser_storage::{Storage, StorageError};
 use rowser_ui::bookmarks::{
+    DELETE_FORM_ACTION as BOOKMARK_DELETE_FORM_ACTION,
     SEARCH_FORM_ACTION as BOOKMARK_SEARCH_FORM_ACTION,
     SEARCH_QUERY_FIELD as BOOKMARK_SEARCH_QUERY_FIELD,
 };
@@ -257,10 +258,10 @@ struct WindowApp {
     /// Whether the window presents the internal bookmark listing page
     /// (leg 133, D140 — features.md C5's listing half): the page builds
     /// from the D139 bookmark store and the form submissions intercept —
-    /// the search form re-renders the listing instead of navigating (the
-    /// page is internal: no fetch target). `false` for every
-    /// document-source page; a navigation resets it (the listing never
-    /// outlives the page that built from it).
+    /// the search and the per-row delete forms re-render the listing
+    /// instead of navigating (the page is internal: no fetch target).
+    /// `false` for every document-source page; a navigation resets it
+    /// (the listing never outlives the page that built from it).
     bookmarks_page: bool,
     /// The presented document's enforced Content Security Policy (leg 74,
     /// D82): delivered from the document's response headers, reset on
@@ -1484,9 +1485,9 @@ impl WindowApp {
             self.submit_history_form(facts);
             return;
         }
-        // D140: the internal bookmark page's forms never navigate — the
-        // search intercept re-renders the listing (the same internal-page
-        // posture as the history listing).
+        // D140/D141: the internal bookmark page's forms never navigate —
+        // the search/delete intercepts re-render the listing (the same
+        // internal-page posture as the history listing).
         if self.bookmarks_page {
             self.submit_bookmarks_form(facts);
             return;
@@ -1681,9 +1682,14 @@ impl WindowApp {
     }
 
     /// Handles one form submission on the internal bookmark listing page
-    /// (D140): the search action re-renders the listing for the submitted
-    /// query. The action token decides (the generated document's search
-    /// form carries the `rowser_ui::bookmarks` constant — the single
+    /// (D140/D141): the search action re-renders the listing for the
+    /// submitted query; the per-row delete action (the
+    /// [`BOOKMARK_DELETE_FORM_ACTION`] token + `:` + the bookmark's
+    /// ULID id — the hidden input does not submit, the D71 v0 limit, so
+    /// the id rides the action itself) removes the row by id and
+    /// re-renders (the D138 clear-form sibling shape — fail-open on the
+    /// store call). The action token decides (the generated document's
+    /// forms carry the `rowser_ui::bookmarks` constants — the single
     /// source); an unknown or missing token reports and the page survives
     /// (the D26 posture — the D138 sibling shape). The listing carries no
     /// clear form (the D139 store has no bookmark clear-all surface).
@@ -1706,10 +1712,42 @@ impl WindowApp {
                     });
                 self.present_bookmarks_listing(query.as_deref());
             }
-            Some(other) => eprintln!(
-                "rowser-app: the bookmark page's form carried an unknown action ({other}); \
-                 the page survives"
-            ),
+            Some(action) => {
+                if let Some(id) = action
+                    .strip_prefix(BOOKMARK_DELETE_FORM_ACTION)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                {
+                    if id.is_empty() {
+                        eprintln!(
+                            "rowser-app: the bookmark page's delete action carried no id; \
+                             the page survives"
+                        );
+                    } else {
+                        match self.storage.as_ref() {
+                            Some(store) => {
+                                if let Err(err) = store.remove_bookmark(id) {
+                                    eprintln!(
+                                        "rowser-app: removing the bookmark failed ({err}); \
+                                         the listing re-renders from the store's state"
+                                    );
+                                }
+                            }
+                            None => {
+                                eprintln!(
+                                    "rowser-app: the bookmark listing carries no store (the \
+                                     open already reported); the listing re-renders"
+                                );
+                            }
+                        }
+                        self.present_bookmarks_listing(None);
+                    }
+                } else {
+                    eprintln!(
+                        "rowser-app: the bookmark page's form carried an unknown action \
+                         ({action}); the page survives"
+                    );
+                }
+            }
             None => eprintln!(
                 "rowser-app: the bookmark page's form carried no action; the page survives"
             ),
@@ -9305,5 +9343,87 @@ mod tests {
             "the editing key never bookmarks"
         );
         assert!(app.focus.focused().is_some(), "the focus survives the edit");
+    }
+
+    #[test]
+    fn should_remove_the_bookmark_on_the_delete_action() {
+        // The delete intercept (D141): the row delete form's action
+        // token carries the bookmark's ULID id after the
+        // [`BOOKMARK_DELETE_FORM_ACTION`] prefix (the hidden input does
+        // not submit — the D71 v0 limit — so the id rides the action
+        // itself). The intercept removes the row by id and re-renders
+        // the listing — no fetch rides the form.
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", Some("A page"), 0);
+        seed_bookmark(&store, "https://example.test/b", None, 0);
+        let seeded = store.bookmarks(10).expect("the seed must land").clone();
+        assert_eq!(seeded.len(), 2, "both bookmarks seed");
+        // The newest-first order (D139): the first row is `b`.
+        let drop_id = seeded[0].id.clone();
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        app.submit_bookmarks_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{BOOKMARK_DELETE_FORM_ACTION}:{drop_id}")),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let remaining = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(remaining.len(), 1, "the removed row is gone");
+        assert_eq!(
+            remaining[0].url, "https://example.test/a",
+            "the survivor rides"
+        );
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("https://example.test/a"),
+            "the re-rendered listing carries the survivor: {text}"
+        );
+        assert!(
+            !text.contains("https://example.test/b"),
+            "the re-rendered listing drops the removed row: {text}"
+        );
+    }
+
+    #[test]
+    fn should_survive_a_delete_action_that_carries_no_id() {
+        // The empty-id guard (D141): the delete action
+        // `rowser-bookmarks:delete:` carries no id after the colon —
+        // the intercept reports and the page survives (the D26 posture:
+        // no store call, no re-render).
+        let store = memory_store();
+        seed_bookmark(&store, "https://example.test/a", None, 0);
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = bookmarks_app(store, Some(Navigation::new(mock)));
+        app.submit_bookmarks_form(&rowser_layout::FormFacts {
+            form_index: 0,
+            action: Some(format!("{BOOKMARK_DELETE_FORM_ACTION}:")),
+            method: None,
+        });
+        assert!(
+            recorded(&captured).is_empty(),
+            "the internal form never navigates"
+        );
+        let bookmarks = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .bookmarks(10)
+            .expect("the listing must land");
+        assert_eq!(bookmarks.len(), 1, "the store stays untouched");
+        let text = document_text(app.page.expect("the page must survive").document());
+        assert!(
+            text.contains("https://example.test/a"),
+            "the presented listing survives: {text}"
+        );
     }
 }

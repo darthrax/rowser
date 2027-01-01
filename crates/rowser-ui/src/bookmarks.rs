@@ -3,7 +3,8 @@
 //! bookmark page rides. It maps the D139 bookmark store's rows
 //! ([`Bookmark`]) onto the document the windowed presentation builds —
 //! the row label (the title with the URL fallback) and the escaped
-//! listing HTML (the search form + the bookmark rows + the empty state).
+//! listing HTML (the search form + the bookmark rows with their
+//! per-row delete forms + the empty state).
 //!
 //! The layer stays pure (the D86/D88/D138 pure-helper precedent): the
 //! store's rows in, strings out — no store handle, no FS/IO, no windowed
@@ -31,13 +32,22 @@ pub const SEARCH_FORM_ACTION: &str = "rowser-bookmarks:search";
 /// document).
 pub const SEARCH_QUERY_FIELD: &str = "q";
 
+/// The per-row delete form's action token (the D140 sibling of
+/// [`SEARCH_FORM_ACTION`]): the row's delete form carries
+/// `"{DELETE_FORM_ACTION}:{id}"` — the bookmark's ULID id rides the
+/// action token itself, because the engine's form-data collection does
+/// not submit hidden inputs (the D71 recorded limit — the row carries no
+/// visible id field). The app's intercept strips the prefix and removes
+/// the row by id (the D138 clear-form sibling shape).
+pub const DELETE_FORM_ACTION: &str = "rowser-bookmarks:delete";
+
 /// One bookmark listing row: the display shape mapped from a D139
 /// [`Bookmark`] (the fields ride as-is — the D139 opaque posture
 /// extends; no normalization).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookmarkEntry {
-    /// The bookmark's ULID id, as recorded (the row carries it for the
-    /// future per-row surfaces — the v0 listing does not read it).
+    /// The bookmark's ULID id, as recorded (the row's delete form rides
+    /// it in its action token — the D141 per-row delete affordance).
     pub id: String,
     /// The bookmarked URL, as recorded (the row's anchor target).
     pub url: String,
@@ -98,8 +108,10 @@ pub fn entries_from_bookmarks(bookmarks: &[Bookmark]) -> Vec<BookmarkEntry> {
 ///   query survives the re-render);
 /// - one row per entry — the anchor (the label over the
 ///   [`BookmarkEntry::label`] fallback), the URL line (only when the
-///   title differs), and the formatted time — or the empty-state band
-///   when there are none.
+///   title differs), the formatted time, and the per-row delete form
+///   (the [`DELETE_FORM_ACTION`] token + the row's id — the app's
+///   intercept removes the row by id) — or the empty-state band when
+///   there are none.
 ///
 /// The URL, title, and query ride escaped (the `&`/`<`/`>`/`"` character
 /// references — the tokenizer decodes them back at parse time, so the
@@ -119,6 +131,9 @@ pub fn entries_from_bookmarks(bookmarks: &[Bookmark]) -> Vec<BookmarkEntry> {
 /// let html = rowser_ui::bookmarks::listing_html(&entries, None);
 /// assert!(html.contains("<a href=\"https://example.test/a\">A page</a>"));
 /// assert!(html.contains("2025-01-01 00:00:00"));
+/// assert!(html.contains(
+///     "action=\"rowser-bookmarks:delete:01JR0000000000000000000000\""
+/// ));
 /// ```
 #[must_use]
 pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
@@ -145,6 +160,12 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
                 "    <p class=\"time\">{}</p>\n",
                 crate::history::escape_html(&entry.time_text())
             ));
+            rows.push_str(&format!(
+                "    <form class=\"delete\" method=\"get\" action=\"{DELETE_FORM_ACTION}:{}\">\n",
+                crate::history::escape_html(&entry.id)
+            ));
+            rows.push_str("      <button type=\"submit\">REMOVE</button>\n");
+            rows.push_str("    </form>\n");
             rows.push_str("  </div>\n");
         }
     }
@@ -167,6 +188,7 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
   .bookmark {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px; margin-bottom: 16px }}
   .bookmark a {{ font-size: 16px; color: #1a237e }}
   .bookmark p {{ font-size: 12px; margin: 4px 0 0 }}
+  .delete {{ margin: 8px 0 0 }}
   .empty {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px }}
   .empty p {{ font-size: 14px; margin: 0 }}
 </style>
@@ -191,14 +213,21 @@ pub fn listing_html(entries: &[BookmarkEntry], query: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BookmarkEntry, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD, entries_from_bookmarks, listing_html,
+        BookmarkEntry, DELETE_FORM_ACTION, SEARCH_FORM_ACTION, SEARCH_QUERY_FIELD,
+        entries_from_bookmarks, listing_html,
     };
     use rowser_storage::Bookmark;
 
     /// Builds a bookmark with the given fields (the test fixture shape).
     fn bookmark(url: &str, title: Option<&str>, created_at_ms: u64) -> Bookmark {
+        bookmark_with_id("01JR0000000000000000000000", url, title, created_at_ms)
+    }
+
+    /// Builds a bookmark with an explicit id (the test fixture shape for
+    /// the row-delete affordance — the id rides the delete form's action).
+    fn bookmark_with_id(id: &str, url: &str, title: Option<&str>, created_at_ms: u64) -> Bookmark {
         Bookmark {
-            id: "01JR0000000000000000000000".to_owned(),
+            id: id.to_owned(),
             url: url.to_owned(),
             title: title.map(str::to_owned),
             created_at_ms,
@@ -348,6 +377,89 @@ mod tests {
         assert!(
             html.contains(&format!("action=\"{SEARCH_FORM_ACTION}\"")),
             "the search form: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_a_delete_form_per_row() {
+        // The row delete affordance (the D140 sibling shape): every
+        // bookmark row carries a delete form whose action rides the
+        // [`DELETE_FORM_ACTION`] token followed by `:` and the row's
+        // ULID id (the engine's form-data collection does not submit
+        // hidden inputs — the D71 recorded limit — so the id rides the
+        // action token itself), and the REMOVE submit button triggers
+        // it.
+        let entries = entries_from_bookmarks(&[
+            bookmark_with_id(
+                "01JR0000000000000000000001",
+                "https://example.test/a",
+                Some("A page"),
+                0,
+            ),
+            bookmark_with_id(
+                "01JR0000000000000000000002",
+                "https://example.test/b",
+                None,
+                86_400_000,
+            ),
+        ]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!(
+                "action=\"{DELETE_FORM_ACTION}:01JR0000000000000000000001\""
+            )),
+            "the first row's delete action carries its id: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "action=\"{DELETE_FORM_ACTION}:01JR0000000000000000000002\""
+            )),
+            "the second row's delete action carries its id: {html}"
+        );
+        assert_eq!(
+            html.matches("class=\"delete\"").count(),
+            2,
+            "one delete form per row: {html}"
+        );
+        assert_eq!(
+            html.matches(">REMOVE</button>").count(),
+            2,
+            "the REMOVE submit button rides per row: {html}"
+        );
+    }
+
+    #[test]
+    fn should_escape_the_id_in_the_delete_action() {
+        // The id rides escaped like every other document-sourced string
+        // (the D138 escape shape — the store's ULIDs are alphanumeric,
+        // but the listing escapes what it emits).
+        let entries = entries_from_bookmarks(&[bookmark_with_id(
+            "01JR\"<x>",
+            "https://example.test/a",
+            None,
+            0,
+        )]);
+        let html = listing_html(&entries, None);
+        assert!(
+            html.contains(&format!(
+                "action=\"{DELETE_FORM_ACTION}:01JR&quot;&lt;x&gt;\""
+            )),
+            "the escaped id rides the action: {html}"
+        );
+    }
+
+    #[test]
+    fn should_carry_no_delete_form_in_the_empty_state() {
+        // The empty state carries no rows, so no delete form rides (the
+        // search form still rides — the D138/D140 shape).
+        let html = listing_html(&[], None);
+        assert!(
+            !html.contains("<form class=\"delete\"") && !html.contains("REMOVE"),
+            "no delete form on the empty listing (the CSS rule may ride): {html}"
+        );
+        assert!(
+            html.contains(SEARCH_FORM_ACTION),
+            "the search form still rides: {html}"
         );
     }
 }
