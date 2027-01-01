@@ -2078,6 +2078,21 @@ impl WindowApp {
         self.focus = FocusState::new();
         self.form = FormState::new();
         self.present();
+        // D137: the recording site — the presented navigation is a
+        // history visit (the D136 store's first consumer). The title
+        // rides the presented document's first `title` element (the
+        // parse-time title — a script-mutated title is a recorded
+        // refinement); the swap above moved the page into the windowed
+        // state, so the read rides `self.page`.
+        let visit_title = self
+            .page
+            .as_ref()
+            .and_then(|page| document_title(page.document()));
+        record_history_visit(
+            self.storage.as_ref(),
+            self.base_url.as_ref(),
+            visit_title.as_deref(),
+        );
     }
 
     /// Rebuilds the display list with the current focus, caret, and
@@ -2644,6 +2659,70 @@ fn bind_page_cookies(
     Some(url.host.clone())
 }
 
+/// Extracts the presented document's title (D137 — the history
+/// recording's title source): the text of the **first** `title`
+/// element in document order (the D107 realm-side walk shape — the
+/// whole tree; the v0 parser synthesizes no head/body, so the walk
+/// recurses), `None` when the document carries no `title` element.
+/// The text is the element's `text_content` (the D32 shape — direct
+/// text children, character references decoded; the recorded
+/// refinement: nested markup and surrounding whitespace ride as-is —
+/// no trim).
+fn document_title(document: &rowser_dom::Document) -> Option<String> {
+    fn walk(node: &rowser_dom::Node) -> Option<String> {
+        match node {
+            rowser_dom::Node::Element(element) => {
+                if element.name == "title" {
+                    return Some(element.text_content());
+                }
+                element.children.iter().find_map(walk)
+            }
+            rowser_dom::Node::Text(_)
+            | rowser_dom::Node::Doctype(_)
+            | rowser_dom::Node::Comment(_) => None,
+        }
+    }
+    document.children.iter().find_map(walk)
+}
+
+/// Records one visit of the presented page (D137 — the D136 history
+/// store's first consumer): the site key is the URL's host (the
+/// D136-recorded v0 producer shape — the eTLD+1/registrable-domain
+/// refinement rides the D85/D86 site-rule map), the wall time is
+/// host-driven (the D68 posture), and the title rides the caller's
+/// read of the presented document.
+///
+/// Fail-open gates (the D26/D79 postures): no base URL (the
+/// file/default entries — no URL to attribute), an empty host (the
+/// opaque shape — the D56 fail-closed class; the parser rejects empty
+/// hosts, so the gate rides defensive), or an absent store (the open
+/// already reported) records nothing. A failed record reports and the
+/// window survives (the D26 posture).
+fn record_history_visit(storage: Option<&Storage>, url: Option<&Url>, title: Option<&str>) {
+    let Some(url) = url else {
+        // The file/default entries carry no URL to attribute (the D79
+        // rationale extends — no origin, no binding, no visit).
+        return;
+    };
+    if url.host.is_empty() {
+        // The opaque shape carries no host to attribute (the D56
+        // fail-closed class — the parser rejects empty hosts, so this
+        // gate rides defensive).
+        return;
+    }
+    let Some(storage) = storage else {
+        // The store open already reported (the D26 degrade) — the visit
+        // records nowhere; the window survives.
+        return;
+    };
+    let url_text = url.to_string();
+    if let Err(err) = storage.record_visit(&url_text, &url.host, title, wall_now_ms()) {
+        eprintln!(
+            "rowser-app: the visit to {url_text} did not record ({err}); the window survives"
+        );
+    }
+}
+
 /// One storage-drain pass (D79): take the realm's queued writes and apply
 /// them — local writes to the store under the bound origin, session
 /// writes to the app's per-run session map (origin-keyed). The tick
@@ -3051,6 +3130,20 @@ pub(crate) fn run(
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         framebuffer,
     };
+    // D137: the URL entry's initial page records its visit — the same
+    // recording-site shape the in-window navigation rides (the
+    // file/default entries carry no base URL and record nothing — the
+    // D79 rationale extends; the store opened with the script surface
+    // above, so the URL entry's store is already open here).
+    let visit_title = app
+        .page
+        .as_ref()
+        .and_then(|page| document_title(page.document()));
+    record_history_visit(
+        app.storage.as_ref(),
+        app.base_url.as_ref(),
+        visit_title.as_deref(),
+    );
     if let Some(deadline) = app.deadline {
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
@@ -5868,7 +5961,7 @@ mod tests {
 
     #[test]
     fn should_deliver_the_csp_headers_and_reset_them_per_document() {
-        let mut app = app_over("<b>AB</b>");
+        let mut app = app_over_with("<b>AB</b>", None, Some(memory_store()), BTreeMap::new());
         app.apply_navigated_result(navigation_result_with_headers(&[
             ("Content-Security-Policy", "default-src 'self'"),
             ("Content-Security-Policy-Report-Only", "connect-src 'none'"),
@@ -5890,7 +5983,7 @@ mod tests {
         // The D82 delivery posture: a malformed policy header fails
         // closed to no policy (reported on stderr — the D26 posture: the
         // document rides without the policy, the window survives).
-        let mut app = app_over("<b>AB</b>");
+        let mut app = app_over_with("<b>AB</b>", None, Some(memory_store()), BTreeMap::new());
         app.apply_navigated_result(navigation_result_with_headers(&[(
             "Content-Security-Policy",
             "default-src",
@@ -5905,7 +5998,7 @@ mod tests {
     fn should_deliver_only_the_first_csp_header() {
         // The v0 posture: the first header of the name rides (the D81
         // `Response::header` posture); the repeat is a recorded refinement.
-        let mut app = app_over("<b>AB</b>");
+        let mut app = app_over_with("<b>AB</b>", None, Some(memory_store()), BTreeMap::new());
         app.apply_navigated_result(navigation_result_with_headers(&[
             ("Content-Security-Policy", "connect-src 'none'"),
             ("Content-Security-Policy", "connect-src *"),
@@ -6941,9 +7034,10 @@ mod tests {
 
     /// Builds a windowed app over `html` with a navigation surface injected
     /// (the D68 seam — the mock connector serves the canned pages) and the
-    /// document's base URL.
+    /// document's base URL. The store is injected (D137 — the recording
+    /// site rides it; the real profile never sees test writes).
     fn app_navigating(html: &str, mock: Arc<NavMock>, base_url: Option<Url>) -> WindowApp {
-        let mut app = app_over(html);
+        let mut app = app_over_with(html, None, Some(memory_store()), BTreeMap::new());
         app.navigation = Some(Navigation::new(mock));
         app.base_url = base_url;
         app
@@ -6953,13 +7047,14 @@ mod tests {
     /// injected **before** the script surface builds (the D133 G1 shape —
     /// the page-load external-script fetch rides the mock's canned
     /// bodies) and the document's base URL (the realm binding + the
-    /// script-src resolution base).
+    /// script-src resolution base). The store is injected (D137 — the
+    /// recording site rides it; the real profile never sees test writes).
     fn app_navigating_at_build(html: &str, mock: Arc<NavMock>, base_url: Option<Url>) -> WindowApp {
         let url = base_url.clone();
         app_over_with_navigation(
             html,
             url.as_ref(),
-            None,
+            Some(memory_store()),
             BTreeMap::new(),
             Some(Navigation::new(mock)),
             base_url,
@@ -6972,9 +7067,10 @@ mod tests {
     /// (the mock serves the canned pages) — the D95 location-navigation
     /// test shape. [`app_navigating`] builds an unbound realm (the link
     /// navigation tests never read `location`), so the location tests
-    /// ride this sibling.
+    /// ride this sibling. The store is injected (D137 — the recording
+    /// site rides it; the real profile never sees test writes).
     fn app_location_navigating(html: &str, mock: Arc<NavMock>, base_url: Url) -> WindowApp {
-        let mut app = app_over_with(html, Some(&base_url), None, BTreeMap::new());
+        let mut app = app_over_with(html, Some(&base_url), Some(memory_store()), BTreeMap::new());
         app.navigation = Some(Navigation::new(mock));
         app.base_url = Some(base_url);
         app
@@ -7024,7 +7120,7 @@ mod tests {
         let mut app = app_over_with(
             "<body></body>",
             Some(&Url::parse("http://nav.test/a/page").expect("the test url parses")),
-            None,
+            Some(memory_store()),
             BTreeMap::new(),
         );
         app.script
@@ -7594,8 +7690,12 @@ mod tests {
     // realm's queued writes, and the session map rides the app across
     // same-tab navigations.
 
-    /// The in-memory store shape the storage tests drive (no FS —
-    /// AGENTS.md; the profile-dir FS boundary rides the real runs).
+    /// The in-memory store shape the storage tests drive and the
+    /// navigation fixtures inject (no FS — AGENTS.md; the profile-dir
+    /// FS boundary rides the real runs). D137: the recording site
+    /// rides the store the app holds — the injected store keeps the
+    /// suite off the developer's real profile (the D79 lazy-open
+    /// posture would otherwise let every run write it).
     fn memory_store() -> Storage {
         Storage::open_in_memory().expect("the in-memory store opens")
     }
@@ -8003,5 +8103,159 @@ mod tests {
             WptVerdict::Pass,
             "the external harness script's deferred summary renders the verdict"
         );
+    }
+
+    #[test]
+    fn should_extract_the_title_from_the_first_title_element_in_document_order() {
+        // The title walk (D137): the first `title` element in document
+        // order rides (the D107 realm-side shape — the whole tree; the
+        // v0 parser synthesizes no head/body, so the walk recurses).
+        let document = rowser_dom::parse(
+            "<html><head><title>First</title></head><body><title>Second</title></body></html>",
+        );
+        assert_eq!(document_title(&document).as_deref(), Some("First"));
+    }
+
+    #[test]
+    fn should_return_no_title_when_the_document_carries_no_title_element() {
+        let document = rowser_dom::parse("<html><head></head><body>HI</body></html>");
+        assert_eq!(document_title(&document), None);
+    }
+
+    #[test]
+    fn should_record_a_visit_when_the_presented_page_carries_a_url_and_a_store() {
+        // The URL-entry glue pin (D137): the run entry records the
+        // initial page's visit — the recording helper takes the store
+        // and the base URL the app holds, and the title rides the
+        // presented document's first `title` element.
+        let url = Url::parse("http://entry.test/page").expect("the url must parse");
+        let app = app_over_with_navigation(
+            "<html><head><title>Entry</title></head><body>HI</body></html>",
+            Some(&url),
+            Some(memory_store()),
+            BTreeMap::new(),
+            None,
+            Some(url.clone()),
+        );
+        let title = document_title(app.page.as_ref().expect("the page must exist").document());
+        record_history_visit(
+            app.storage.as_ref(),
+            app.base_url.as_ref(),
+            title.as_deref(),
+        );
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the store must be present")
+            .visits(10)
+            .expect("the listing must land");
+        assert_eq!(visits.len(), 1, "the visit must record exactly once");
+        assert_eq!(visits[0].url, "http://entry.test/page");
+        assert_eq!(visits[0].site, "entry.test");
+        assert_eq!(visits[0].title.as_deref(), Some("Entry"));
+    }
+
+    #[test]
+    fn should_record_no_visit_when_the_url_carries_no_host() {
+        // The fail-closed gate (D137, the D56 class): the parser
+        // rejects empty hosts, so a URL carrying one is a hand-built
+        // shape — the recording site attributes no site and records
+        // nothing.
+        let storage = memory_store();
+        let opaque = Url {
+            scheme: "data".to_owned(),
+            username: String::new(),
+            password: String::new(),
+            host: String::new(),
+            port: None,
+            path: "/ignored".to_owned(),
+            query: None,
+            fragment: None,
+        };
+        record_history_visit(Some(&storage), Some(&opaque), Some("T"));
+        assert!(
+            storage
+                .visits(10)
+                .expect("the listing must land")
+                .is_empty(),
+            "the empty-host shape must record nothing"
+        );
+    }
+
+    #[test]
+    fn should_record_no_visit_when_the_store_is_absent() {
+        // The D26 posture (D137): the store open already reported — the
+        // visit records nowhere and the call returns (the window
+        // survives); nothing records, nothing breaks.
+        let url = Url::parse("http://entry.test/page").expect("the url must parse");
+        record_history_visit(None, Some(&url), Some("T"));
+    }
+
+    #[test]
+    fn should_record_a_visit_when_a_click_navigation_presents_the_page() {
+        // The recording site (D137): the click navigation's converged
+        // presentation (apply_navigated_result) records the visit — the
+        // URL rides the final URL, the site key is the URL's host (the
+        // D136 v0 producer shape), the title rides the presented
+        // document's first `title` element, and the wall time is
+        // host-driven (the D68 posture).
+        let (mock, _captured) = NavMock::new(&[(
+            "http://nav.test/b.html",
+            "<html><head><title>B Page</title></head><body>BC</body></html>",
+        )]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        let before = wall_now_ms();
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let after = wall_now_ms();
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the listing must land");
+        assert_eq!(
+            visits.len(),
+            1,
+            "the navigation must record exactly one visit"
+        );
+        assert_eq!(visits[0].url, "http://nav.test/b.html");
+        assert_eq!(visits[0].site, "nav.test");
+        assert_eq!(visits[0].title.as_deref(), Some("B Page"));
+        assert!(
+            visits[0].visited_at_ms >= before && visits[0].visited_at_ms <= after,
+            "the visit time must ride the host wall clock ({} outside [{before}, {after}])",
+            visits[0].visited_at_ms
+        );
+    }
+
+    #[test]
+    fn should_record_a_visit_when_a_form_submission_navigates() {
+        // The recording site (D137): the form submission's converged
+        // presentation records the visit — the URL rides the final URL
+        // (the query string included — the GET submission shape), and a
+        // titleless page records `None` (the visit carried none).
+        let (mut app, _captured) = form_app(
+            "<body><form action=\"/search\"><input name=\"q\" value=\"ada lovelace\"></form></body>",
+            Some("http://form.test/page"),
+            &[("http://form.test/search?q=ada+lovelace", "<b>RESULTS</b>")],
+        );
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the listing must land");
+        assert_eq!(
+            visits.len(),
+            1,
+            "the submission must record exactly one visit"
+        );
+        assert_eq!(visits[0].url, "http://form.test/search?q=ada+lovelace");
+        assert_eq!(visits[0].site, "form.test");
+        assert_eq!(visits[0].title, None, "a titleless page records no title");
     }
 }
