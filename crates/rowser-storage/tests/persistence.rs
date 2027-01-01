@@ -32,6 +32,34 @@ impl Drop for TempDatabase {
 }
 
 #[test]
+fn should_persist_visits_when_reopened_from_the_same_file() {
+    let db = TempDatabase::new("persist-visits");
+    {
+        let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database opens");
+        storage
+            .record_visit("https://example.test/a", "example.test", Some("A"), 1000)
+            .expect("the first visit records");
+        storage
+            .record_visit("https://example.test/b", "example.test", None, 2000)
+            .expect("the second visit records");
+    }
+    let storage = rowser_storage::Storage::open(db.0.as_path()).expect("the database reopens");
+    let visits = storage.visits(10).expect("the listing lands");
+    assert_eq!(visits.len(), 2, "both visits survive the reopen");
+    assert_eq!(
+        visits[0].url, "https://example.test/b",
+        "the newest-first order survives the reopen"
+    );
+    assert_eq!(visits[0].visited_at_ms, 2000);
+    assert_eq!(visits[1].visited_at_ms, 1000);
+    assert_eq!(
+        visits[1].title.as_deref(),
+        Some("A"),
+        "the title survives the reopen"
+    );
+}
+
+#[test]
 fn should_persist_entries_when_reopened_from_the_same_file() {
     let db = TempDatabase::new("persist");
     {

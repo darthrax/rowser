@@ -17,6 +17,10 @@ pub enum StorageError {
     /// understands — fail-closed rather than risk writing under an unknown
     /// schema.
     SchemaVersion(u64),
+    /// An id could not be generated (the message carries the rendered
+    /// detail — the visit timestamp outside the 48-bit ULID range, or the
+    /// randomness source failing; D136).
+    Id(String),
 }
 
 impl fmt::Display for StorageError {
@@ -30,6 +34,7 @@ impl fmt::Display for StorageError {
                     "storage schema version {version} is newer than this build understands"
                 )
             }
+            StorageError::Id(message) => write!(f, "storage id generation failed: {message}"),
         }
     }
 }

@@ -8,6 +8,12 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+# OS randomness (the D136 source decision, riding the D99 precedent): the
+# ULID visit ids (D10) take their 80-bit entropy from the OS CSPRNG —
+# cross-platform across the tier-1 targets. Already locked in the tree via
+# ring 0.17.14 (getrandom 0.2.17) — a direct dep on the same locked version,
+# zero new lockfile package nodes. MIT OR Apache-2.0 (D18-clean).
+getrandom = "0.2"
 # Tier-A storage crate (docs/decisions.md D2/D10): rusqlite over SQLite.
 # `bundled` compiles the SQLite amalgamation with the build's C compiler —
 # one deterministic database engine across every tier-1 platform and

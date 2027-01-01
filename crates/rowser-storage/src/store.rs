@@ -1,6 +1,7 @@
-//! The origin-scoped key-value store (D77): the `localStorage`/
-//! `sessionStorage` data shape — entries keyed by (origin, key) with
-//! opaque string values — over a versioned SQLite schema.
+//! The origin-scoped key-value store (D77) + the schema owner: the
+//! `localStorage`/`sessionStorage` data shape — entries keyed by
+//! (origin, key) with opaque string values — and the versioned schema the
+//! visit history (D136, `history.rs`) rides.
 //!
 //! v0 scope: the store itself. The realm-side `localStorage`/
 //! `sessionStorage` globals and the app's profile-directory wiring are
@@ -8,9 +9,14 @@
 //! opaque keys here: normalization and validation belong to the layer
 //! that produces origins (the navigation/realm wiring), not to the store.
 //!
+//! The schema ladder (the D77 recorded shape — "the ladder lands with the
+//! first migration"): each rung is a `version < N` step; step 1 is the v0
+//! entries table, step 2 (D136) adds the history's `visits` table. A
+//! database stamped newer than [`SCHEMA_VERSION`] fails closed.
+//!
 //! Tests: the unit tests at the bottom drive an in-memory database (no
 //! FS/IO — AGENTS.md); the persistence boundary (entries survive
-//! close/reopen of a file) is the crate's one integration test in
+//! close/reopen of a file) is the crate's integration test in
 //! `tests/persistence.rs`.
 
 use std::path::Path;
@@ -22,7 +28,7 @@ use crate::StorageError;
 /// The schema version this build writes and understands. Bumped by a
 /// migration leg; a database stamped higher fails closed
 /// ([`StorageError::SchemaVersion`]).
-pub(crate) const SCHEMA_VERSION: u64 = 1;
+pub(crate) const SCHEMA_VERSION: u64 = 2;
 
 /// The v0 table: origin-scoped entries. The `(origin, key)` primary key
 /// doubles as the upsert's conflict target; the rowid keeps insertion
@@ -34,6 +40,21 @@ const CREATE_ENTRIES_TABLE: &str = "CREATE TABLE IF NOT EXISTS storage_entries (
     PRIMARY KEY (origin, key)
 )";
 
+/// The v2 table (D136 — the first migration rung): one row per recorded
+/// visit. The `id` is the visit's ULID (D10 — the primary key); `site` is
+/// the opaque site key the producer layer computes (the D77
+/// opaque-origins posture extends); `visited_at` is milliseconds since the
+/// Unix epoch (the host-driven wall-time shape, D68). The rowid keeps the
+/// insertion order observable (the same-millisecond tiebreak in the
+/// history listings).
+const CREATE_VISITS_TABLE: &str = "CREATE TABLE IF NOT EXISTS visits (
+    id         TEXT PRIMARY KEY,
+    url        TEXT NOT NULL,
+    site       TEXT NOT NULL,
+    title      TEXT,
+    visited_at INTEGER NOT NULL
+)";
+
 /// A SQLite-backed store of origin-scoped key-value entries — the data
 /// shape behind `localStorage`/`sessionStorage` (D77).
 ///
@@ -43,7 +64,10 @@ const CREATE_ENTRIES_TABLE: &str = "CREATE TABLE IF NOT EXISTS storage_entries (
 /// typed [`StorageError`] (the D55 seam discipline).
 #[derive(Debug)]
 pub struct Storage {
-    conn: Connection,
+    /// The database connection (crate-visible: the history surface in
+    /// `history.rs` rides the same connection — the D55 single-owner
+    /// posture).
+    pub(crate) conn: Connection,
 }
 
 impl Storage {
@@ -239,13 +263,15 @@ impl Storage {
 
 /// Maps a database-layer failure onto [`StorageError::Query`] with the
 /// operation as context (the meaningful-message posture).
-fn query_error(operation: &str, error: rusqlite::Error) -> StorageError {
+pub(crate) fn query_error(operation: &str, error: rusqlite::Error) -> StorageError {
     StorageError::Query(format!("{operation}: {error}"))
 }
 
-/// Brings `conn` to [`SCHEMA_VERSION`]: fresh connections get the v0
-/// table, current ones pass through, and a newer schema fails closed
-/// rather than risk writing under an unknown shape.
+/// Brings `conn` to [`SCHEMA_VERSION`] along the migration ladder: each
+/// rung is a `version < N` step (step 1 — the v0 entries table; step 2 —
+/// the D136 visits table), fresh connections run every rung, current ones
+/// pass through, and a newer schema fails closed rather than risk writing
+/// under an unknown shape.
 fn migrate(conn: &Connection) -> Result<(), StorageError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", params![], |row| row.get(0))
@@ -257,9 +283,15 @@ fn migrate(conn: &Connection) -> Result<(), StorageError> {
             u64::try_from(version).unwrap_or(u64::MAX),
         ));
     }
-    if version < SCHEMA_VERSION as i64 {
+    if version < 1 {
         conn.execute_batch(CREATE_ENTRIES_TABLE)
             .map_err(|error| StorageError::Open(format!("creating the schema: {error}")))?;
+    }
+    if version < 2 {
+        conn.execute_batch(CREATE_VISITS_TABLE)
+            .map_err(|error| StorageError::Open(format!("creating the schema: {error}")))?;
+    }
+    if version < SCHEMA_VERSION as i64 {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .map_err(|error| StorageError::Open(format!("stamping the schema version: {error}")))?;
     }
@@ -586,6 +618,84 @@ mod tests {
             error,
             StorageError::SchemaVersion(99),
             "the unknown-version error carries the found version"
+        );
+    }
+
+    /// Whether `conn` carries a table under `name` (the schema-shape reads).
+    fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            rusqlite::params![name],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn should_create_both_tables_when_opened_fresh() {
+        let storage = memory();
+        assert!(
+            table_exists(&storage.conn, "storage_entries"),
+            "the v0 entries table lands on a fresh database"
+        );
+        assert!(
+            table_exists(&storage.conn, "visits"),
+            "the v2 visits table lands on a fresh database"
+        );
+    }
+
+    #[test]
+    fn should_migrate_a_v1_database_when_migrating() {
+        // The first migration (the D77 ladder's first rung): a v1-shaped
+        // database gains the visits table; its entries survive untouched.
+        let conn = rusqlite::Connection::open_in_memory().expect("the raw connection opens");
+        conn.execute_batch(
+            "CREATE TABLE storage_entries (
+                origin TEXT NOT NULL,
+                key    TEXT NOT NULL,
+                value  TEXT NOT NULL,
+                PRIMARY KEY (origin, key)
+            );
+            INSERT INTO storage_entries VALUES ('https://example.test', 'a', '1');
+            PRAGMA user_version = 1",
+        )
+        .expect("the v1 shape stamps");
+        super::migrate(&conn).expect("the v1 database migrates");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", rusqlite::params![], |row| row.get(0))
+            .expect("the version reads");
+        assert_eq!(
+            version,
+            super::SCHEMA_VERSION as i64,
+            "the migrated database carries this build's version"
+        );
+        assert!(
+            table_exists(&conn, "visits"),
+            "the migration adds the visits table"
+        );
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM storage_entries WHERE origin = 'https://example.test'",
+                rusqlite::params![],
+                |row| row.get(0),
+            )
+            .expect("the entry reads");
+        assert_eq!(value, "1", "the v1 entry survives the migration");
+    }
+
+    #[test]
+    fn should_pass_through_a_current_database_when_migrating() {
+        let conn = rusqlite::Connection::open_in_memory().expect("the raw connection opens");
+        conn.execute_batch(&format!("PRAGMA user_version = {}", super::SCHEMA_VERSION))
+            .expect("the current version stamps");
+        super::migrate(&conn).expect("the current database passes through");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", rusqlite::params![], |row| row.get(0))
+            .expect("the version reads");
+        assert_eq!(
+            version,
+            super::SCHEMA_VERSION as i64,
+            "the current version is unchanged"
         );
     }
 }
