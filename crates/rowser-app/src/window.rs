@@ -10449,9 +10449,12 @@ mod tests {
 
     #[test]
     fn should_present_the_downloads_listing_from_the_store() {
-        // The listing presentation (D143): the store's downloads ride as
-        // rows — the filename, the state label, the progress text, the
-        // source url — newest-first (the store's order, D142).
+        // The listing presentation (D143 — the D149 progress shape
+        // rides): the store's downloads ride as rows — the filename,
+        // the state label, the progress text (the human-readable units
+        // + the percentage), the source url, the creation time — and
+        // the terminal row rides the completed-time line (the D149
+        // shape) — newest-first (the store's order, D142).
         let store = memory_store();
         let completed = store
             .add_download("https://example.test/a", "a.bin", 0)
@@ -10484,8 +10487,12 @@ mod tests {
             "the state labels ride: {text}"
         );
         assert!(
-            text.contains("1024 / 1024 bytes") && text.contains("0 bytes"),
+            text.contains("1.0 KB / 1.0 KB (100%)") && text.contains("0 B"),
             "the progress texts ride: {text}"
+        );
+        assert!(
+            text.contains("1970-01-01 00:00:02"),
+            "the completed-time line rides the terminal row: {text}"
         );
         assert!(
             text.contains("https://example.test/a") && text.contains("https://example.test/b"),
@@ -10506,7 +10513,7 @@ mod tests {
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
         assert!(text.contains("NO DOWNLOADS"), "the empty band: {text}");
-        assert!(!text.contains("bytes"), "no download rows ride: {text}");
+        assert!(!text.contains("INITIATED"), "no download rows ride: {text}");
         assert!(text.contains("SEARCH"), "the search form rides: {text}");
         assert!(
             !text.contains("REMOVE"),
@@ -10745,9 +10752,10 @@ mod tests {
 
     #[test]
     fn should_render_the_indeterminate_progress_when_no_total_is_known() {
-        // The indeterminate progress (D143): a running download without
-        // a total renders the received-bytes shape (the browser's shelf
-        // shape for unknown sizes).
+        // The indeterminate progress (D143 — the D149 units shape):
+        // a running download without a total renders the received
+        // shape (the browser's shelf shape for unknown sizes — no
+        // percentage without a denominator).
         let store = memory_store();
         let id = seed_download(&store, "https://example.test/a", "a.bin", 0);
         store
@@ -10756,18 +10764,16 @@ mod tests {
         let app = downloads_app(store);
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
-        assert!(
-            text.contains("512 bytes"),
-            "the indeterminate progress: {text}"
-        );
+        assert!(text.contains("512 B"), "the indeterminate progress: {text}");
         assert!(text.contains("RUNNING"), "the state label rides: {text}");
     }
 
     #[test]
     fn should_render_the_determinate_progress_when_the_total_is_known() {
-        // The determinate progress (D143): a known total renders the
-        // received/total shape (the raw byte counts — the percentage +
-        // the human-readable units ride a recorded refinement).
+        // The determinate progress (D143 — the D149 shape): a known
+        // total renders the received/total shape with the
+        // human-readable units + the percentage (the D143 recorded
+        // refinement closes).
         let store = memory_store();
         let id = seed_download(&store, "https://example.test/a", "a.bin", 0);
         store
@@ -10777,7 +10783,7 @@ mod tests {
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
         assert!(
-            text.contains("512 / 1024 bytes"),
+            text.contains("512 B / 1.0 KB (50%)"),
             "the determinate progress: {text}"
         );
     }

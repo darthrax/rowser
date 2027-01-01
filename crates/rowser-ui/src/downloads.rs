@@ -2,9 +2,11 @@
 //! features.md C6's listing half): the pure formatting/mapping surface
 //! the windowed download shelf page rides. It maps the D142 download
 //! store's rows ([`Download`]) onto the document the windowed
-//! presentation builds — the state labels, the progress text, the UTC
-//! timestamp formatting, and the escaped listing HTML (the search form +
-//! the rows with their per-row delete forms + the empty state).
+//! presentation builds — the state labels, the progress text (the
+//! human-readable byte units + the percentage — the D149 shape), the
+//! UTC timestamp formatting (the creation + the completed times), and
+//! the escaped listing HTML (the search form + the rows with their
+//! per-row delete forms + the empty state).
 //!
 //! The layer stays pure (the D86/D88/D138 pure-helper precedent): the
 //! store's rows in, strings out — no store handle, no FS/IO, no windowed
@@ -75,9 +77,9 @@ pub struct DownloadEntry {
     /// The download start time in milliseconds since the Unix epoch
     /// (UTC — the D68 host-driven wall-time shape).
     pub created_at_ms: u64,
-    /// The time the download reached a terminal state, when it did
-    /// (rides for the future terminal surfaces — the v0 row renders the
-    /// creation time only).
+    /// The time the download reached a terminal state, when it did (the
+    /// D149 completed-time row rides it — the row renders the line only
+    /// when recorded; the creation time stays the always-present time).
     pub completed_at_ms: Option<u64>,
 }
 
@@ -113,16 +115,23 @@ impl DownloadEntry {
         }
     }
 
-    /// The row's progress text: the known total renders
-    /// `received / total bytes`; the unknown total renders the
-    /// indeterminate `received bytes` (the browser's shelf shape — v0
-    /// carries raw byte counts; the percentage + the human-readable
-    /// units ride a recorded refinement).
+    /// The row's progress text (the D149 shape): the known total
+    /// renders `received / total (pct%)` with the human-readable byte
+    /// units ([`format_bytes`] rides both sides; the percentage is the
+    /// floor integer clamped to 100); the unknown total renders the
+    /// indeterminate `received` shape (the browser's shelf shape for
+    /// unknown sizes). A zero total rides no percentage (the division
+    /// has no denominator).
     #[must_use]
     pub fn progress_text(&self) -> String {
+        let received = format_bytes(self.bytes_received);
         match self.total_bytes {
-            Some(total) => format!("{} / {} bytes", self.bytes_received, total),
-            None => format!("{} bytes", self.bytes_received),
+            Some(total) if total > 0 => {
+                let percent = ((self.bytes_received as u128 * 100) / total as u128).min(100);
+                format!("{} / {} ({}%)", received, format_bytes(total), percent)
+            }
+            Some(total) => format!("{} / {}", received, format_bytes(total)),
+            None => received,
         }
     }
 
@@ -133,6 +142,37 @@ impl DownloadEntry {
     pub fn time_text(&self) -> String {
         crate::history::format_visit_time(self.created_at_ms)
     }
+
+    /// The row's completed-time line (the D149 shape) — `Some` when the
+    /// download carries a recorded terminal time (the D138
+    /// [`format_visit_time`] shape); `None` for the non-terminal or
+    /// never-finished row (the listing rides no line — the creation
+    /// time stays the row's only always-present time).
+    #[must_use]
+    pub fn completed_time_text(&self) -> Option<String> {
+        self.completed_at_ms.map(crate::history::format_visit_time)
+    }
+}
+
+/// Formats a byte count with the human-readable units (the D149 shape —
+/// the browser's shelf convention: SI decimal units, one decimal place
+/// above the byte unit): `0 B`, `999 B`, `1.0 KB`, `1.5 KB`, `1.0 MB`,
+/// `1.0 GB`, `1.0 TB`. The unit ladder stops at TB; the threshold
+/// rounding edge rides as-is (999,999 bytes formats `1000.0 KB` — the
+/// unit-bump rounding rides a recorded refinement).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1_000.0 && unit < UNITS.len() - 1 {
+        value /= 1_000.0;
+        unit += 1;
+    }
+    format!("{:.1} {}", value, UNITS[unit])
 }
 
 /// Maps the store's rows onto the display shape, one entry per download,
@@ -153,7 +193,8 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 ///   [`SEARCH_QUERY_FIELD`] input baked with `query` — escaped — so the
 ///   query survives the re-render);
 /// - one row per entry — the filename line, the state label, the
-///   progress text, the source-url line, the formatted time, and the
+///   progress text, the source-url line, the formatted creation time,
+///   the completed-time line (when recorded — the D149 shape), and the
 ///   per-row delete form (the [`DELETE_FORM_ACTION`] token + the row's
 ///   id — the app's intercept removes the row by id) — or the
 ///   empty-state band when there are none;
@@ -183,8 +224,9 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 /// let html = rowser_ui::downloads::listing_html(&entries, None);
 /// assert!(html.contains("<p class=\"file\">file.bin</p>"));
 /// assert!(html.contains("<p class=\"state\">COMPLETED</p>"));
-/// assert!(html.contains("<p class=\"progress\">1024 / 1024 bytes</p>"));
+/// assert!(html.contains("<p class=\"progress\">1.0 KB / 1.0 KB (100%)</p>"));
 /// assert!(html.contains("2025-01-01 00:00:00"));
+/// assert!(html.contains("<p class=\"completed\">2025-01-01 00:01:00</p>"));
 /// assert!(html.contains(
 ///     "action=\"rowser-downloads:delete:01JR0000000000000000000000\""
 /// ));
@@ -220,6 +262,12 @@ pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
                 "    <p class=\"time\">{}</p>\n",
                 crate::history::escape_html(&entry.time_text())
             ));
+            if let Some(completed) = entry.completed_time_text() {
+                rows.push_str(&format!(
+                    "    <p class=\"completed\">{}</p>\n",
+                    crate::history::escape_html(&completed)
+                ));
+            }
             rows.push_str(&format!(
                 "    <form class=\"delete\" method=\"get\" action=\"{DELETE_FORM_ACTION}:{}\">\n",
                 crate::history::escape_html(&entry.id)
@@ -278,7 +326,7 @@ pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
 mod tests {
     use super::{
         CLEAR_FORM_ACTION, DELETE_FORM_ACTION, DownloadEntry, SEARCH_FORM_ACTION,
-        SEARCH_QUERY_FIELD, entries_from_downloads, listing_html,
+        SEARCH_QUERY_FIELD, entries_from_downloads, format_bytes, listing_html,
     };
     use rowser_storage::{Download, DownloadState};
 
@@ -357,10 +405,10 @@ mod tests {
 
     #[test]
     fn should_render_the_progress_with_and_without_a_total() {
-        // The progress text: the known total renders "received / total
-        // bytes"; the unknown total renders the indeterminate
-        // "received bytes" (the browser's shelf shape — v0 carries raw
-        // byte counts, no percentage).
+        // The progress text (the D149 shape): the known total renders
+        // "received / total (pct%)" with the human-readable byte units;
+        // the unknown total renders the indeterminate "received" shape
+        // (the browser's shelf shape for unknown sizes).
         let known = DownloadEntry {
             id: String::new(),
             url: String::new(),
@@ -371,12 +419,121 @@ mod tests {
             created_at_ms: 0,
             completed_at_ms: None,
         };
-        assert_eq!(known.progress_text(), "512 / 1024 bytes");
+        assert_eq!(known.progress_text(), "512 B / 1.0 KB (50%)");
         let unknown = DownloadEntry {
             total_bytes: None,
             ..known
         };
-        assert_eq!(unknown.progress_text(), "512 bytes");
+        assert_eq!(unknown.progress_text(), "512 B");
+    }
+
+    #[test]
+    fn should_render_the_percentage_edge_shapes() {
+        // The percentage edges (D149): the floor integer percentage
+        // clamps at 100 (a received count past the recorded total never
+        // rides above 100%), the floor rounding rides (1/3 → 33%), and
+        // a zero total rides no percentage (the division has no
+        // denominator).
+        let entry = |bytes_received: u64, total_bytes: Option<u64>| DownloadEntry {
+            id: String::new(),
+            url: String::new(),
+            filename: String::new(),
+            state: DownloadState::Running,
+            bytes_received,
+            total_bytes,
+            created_at_ms: 0,
+            completed_at_ms: None,
+        };
+        assert_eq!(
+            entry(2048, Some(1024)).progress_text(),
+            "2.0 KB / 1.0 KB (100%)"
+        );
+        assert_eq!(entry(1, Some(3)).progress_text(), "1 B / 3 B (33%)");
+        assert_eq!(entry(0, Some(0)).progress_text(), "0 B / 0 B");
+        assert_eq!(entry(5, Some(0)).progress_text(), "5 B / 0 B");
+    }
+
+    #[test]
+    fn should_format_bytes_with_units() {
+        // The byte formatting (D149 — the browser's shelf convention):
+        // SI decimal units with one decimal place above the byte unit;
+        // the unit ladder stops at TB; the threshold rounding edge
+        // rides (999,999 bytes → "1000.0 KB" — the recorded
+        // refinement).
+        let cases = [
+            (0u64, "0 B"),
+            (999, "999 B"),
+            (1_000, "1.0 KB"),
+            (1_536, "1.5 KB"),
+            (999_999, "1000.0 KB"),
+            (1_000_000, "1.0 MB"),
+            (1_500_000, "1.5 MB"),
+            (1_000_000_000, "1.0 GB"),
+            (1_500_000_000, "1.5 GB"),
+            (1_000_000_000_000, "1.0 TB"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(format_bytes(bytes), expected, "the {bytes} shape");
+        }
+    }
+
+    #[test]
+    fn should_render_the_completed_time_when_recorded() {
+        // The completed-time read (D149): a recorded terminal time
+        // formats through the D138 `format_visit_time` shape; the
+        // unrecorded row reads `None` (the listing rides no line).
+        let entry = DownloadEntry {
+            id: String::new(),
+            url: String::new(),
+            filename: String::new(),
+            state: DownloadState::Completed,
+            bytes_received: 1024,
+            total_bytes: Some(1024),
+            created_at_ms: 1_735_689_600_000,
+            completed_at_ms: Some(1_735_689_660_000),
+        };
+        assert_eq!(
+            entry.completed_time_text().as_deref(),
+            Some("2025-01-01 00:01:00")
+        );
+        let unfinished = DownloadEntry {
+            completed_at_ms: None,
+            ..entry
+        };
+        assert_eq!(unfinished.completed_time_text(), None);
+    }
+
+    #[test]
+    fn should_carry_the_completed_time_row_when_the_download_finished() {
+        // The completed-time row (D149): the finished row rides the
+        // completed line after the creation-time line; the row without
+        // a recorded terminal time rides no line (the creation time
+        // stays the always-present time).
+        let finished = entries_from_downloads(&[Download {
+            id: "01JR0000000000000000000000".to_owned(),
+            url: "https://example.test/a".to_owned(),
+            filename: "a.bin".to_owned(),
+            state: DownloadState::Completed,
+            bytes_received: 1024,
+            total_bytes: Some(1024),
+            created_at_ms: 1_735_689_600_000,
+            completed_at_ms: Some(1_735_689_660_000),
+        }]);
+        let html = listing_html(&finished, None);
+        assert!(
+            html.contains("<p class=\"completed\">2025-01-01 00:01:00</p>"),
+            "the completed line rides: {html}"
+        );
+        let unfinished = entries_from_downloads(&[download(
+            "https://example.test/a",
+            "a.bin",
+            1_735_689_600_000,
+        )]);
+        let html = listing_html(&unfinished, None);
+        assert!(
+            !html.contains("class=\"completed\""),
+            "the unfinished row rides no completed line: {html}"
+        );
     }
 
     #[test]
@@ -414,7 +571,7 @@ mod tests {
             "the state label rides: {html}"
         );
         assert!(
-            html.contains("<p class=\"progress\">0 bytes</p>"),
+            html.contains("<p class=\"progress\">0 B</p>"),
             "the indeterminate progress rides: {html}"
         );
         assert!(
