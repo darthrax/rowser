@@ -270,6 +270,25 @@ impl Storage {
         Ok(())
     }
 
+    /// Renames the download with id `id` to `filename`. The producer
+    /// layer calls this when the response's `Content-Disposition`
+    /// supplies a filename that differs from the provisional name
+    /// recorded at initiation (the row is the shelf's record — the
+    /// display name should be the effective one).
+    ///
+    /// Idempotent on an absent id (the D77/D139 idempotent-write posture
+    /// extends): renaming a download that was never added (or was already
+    /// removed) is a no-op that succeeds — the UPDATE affects zero rows.
+    pub fn rename_download(&self, id: &str, filename: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute(
+                "UPDATE downloads SET filename = ?2 WHERE id = ?1",
+                params![id, filename],
+            )
+            .map_err(|error| query_error("renaming the download", error))?;
+        Ok(())
+    }
+
     /// Removes the download with id `id`. Idempotent: removing a download
     /// that was never added (or was already removed) succeeds (the
     /// browser shape — the KV-remove/clear posture extends).
@@ -637,6 +656,48 @@ mod tests {
                 Some(1000),
             )
             .expect("the absent update succeeds (no-op)");
+        assert!(
+            storage.downloads(10).expect("the listing lands").is_empty(),
+            "the listing stays empty"
+        );
+    }
+
+    #[test]
+    fn should_rename_a_download_when_rename_download() {
+        // The producer layer corrects the row's filename when the
+        // response's `Content-Disposition` supplies a name that differs
+        // from the provisional name recorded at initiation (the D154
+        // shape — the store is the record, the shelf the surface).
+        let storage = memory();
+        let id = add(&storage, "https://example.test/a", "provisional.bin", 1000);
+        storage
+            .rename_download(&id, "server-name.bin")
+            .expect("the rename lands");
+        let downloads = storage.downloads(10).expect("the listing lands");
+        assert_eq!(
+            downloads[0].filename, "server-name.bin",
+            "the renamed filename reads back"
+        );
+        assert_eq!(
+            downloads[0].url, "https://example.test/a",
+            "the url is untouched by the rename"
+        );
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Initiated,
+            "the state is untouched by the rename"
+        );
+    }
+
+    #[test]
+    fn should_succeed_when_renaming_an_absent_download() {
+        // The D77/D139 idempotent-write posture extends: renaming a
+        // download that was never added (or was already removed) is a
+        // no-op that succeeds (the UPDATE affects zero rows).
+        let storage = memory();
+        storage
+            .rename_download("01JR0000000000000000000000", "whatever.bin")
+            .expect("the absent rename succeeds (no-op)");
         assert!(
             storage.downloads(10).expect("the listing lands").is_empty(),
             "the listing stays empty"

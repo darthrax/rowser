@@ -12,12 +12,12 @@
 //! attach from the jar inside the fetch; the body rides as raw bytes —
 //! no UTF-8 gate, unlike the navigation surface's document decode).
 //!
-//! The file name rides [`safe_download_filename`] (M14): the suggestion
-//! (the `<a download>` attribute value) wins, the URL's last path segment
-//! is the fallback, and the sanitization strips path separators, C0
-//! controls + DEL, and the Windows-illegal punctuation, rejects `.`/`..`,
-//! caps the length, and falls back to a fixed name when nothing usable
-//! remains.
+//! The file name rides the D154 precedence ladder: the `<a download>`
+//! suggestion wins, the response's `Content-Disposition` filename is the
+//! middle tier, the URL's last path segment is the fallback — and the
+//! sanitization (M14) strips path separators, C0 controls + DEL, and the
+//! Windows-illegal punctuation, rejects `.`/`..`, caps the length, and
+//! falls back to a fixed name when nothing usable remains.
 //!
 //! Pause/resume/retry ride recorded refinements (they need incremental
 //! transfer + Range support the v0 net stack does not have); the
@@ -76,13 +76,70 @@ const MAX_FILENAME_CHARS: usize = 100;
 /// );
 /// ```
 pub fn safe_download_filename(suggested: Option<&str>, url: &Url) -> String {
+    resolve_download_filename(suggested, None, url)
+}
+
+/// Resolves the effective download file name with the full precedence
+/// ladder (D154): a non-blank `<a download>` suggestion wins; otherwise
+/// the response's `Content-Disposition` filename (the server's hint);
+/// otherwise the URL's last path segment. The winning candidate rides the
+/// same [`sanitize_filename`] M14 ladder as any other (basename on both
+/// separators, unsafe-character strip, trim, dot-name reject, length cap,
+/// fixed fallback).
+///
+/// `content_disposition` is the raw `Content-Disposition` header value
+/// (`None` when the response carries none or the caller has none — the
+/// [`safe_download_filename`] shape); [`parse_content_disposition_filename`
+/// extracts the `filename=` parameter from it.
+fn resolve_download_filename(
+    suggested: Option<&str>,
+    content_disposition: Option<&str>,
+    url: &Url,
+) -> String {
     let candidate = suggested
         .map(str::trim)
         .filter(|suggested| !suggested.is_empty())
         .map(str::to_owned)
+        .or_else(|| {
+            content_disposition
+                .and_then(parse_content_disposition_filename)
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
         .or_else(|| url_path_basename(url))
         .unwrap_or_default();
     sanitize_filename(&candidate)
+}
+
+/// Extracts the `filename` parameter from a `Content-Disposition` header
+/// value (D154). The parameter name matches ASCII case-insensitively; the
+/// value rides quoted (`filename="x"`, inner characters verbatim) or
+/// unquoted (`filename=x`, surrounding whitespace trimmed). Parameters
+/// without an `=` (the disposition type, e.g. `attachment`) and other
+/// parameters are skipped; the first non-empty `filename=` wins.
+///
+/// The RFC 5987 extended parameter (`filename*=UTF-8''...`) is a recorded
+/// refinement — v0 reads the plain `filename=` only. Returns `None` when
+/// no usable `filename=` rides.
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for parameter in header.split(';') {
+        let Some((name, value)) = parameter.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("filename") {
+            continue;
+        }
+        let value = value.trim();
+        let unquoted = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_owned());
+        }
+    }
+    None
 }
 
 /// The URL's last path segment (the basename) — `None` when the path ends
@@ -157,12 +214,15 @@ impl std::error::Error for DownloadError {}
 /// Initiated row, fetches the URL as a raw GET over [`Client::fetch`]
 /// (the D66 shape — cookies attach from the jar inside the fetch; the
 /// body rides as raw bytes — no UTF-8 gate, unlike the navigation
-/// surface's document decode), gates on a 2xx status, creates the
-/// downloads directory, writes the body under the safe file name, and
-/// records the terminal state (Completed with the byte counts + the
-/// wall time; Failed on any failure — the terminal-state writes are
-/// best-effort: the transfer outcome rides the return value, the D138
-/// fail-open posture extends).
+/// surface's document decode), gates on a 2xx status, resolves the
+/// effective file name (the D154 precedence ladder — the `<a download>`
+/// suggestion, the response's `Content-Disposition` filename, the URL
+/// basename — correcting the provisional row name when the header supplies
+/// a different one), creates the downloads directory, writes the body
+/// under it, and records the terminal state (Completed with the byte
+/// counts + the wall time; Failed on any failure — the terminal-state
+/// writes are best-effort: the transfer outcome rides the return value,
+/// the D138 fail-open posture extends).
 ///
 /// Returns the new row's ULID id on completion. The failure paths record
 /// a Failed row before reporting (the shelf shows the failure — the D142
@@ -182,9 +242,9 @@ pub fn initiate_download(
     suggested: Option<&str>,
     now_ms: u64,
 ) -> Result<String, DownloadError> {
-    let filename = safe_download_filename(suggested, url);
+    let provisional = safe_download_filename(suggested, url);
     let id = store
-        .add_download(&url.to_string(), &filename, now_ms)
+        .add_download(&url.to_string(), &provisional, now_ms)
         .map_err(DownloadError::Store)?;
     let request = Request::get(url.clone());
     let response = match client.fetch(&request, now_ms) {
@@ -201,6 +261,15 @@ pub fn initiate_download(
     let total_bytes = response
         .header("content-length")
         .and_then(|value| value.parse::<u64>().ok());
+    // The response's `Content-Disposition` can supply the filename (the
+    // server's hint — D154); it sits between the `<a download>` suggestion
+    // and the URL basename. The effective name corrects the provisional
+    // row name when it differs (best-effort — the shelf is the record).
+    let filename =
+        resolve_download_filename(suggested, response.header("content-disposition"), url);
+    if filename != provisional {
+        let _ = store.rename_download(&id, &filename);
+    }
     let target = downloads_dir.join(&filename);
     let write = fs::create_dir_all(downloads_dir).and_then(|()| fs::write(&target, &response.body));
     match write {
@@ -447,5 +516,114 @@ mod tests {
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].state, DownloadState::Failed);
         assert_eq!(downloads[0].completed_at_ms, Some(2_000));
+    }
+
+    // --- the Content-Disposition filename tier (D154) -----------------
+
+    #[test]
+    fn should_parse_a_quoted_content_disposition_filename() {
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=\"report.pdf\""),
+            Some("report.pdf".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_parse_an_unquoted_content_disposition_filename() {
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=report.pdf"),
+            Some("report.pdf".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_ignore_other_parameters_and_the_disposition_type() {
+        assert_eq!(
+            parse_content_disposition_filename(
+                "attachment; charset=utf-8; filename=\"a.bin\"; size=10"
+            ),
+            Some("a.bin".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_match_the_filename_parameter_case_insensitively() {
+        assert_eq!(
+            parse_content_disposition_filename("ATTACHMENT; FILENAME=\"x.bin\""),
+            Some("x.bin".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_return_none_without_a_usable_filename() {
+        assert_eq!(parse_content_disposition_filename("attachment"), None);
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=\"\""),
+            None
+        );
+        assert_eq!(parse_content_disposition_filename("inline"), None);
+    }
+
+    #[test]
+    fn should_ignore_the_rfc5987_extended_parameter() {
+        // The `filename*` (RFC 5987) parameter is a recorded refinement —
+        // v0 reads the plain `filename=` only.
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename*=UTF-8''report%20pdf.pdf"),
+            None
+        );
+    }
+
+    #[test]
+    fn should_prefer_the_suggestion_over_the_content_disposition_filename() {
+        let url = Url::parse("https://example.test/f/report.bin").expect("parses");
+        assert_eq!(
+            resolve_download_filename(
+                Some("mine.pdf"),
+                Some("attachment; filename=\"server.bin\""),
+                &url
+            ),
+            "mine.pdf",
+            "the <a download> suggestion wins over the Content-Disposition name"
+        );
+    }
+
+    #[test]
+    fn should_prefer_the_content_disposition_filename_over_the_url_basename() {
+        let url = Url::parse("https://example.test/f/report.bin").expect("parses");
+        assert_eq!(
+            resolve_download_filename(None, Some("attachment; filename=\"server.bin\""), &url),
+            "server.bin",
+            "the Content-Disposition name beats the URL basename"
+        );
+    }
+
+    #[test]
+    fn should_fall_back_to_the_url_basename_without_a_content_disposition_filename() {
+        let url = Url::parse("https://example.test/f/report.bin").expect("parses");
+        assert_eq!(
+            resolve_download_filename(None, Some("attachment"), &url),
+            "report.bin",
+            "a filename-less Content-Disposition falls through to the URL basename"
+        );
+        assert_eq!(
+            resolve_download_filename(None, None, &url),
+            "report.bin",
+            "no Content-Disposition rides the URL basename"
+        );
+    }
+
+    #[test]
+    fn should_sanitize_the_content_disposition_filename() {
+        let url = Url::parse("https://example.test/f").expect("parses");
+        assert_eq!(
+            resolve_download_filename(
+                None,
+                Some("attachment; filename=\"../../etc/passwd\""),
+                &url
+            ),
+            "passwd",
+            "the Content-Disposition name basenames + sanitizes like any candidate"
+        );
     }
 }

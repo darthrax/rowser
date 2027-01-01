@@ -224,3 +224,76 @@ fn should_record_the_indeterminate_progress_when_no_content_length_rides() {
         "the read-until-close body rides whole"
     );
 }
+
+#[test]
+fn should_write_the_content_disposition_filename_and_record_it() {
+    // The server's `Content-Disposition` filename rides when the page
+    // carries no `<a download>` suggestion (D154 — the server's hint is
+    // the middle tier): the file lands under the header's name + the row
+    // is corrected to it (the URL basename does not ride alongside).
+    let dir = TempDownloadsDir::new("content-disposition");
+    let connector = CannedConnector::new(response(
+        200,
+        "OK",
+        &[(
+            "Content-Disposition",
+            "attachment; filename=\"server-name.bin\"",
+        )],
+        b"data",
+    ));
+    let mut client = Client::new(connector, CookieJar::new());
+    let store = Storage::open_in_memory().expect("the in-memory store opens");
+    let url = Url::parse("https://dl.test/files/report.bin").expect("parses");
+
+    rowser_shell::initiate_download(&mut client, &store, dir.0.as_path(), &url, None, 6_000)
+        .expect("the transfer completes");
+
+    assert!(
+        dir.0.join("server-name.bin").is_file(),
+        "the Content-Disposition name rides the file"
+    );
+    assert!(
+        !dir.0.join("report.bin").exists(),
+        "the URL basename does not ride alongside"
+    );
+    let downloads = store.downloads(10).expect("the read succeeds");
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(
+        downloads[0].filename, "server-name.bin",
+        "the row is corrected to the effective name"
+    );
+    assert_eq!(downloads[0].state, DownloadState::Completed);
+}
+
+#[test]
+fn should_prefer_the_suggestion_over_the_content_disposition_filename() {
+    // The `<a download>` suggestion is the page's explicit intent — it
+    // wins over the server's `Content-Disposition` hint (D154).
+    let dir = TempDownloadsDir::new("suggested-beats-cd");
+    let connector = CannedConnector::new(response(
+        200,
+        "OK",
+        &[("Content-Disposition", "attachment; filename=\"server.bin\"")],
+        b"data",
+    ));
+    let mut client = Client::new(connector, CookieJar::new());
+    let store = Storage::open_in_memory().expect("the in-memory store opens");
+    let url = Url::parse("https://dl.test/files/report.bin").expect("parses");
+
+    rowser_shell::initiate_download(
+        &mut client,
+        &store,
+        dir.0.as_path(),
+        &url,
+        Some("mine.pdf"),
+        7_000,
+    )
+    .expect("the transfer completes");
+
+    assert!(
+        dir.0.join("mine.pdf").is_file(),
+        "the suggested name rides the file"
+    );
+    let downloads = store.downloads(10).expect("the read succeeds");
+    assert_eq!(downloads[0].filename, "mine.pdf");
+}
