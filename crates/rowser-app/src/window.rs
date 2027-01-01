@@ -394,6 +394,21 @@ struct WindowApp {
     /// the test helpers and the headless-windowed state ride a zero band
     /// (the injection-seam shape — the existing pins keep their geometry).
     band_height: u32,
+    /// The session navigation stack (leg 149, D157 — features.md C3's
+    /// back/forward half): the top-level pages this window session has
+    /// presented, oldest first. A fresh navigation pushes its final URL
+    /// (truncating the forward entries — the D94 browser shape); the
+    /// back/forward buttons move [`Self::session_index`] over the stack
+    /// and re-present the landed entry (the re-fetch shape — no document
+    /// restoration in v0; the D94 recorded refinement). The entry URL
+    /// (the URL entry + the session restore) seeds the stack; the
+    /// file/default/listing entries carry no URL and seed an empty stack
+    /// (the buttons stay disabled).
+    session_stack: Vec<Url>,
+    /// The session stack's current index (leg 149, D157): the entry the
+    /// window presents. Meaningful while the stack is non-empty (the
+    /// back button enables at index > 0; the forward at index < len - 1).
+    session_index: usize,
     /// The page to present: the real content raster at the current scroll
     /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
     /// semantics).
@@ -1199,6 +1214,24 @@ impl WindowApp {
     }
 
     /// Rasterizes the built page at the current scroll offset below the
+    /// Paints the chrome band's controls over the presented framebuffer
+    /// (leg 149, D157): the nav buttons' enabled state rides the session
+    /// stack (back at index > 0; forward at index < len - 1). The band-0
+    /// shape is a no-op (the injection-seam posture — the test helpers +
+    /// the headless-windowed state). Rides every raster site (present,
+    /// repaint, resize) — the controls never outlive the frame.
+    fn paint_chrome_controls(&mut self) {
+        let back_enabled = !self.session_stack.is_empty() && self.session_index > 0;
+        let forward_enabled =
+            !self.session_stack.is_empty() && self.session_index + 1 < self.session_stack.len();
+        chrome::paint_nav_controls(
+            &mut self.framebuffer,
+            self.band_height,
+            back_enabled,
+            forward_enabled,
+        );
+    }
+
     /// chrome band and re-presents it (upload + frame): the shared
     /// presentation tail of the scroll (D37), focus (D40), form-edit
     /// (leg 24), and resize (leg 40) seams. No-op without a built page, in
@@ -1214,6 +1247,7 @@ impl WindowApp {
             self.canvas.1 + self.band_height,
             self.band_height,
         );
+        self.paint_chrome_controls();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.upload(&self.framebuffer);
         }
@@ -1287,6 +1321,7 @@ impl WindowApp {
                     height,
                     self.band_height,
                 );
+                self.paint_chrome_controls();
             }
         }
         if let Some(renderer) = self.renderer.as_mut() {
@@ -2518,6 +2553,24 @@ impl WindowApp {
         let Some(cursor) = self.cursor else {
             return;
         };
+        // D157: the band's first consumer — the nav controls. A click
+        // inside the band resolves onto a nav button (back/forward — the
+        // session cursor moves + the landed entry re-presents); a band
+        // click outside the buttons stays inert chrome (the D156 posture
+        // extends). The degenerate surface (the band-eaten resize — the
+        // D48 class) keeps the band inert too (window_to_document's guard
+        // rides the fall-through).
+        if self.band_height > 0
+            && cursor.y < self.band_height as f64
+            && chrome::page_region_height(self.surface.1, self.band_height).is_some()
+        {
+            match chrome::band_target_at(cursor.x, cursor.y, self.band_height) {
+                Some(chrome::ChromeTarget::Back) => self.navigate_session(-1),
+                Some(chrome::ChromeTarget::Forward) => self.navigate_session(1),
+                None => {}
+            }
+            return;
+        }
         let Some((x, y)) = hit::window_to_document(
             cursor.x,
             cursor.y,
@@ -2527,8 +2580,9 @@ impl WindowApp {
             self.band_height,
         ) else {
             // The chrome band occupies the window's top rows (D156): a
-            // click inside the band is chrome — the band v0 is draw-only,
-            // so the click is inert (no document action).
+            // click inside the band is chrome — outside the nav buttons
+            // (or on a degenerate surface) the click is inert (no
+            // document action).
             return;
         };
         // The hit phase reads the kept tree; the mutation phase (focus,
@@ -2838,16 +2892,22 @@ impl WindowApp {
         }
     }
 
-    /// Rebuilds the windowed state over a fetched document (leg 60,
-    /// D68): the page pipeline builds the new document at the current
-    /// canvas width (the D48 posture), the script surface re-hydrates it,
-    /// and the interaction state resets — a new document invalidates
-    /// every focus/form path, and the scroll returns to the top.
+    /// Commits a fetched navigation result over the presented page (the
+    /// shared presentation body — leg 149, D157): the page pipeline
+    /// builds the new document at the current canvas width (the D48
+    /// posture), the script surface re-hydrates it, and the interaction
+    /// state resets — a new document invalidates every focus/form path,
+    /// and the scroll returns to the top. Returns whether the page
+    /// presented (the early-return failure arms keep the presented page —
+    /// the D26 degrade policy — the new document never partially replaces
+    /// the old).
     ///
-    /// A build or hydration failure keeps the presented page (the D26
-    /// degrade policy — the new document never partially replaces the
-    /// old).
-    fn apply_navigated_result(&mut self, result: NavigationResult) {
+    /// [`Self::apply_navigated_result`] rides this for a fresh navigation
+    /// (the session-stack push + the visit record follow); the session
+    /// back/forward move rides it directly (no push, no record — the
+    /// D150 posture: a session move is a cursor move over the recorded
+    /// visits, not a new navigation).
+    fn commit_navigated_result(&mut self, result: NavigationResult) -> bool {
         // D100: the realm restarts per navigation — the live WebSocket
         // sessions die with it (the D94 posture; the recorded refinement:
         // no cross-navigation survival).
@@ -2864,7 +2924,7 @@ impl WindowApp {
                     "rowser-app: navigation to {} fetched, but the page failed to build ({err})",
                     result.final_url
                 );
-                return;
+                return false;
             }
         };
         // D79: the outgoing realm's queued writes drain under its origin
@@ -2899,7 +2959,7 @@ impl WindowApp {
                     result.final_url
                 );
                 self.script = outgoing;
-                return;
+                return false;
             }
         };
         // D79: the fresh realm's storage binding — the final URL's origin
@@ -2927,7 +2987,7 @@ impl WindowApp {
                 result.final_url
             );
             self.script = outgoing;
-            return;
+            return false;
         }
         // D74: the fresh realm's wall-clock origin — its virtual clock
         // restarts with the surface (the D59 page-load semantics).
@@ -2938,7 +2998,7 @@ impl WindowApp {
                 result.final_url
             );
             self.script = outgoing;
-            return;
+            return false;
         }
         // D83: the baseline signature — captured between hydration and the
         // page-load script pass (the surface-build order): the page-load
@@ -2952,7 +3012,7 @@ impl WindowApp {
                     result.final_url
                 );
                 self.script = outgoing;
-                return;
+                return false;
             }
         };
         // D73 + D133 (G1) + D134 (G7): the page-load script step over
@@ -3018,6 +3078,30 @@ impl WindowApp {
         self.focus = FocusState::new();
         self.form = FormState::new();
         self.present();
+        true
+    }
+
+    /// Rebuilds the windowed state over a fetched document (leg 60,
+    /// D68) + records the session's navigation (leg 149, D157): the
+    /// commit body presents the page, then the fresh navigation pushes
+    /// the session stack (truncating the forward entries the browser
+    /// shape discards — the D94 precedent) + records the visit (the
+    /// D137 site). The session back/forward move rides
+    /// [`Self::commit_navigated_result`] directly (no push, no record —
+    /// the D150 posture).
+    fn apply_navigated_result(&mut self, result: NavigationResult) {
+        if !self.commit_navigated_result(result) {
+            return;
+        }
+        // D157: the fresh navigation pushes the session stack — the
+        // forward entries the browser shape discards are truncated first
+        // (the D94 precedent). The commit above set `base_url` to the
+        // final URL (a successful commit always carries one).
+        if let Some(url) = self.base_url.clone() {
+            self.session_stack.truncate(self.session_index + 1);
+            self.session_stack.push(url);
+            self.session_index = self.session_stack.len() - 1;
+        }
         // D137: the recording site — the presented navigation is a
         // history visit (the D136 store's first consumer). The title
         // rides the presented document's first `title` element (the
@@ -3033,6 +3117,65 @@ impl WindowApp {
             self.base_url.as_ref(),
             visit_title.as_deref(),
         );
+    }
+
+    /// Moves the session cursor and re-presents the landed entry (leg
+    /// 149, D157 — features.md C3's back/forward half): the band nav
+    /// buttons' action. The cursor move is the user's action — it rides
+    /// even when the re-present fails (the browser shape — the error page
+    /// carries the failure, the D151 posture). The re-present re-fetches
+    /// the landed entry through the navigation surface (the v0 shape — no
+    /// document restoration; the D94 recorded refinement — the bfcache
+    /// class rides a refinement).
+    ///
+    /// The gates fire before any mutation: an empty stack or an
+    /// out-of-range target is a silent no-op (the disabled button's shape
+    /// — the D94 out-of-range posture); an absent navigation surface is
+    /// the defensive gate (unreachable while the stack is non-empty —
+    /// the stack only grows through navigations, which need the surface).
+    fn navigate_session(&mut self, delta: i32) {
+        if self.session_stack.is_empty() {
+            return;
+        }
+        let target = self.session_index as i64 + delta as i64;
+        if target < 0 || target as usize >= self.session_stack.len() {
+            // Out of range: the disabled button's shape (the D94 no-op
+            // posture — the browser shape).
+            return;
+        }
+        let target = target as usize;
+        let url = self.session_stack[target].clone();
+        self.session_index = target;
+        if self.navigation.is_none() {
+            // Defensive gate (unreachable while the stack is non-empty):
+            // the cursor moved, the page keeps presenting (the D26
+            // posture).
+            eprintln!(
+                "rowser-app: the session move to {url} has no navigation surface; \
+                 the page keeps presenting"
+            );
+            return;
+        }
+        // The request-site context (the D85 shape — the link-navigation
+        // sibling): a session move is a top-level safe GET. Built before
+        // the navigation borrow — the site context keys off `base_url`,
+        // the gate keys off the surface.
+        let site = self.page_site(true, true);
+        let Some(navigation) = self.navigation.as_mut() else {
+            return;
+        };
+        match navigation.navigate_with_site(&url, &site) {
+            Ok(result) => {
+                self.commit_navigated_result(result);
+            }
+            Err(err) => {
+                eprintln!("rowser-app: the session move to {url} failed ({err})");
+                self.present_error_page(&url, &err);
+            }
+        }
+        // D80: the jar may have picked up Set-Cookie headers — the save
+        // gate decides whether the file writes (the D68 sibling shape).
+        self.persist_cookies();
     }
 
     /// Presents the error page over a failed navigation (leg 143, C13 —
@@ -3206,6 +3349,7 @@ impl WindowApp {
             self.canvas.1 + self.band_height,
             self.band_height,
         );
+        self.paint_chrome_controls();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.upload(&self.framebuffer);
         }
@@ -4617,12 +4761,22 @@ pub(crate) fn run(
         surface: (0, 0),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         band_height: chrome::BAND_HEIGHT_PX,
+        session_stack: Vec::new(),
+        session_index: 0,
         framebuffer,
         history_page: history,
         bookmarks_page: bookmarks,
         downloads_page: downloads,
         presented_query: None,
     };
+    // D157: the session stack seeds at the entry URL — the URL entry's
+    // document and the restored session's page are the session's first
+    // back/forward stop (the restore rides the URL entry's shape — the
+    // D150 posture); the file/default/listing entries carry no URL and
+    // seed an empty stack (the nav buttons stay disabled).
+    if let Some(url) = app.base_url.clone() {
+        app.session_stack.push(url);
+    }
     // D137: the URL entry's initial page records its visit — the same
     // recording-site shape the in-window navigation rides (the
     // file/default entries carry no base URL and record nothing — the
@@ -4817,6 +4971,8 @@ pub(crate) fn run_wpt(
         surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
         band_height: 0,
+        session_stack: Vec::new(),
+        session_index: 0,
         framebuffer: resolved.framebuffer,
         // D138: the WPT runner's page is never the internal history
         // listing — the form intercept stays off.
@@ -5019,6 +5175,8 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            session_stack: Vec::new(),
+            session_index: 0,
             framebuffer,
             // D138: the fixture pages are never the internal history
             // listing — the form intercept stays off.
@@ -5111,16 +5269,19 @@ mod tests {
 
     #[test]
     fn should_ignore_a_click_inside_the_band() {
-        // The band is inert in v0 (draw-only): a click inside it has no
-        // document mapping. A click below the band rides the shifted
-        // mapping — the ring fixture's fragment (20, 20, 17.6, 16.0).
+        // The band carries the nav controls (D157): a click inside the
+        // band resolves onto the nav buttons (the back/forward rects);
+        // a click in the band's gap stays inert (no document mapping).
+        // A click below the band rides the shifted mapping — the ring
+        // fixture's fragment (20, 20, 17.6, 16.0).
         let html = "<style>div { margin: 20px }</style><div><a href=\"basic.html\">AB</a></div>";
         let mut app = app_over(html);
         app.band_height = chrome::BAND_HEIGHT_PX;
         app.apply_resize(640, 360);
+        // (25, 10) rides the gap between the nav buttons — inert.
         app.cursor = Some(PhysicalPosition::new(25.0, 10.0));
         app.apply_click();
-        assert_eq!(app.focus.focused(), None, "a band click is inert");
+        assert_eq!(app.focus.focused(), None, "a band gap click is inert");
         // The fragment's document rows (20, 36) ride at window rows
         // (48, 64): the click at (25, 53) hits the link.
         app.cursor = Some(PhysicalPosition::new(25.0, 53.0));
@@ -5128,6 +5289,203 @@ mod tests {
         assert!(
             app.focus.focused().is_some(),
             "the click below the band hits the fragment"
+        );
+    }
+
+    // --- The nav controls (leg 149, D157) -----------------------------------
+    //
+    // The band's first consumer: the back/forward buttons ride the
+    // session stack. The stack pins inject the stack state explicitly
+    // (the D156 injection-seam shape — the run()-level seeding rides the
+    // windowed smoke + the review; the helper apps start empty).
+
+    /// Seeds the session stack over the given URLs (the back/forward test
+    /// shape — leg 149, D157): the cursor rides `index`.
+    fn seed_session_stack(app: &mut WindowApp, urls: &[&str], index: usize) {
+        app.session_stack = urls
+            .iter()
+            .map(|url| Url::parse(url).expect("the test URLs parse"))
+            .collect();
+        app.session_index = index;
+    }
+
+    #[test]
+    fn should_navigate_back_to_the_previous_url_on_a_back_button_click() {
+        let (mock, captured) = NavMock::new(&[
+            ("http://a.test/", "<b>BACK-A</b>"),
+            ("http://b.test/", "<b>FORWARD-B</b>"),
+        ]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        // The click at the back button's rect rides the cursor → the
+        // session cursor moves to entry 0 → the landed entry re-presents.
+        app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
+        app.apply_click();
+        assert_eq!(app.session_index, 0, "the cursor moved back");
+        let urls: Vec<String> = {
+            let guard = captured.lock().expect("the recorder mutex is not poisoned");
+            guard.iter().map(|request| request.0.clone()).collect()
+        };
+        assert!(
+            urls.iter().any(|url| url == "http://a.test/"),
+            "the back button re-presented the previous entry: {urls:?}"
+        );
+        // The presented page is the landed entry's document.
+        let text = app.page.as_ref().map(|page| document_text(page.document()));
+        assert_eq!(text.as_deref(), Some("BACK-A"), "the landed entry presents");
+    }
+
+    #[test]
+    fn should_navigate_forward_on_a_forward_button_click() {
+        let (mock, captured) = NavMock::new(&[
+            ("http://a.test/", "<b>BACK-A</b>"),
+            ("http://b.test/", "<b>FORWARD-B</b>"),
+        ]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 0);
+        // The click at the forward button's rect (35, 10) → the cursor
+        // moves to entry 1 → the landed entry re-presents.
+        app.cursor = Some(PhysicalPosition::new(35.0, 10.0));
+        app.apply_click();
+        assert_eq!(app.session_index, 1, "the cursor moved forward");
+        let urls: Vec<String> = {
+            let guard = captured.lock().expect("the recorder mutex is not poisoned");
+            guard.iter().map(|request| request.0.clone()).collect()
+        };
+        assert!(
+            urls.iter().any(|url| url == "http://b.test/"),
+            "the forward button re-presented the next entry: {urls:?}"
+        );
+        let text = app.page.as_ref().map(|page| document_text(page.document()));
+        assert_eq!(
+            text.as_deref(),
+            Some("FORWARD-B"),
+            "the landed entry presents"
+        );
+    }
+
+    #[test]
+    fn should_truncate_the_forward_entries_on_a_fresh_navigation_after_back() {
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        seed_session_stack(
+            &mut app,
+            &["http://a.test/", "http://b.test/", "http://c.test/"],
+            1,
+        );
+        // A fresh navigation (the D137 convergence shape) pushes the new
+        // URL + truncates the forward entries (the D94 browser shape).
+        app.apply_navigated_result(navigation_result_with_headers(&[]));
+        let stack: Vec<String> = app
+            .session_stack
+            .iter()
+            .map(|url| url.to_string())
+            .collect();
+        assert_eq!(
+            stack,
+            vec!["http://a.test/", "http://b.test/", "http://nav.test/"],
+            "the fresh navigation truncates the forward entries + pushes"
+        );
+        assert_eq!(app.session_index, 2, "the cursor rides the pushed entry");
+    }
+
+    #[test]
+    fn should_not_record_a_visit_for_a_session_move() {
+        let (mock, _captured) = NavMock::new(&[("http://a.test/", "<b>BACK-A</b>")]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        // Seed one visit (the D137 shape) — the session move must not add
+        // one (the D150 posture: a session move is not a navigation).
+        let url_b = Url::parse("http://b.test/").expect("the test URL parses");
+        record_history_visit(app.storage.as_ref(), Some(&url_b), None);
+        app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
+        app.apply_click();
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the store is injected")
+            .visits(10)
+            .expect("the visits read");
+        assert_eq!(
+            visits.len(),
+            1,
+            "the session move records no visit (the D150 posture)"
+        );
+    }
+
+    #[test]
+    fn should_ignore_an_out_of_range_session_move() {
+        // The cursor at the stack bottom: the back button is disabled —
+        // the click is a silent no-op (the D94 out-of-range posture).
+        let (mock, captured) = NavMock::new(&[("http://a.test/", "<b>BACK-A</b>")]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 0);
+        app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
+        app.apply_click();
+        assert_eq!(app.session_index, 0, "the cursor stays at the bottom");
+        let urls: Vec<String> = {
+            let guard = captured.lock().expect("the recorder mutex is not poisoned");
+            guard.iter().map(|request| request.0.clone()).collect()
+        };
+        assert!(urls.is_empty(), "no navigation rode the disabled button");
+    }
+
+    #[test]
+    fn should_keep_the_session_stack_when_a_session_move_fails() {
+        // The landed entry's fetch fails (the mock carries no canned
+        // response) — the error page presents (the D151 posture) + the
+        // session stack keeps its shape (the cursor moved; the stack
+        // survives the failure).
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<b>START</b>", mock, None);
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.cursor = Some(PhysicalPosition::new(10.0, 10.0));
+        app.apply_click();
+        assert_eq!(
+            app.session_index, 0,
+            "the cursor moved over the failed entry"
+        );
+        assert_eq!(app.session_stack.len(), 2, "the stack survives the failure");
+        assert!(
+            app.base_url.is_none(),
+            "the error page carries no URL (the D151 posture)"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_nav_buttons_from_the_session_stack_state() {
+        let mut app = app_over("<b>AB</b>");
+        app.band_height = chrome::BAND_HEIGHT_PX;
+        app.apply_resize(640, 360);
+        // The empty stack: both buttons disabled (the light arrows).
+        app.present();
+        assert_eq!(
+            app.framebuffer.pixel(14, 14),
+            Some(chrome::nav_arrow_disabled()),
+            "the empty stack disables the back button"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(38, 14),
+            Some(chrome::nav_arrow_disabled()),
+            "the empty stack disables the forward button"
+        );
+        // The seeded stack at index 1: back enabled, forward disabled.
+        seed_session_stack(&mut app, &["http://a.test/", "http://b.test/"], 1);
+        app.present();
+        assert_eq!(
+            app.framebuffer.pixel(14, 14),
+            Some(chrome::nav_arrow_enabled()),
+            "the cursor past the bottom enables the back button"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(38, 14),
+            Some(chrome::nav_arrow_disabled()),
+            "the top entry disables the forward button"
         );
     }
 
@@ -10227,6 +10585,8 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            session_stack: Vec::new(),
+            session_index: 0,
             framebuffer,
         }
     }
@@ -10602,6 +10962,8 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            session_stack: Vec::new(),
+            session_index: 0,
             framebuffer,
         }
     }
@@ -11376,6 +11738,8 @@ mod tests {
             surface: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             canvas: (SAMPLE_WIDTH, SAMPLE_HEIGHT),
             band_height: 0,
+            session_stack: Vec::new(),
+            session_index: 0,
             framebuffer,
         }
     }
