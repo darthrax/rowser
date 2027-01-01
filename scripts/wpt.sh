@@ -2,12 +2,12 @@
 # WPT subset harness — v0 (leg 124, D131).
 #
 # Scope: pin verification + candidate-test enumeration. The run half (per-test
-# windowed execution + verdict extraction) is NOT wired yet — the measured
-# realm gap map in docs/decisions.md D131 (G1–G7) gates it: the realm skips
-# external <script src> (crates/rowser-script/src/scripts.rs) and lacks the
-# globals testharness.js needs (self, the window-hierarchy globals,
-# createElementNS, getElementsByTagName, readyState, the load event), so no
-# WPT test can run until those land.
+# windowed execution + verdict extraction) is NOT wired yet — the remaining
+# realm gaps gate it: the D131 gap map's G1 (external <script src>) closed at
+# D133 and G2–G6 closed at D132; G7 (the load event never fires) + G8
+# (postMessage/MessageChannel) stand, and the run-half design (local static
+# server + windowed Xvfb runs + the Realm::evaluate verdict probe) is recorded
+# in docs/decisions.md D131 for the successor.
 #
 # Usage:
 #   scripts/wpt.sh verify                 # the checkout exists at the pinned commit
@@ -92,7 +92,7 @@ cmd_list() {
 }
 
 cmd_run() {
-  die "the run half is not wired yet — the measured realm gap map in docs/decisions.md D131 (G1–G7) gates it; the run-half design (local static server + windowed Xvfb runs + the Realm::evaluate verdict probe) is recorded there for the successor"
+  die "the run half is not wired yet — the remaining realm gaps gate it: G7 (the load event) + G8 (postMessage/MessageChannel) of the D131 gap map (G1 closed at D133, G2–G6 at D132); the run-half design (local static server + windowed Xvfb runs + the Realm::evaluate verdict probe) is recorded in docs/decisions.md D131 for the successor"
 }
 
 case "${1:-}" in

@@ -98,8 +98,8 @@ use rowser_net::{
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
-    FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, StorageWriteKind,
-    StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest,
+    FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, ScriptSlot, StorageWriteKind,
+    StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest, collect_script_slots,
 };
 use rowser_shell::{NavError, Navigation, NavigationResult};
 use rowser_storage::Storage;
@@ -2023,10 +2023,18 @@ impl WindowApp {
                 return;
             }
         };
-        // D73: the page-load script step over the fetched document — the
-        // new page's inline scripts execute; failures report and the page
-        // survives (report-and-continue).
-        execute_page_scripts(&mut script, page.document(), &result.final_url.to_string());
+        // D73 + D133 (G1): the page-load script step over the fetched
+        // document — the new page's classic scripts execute (the external
+        // src slots fetch through the navigation surface, resolved against
+        // the final URL); failures report and the page survives
+        // (report-and-continue).
+        execute_page_scripts(
+            &mut script,
+            page.document(),
+            &result.final_url.to_string(),
+            Some(&result.final_url),
+            self.navigation.as_mut(),
+        );
         // D79: the fresh realm's page-load storage drain.
         drain_storage_writes(
             &mut script,
@@ -2300,24 +2308,97 @@ fn resolve_url_page(
     })
 }
 
-/// The page-load script step (D73): the presented page's inline classic
-/// scripts execute in document order over the hydrated realm — the D72
-/// RAWTEXT bodies are now run. Report-and-continue (the browser posture):
+/// The page-load script step (D73; the D133 G1 external-script fetch):
+/// the presented page's classic scripts execute in document order over
+/// the hydrated realm — the D72 RAWTEXT inline bodies + the fetched
+/// external bodies. The fetch step resolves each `src` slot against the
+/// page URL and fills its body (a failed fetch leaves the slot bodyless
+/// — the pass skips it). Report-and-continue (the browser posture):
 /// each failure reports with its 1-based position and the page survives;
 /// the realm-level failures stay fail-closed at the hydrate step (D36).
 /// The pass ends with its microtask checkpoint (leg 66, D74 — the
 /// D73-recorded drain policy, decided here): promise jobs the scripts
 /// scheduled run before the loop's first tick.
-fn execute_page_scripts(script: &mut JsEngine, document: &rowser_dom::Document, origin: &str) {
-    let report = script.execute_inline_scripts(document);
+fn execute_page_scripts(
+    script: &mut JsEngine,
+    document: &rowser_dom::Document,
+    origin: &str,
+    base_url: Option<&Url>,
+    navigation: Option<&mut Navigation>,
+) {
+    let mut slots = collect_script_slots(document);
+    fetch_external_script_bodies(&mut slots, base_url, navigation, origin);
+    let report = script.execute_script_slots(&slots);
     for (position, error) in report.errors.iter().enumerate() {
         eprintln!(
-            "rowser-app: inline script {} failed at {origin} ({error})",
+            "rowser-app: script {} failed at {origin} ({error})",
             position + 1
         );
     }
     if let Err(err) = script.run_jobs() {
         eprintln!("rowser-app: the page-load job checkpoint failed at {origin} ({err})");
+    }
+}
+
+/// The D133 G1 external-script fetch step: each slot carrying a `src`
+/// resolves it against the page URL and fetches the body through the
+/// navigation client (the page-load path's synchronous fetch shape — the
+/// D66 client, cookie-attached per host, the redirect policy unchanged).
+/// The browser shape: a classic script load is not CORS-gated (the
+/// `crossorigin` attribute is not modeled), and a fetch failure leaves
+/// the slot bodyless — the pass skips it and the page survives
+/// (report-and-continue; the element `error` event is a recorded
+/// refinement). A page carrying no base URL or no navigation surface
+/// (the file/default entries) leaves every src slot bodyless with a
+/// report.
+fn fetch_external_script_bodies(
+    slots: &mut [ScriptSlot],
+    base_url: Option<&Url>,
+    mut navigation: Option<&mut Navigation>,
+    origin: &str,
+) {
+    for slot in slots.iter_mut() {
+        let Some(src) = slot.src.as_deref() else {
+            continue;
+        };
+        let url = match base_url {
+            Some(base_url) => match base_url.resolve(src) {
+                Ok(url) => url,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the external script {src:?} at {origin} failed to resolve \
+                         against the page URL ({err}); its body never runs"
+                    );
+                    continue;
+                }
+            },
+            None => {
+                eprintln!(
+                    "rowser-app: the external script {src:?} at {origin} cannot resolve \
+                     (the page carries no base URL); its body never runs"
+                );
+                continue;
+            }
+        };
+        let Some(navigation) = navigation.as_deref_mut() else {
+            eprintln!(
+                "rowser-app: the external script {src:?} at {origin} has no fetch path \
+                 (the page carries no navigation); its body never runs"
+            );
+            continue;
+        };
+        match navigation
+            .client_mut()
+            .fetch(&Request::get(url), wall_now_ms())
+        {
+            Ok(response) => {
+                slot.body = Some(String::from_utf8_lossy(&response.body).into_owned());
+            }
+            Err(err) => eprintln!(
+                "rowser-app: the external script {src:?} at {origin} failed to fetch ({err}); \
+                 its body never runs"
+            ),
+        }
     }
 }
 
@@ -2712,7 +2793,7 @@ fn build_script_surface(
     document: &rowser_dom::Document,
     origin_label: &str,
     url: Option<&Url>,
-    navigation: Option<&mut Navigation>,
+    mut navigation: Option<&mut Navigation>,
     storage: &mut Option<Storage>,
     session: &mut BTreeMap<String, Vec<(String, String)>>,
 ) -> Result<(JsEngine, Option<String>, Option<String>, String), WindowError> {
@@ -2733,7 +2814,16 @@ fn build_script_surface(
     // follow diverge from it, and the first tick's sync re-lays-out the
     // page from the realm snapshot.
     let realm_signature = script.realm_signature().map_err(WindowError::Script)?;
-    execute_page_scripts(&mut script, document, origin_label);
+    // D73 + D133 (G1): the page-load script pass — the external src slots
+    // fetch through the navigation surface, resolved against the document
+    // URL (the realm binding's url).
+    execute_page_scripts(
+        &mut script,
+        document,
+        origin_label,
+        url,
+        navigation.as_deref_mut(),
+    );
     drain_storage_writes(&mut script, storage, bound_origin.as_deref(), session);
     // D84: the fresh realm's page-load cookie drain.
     drain_cookie_writes(
@@ -3068,6 +3158,22 @@ mod tests {
         storage: Option<Storage>,
         session: BTreeMap<String, Vec<(String, String)>>,
     ) -> WindowApp {
+        app_over_with_navigation(html, url, storage, session, None, None)
+    }
+
+    /// Builds a windowed app with an optional navigation surface injected
+    /// **before** the script surface builds (the D133 G1 shape — the
+    /// page-load external-script fetch rides the mock's canned bodies;
+    /// [`app_navigating`] injects the navigation after the build, so its
+    /// page-load pass never sees it) and an optional base URL.
+    fn app_over_with_navigation(
+        html: &str,
+        url: Option<&Url>,
+        storage: Option<Storage>,
+        session: BTreeMap<String, Vec<(String, String)>>,
+        navigation: Option<Navigation>,
+        base_url: Option<Url>,
+    ) -> WindowApp {
         let text = TextContext {
             font_data: SAMPLE_FONT,
             face_index: 0,
@@ -3077,11 +3183,12 @@ mod tests {
         let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
         let mut storage = storage;
         let mut session = session;
+        let mut navigation = navigation;
         let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
             page.document(),
             "the test page",
             url,
-            None,
+            navigation.as_mut(),
             &mut storage,
             &mut session,
         )
@@ -3097,8 +3204,8 @@ mod tests {
             script: Some(script),
             script_epoch: Instant::now(),
             realm_signature: Some(realm_signature),
-            navigation: None,
-            base_url: None,
+            navigation,
+            base_url,
             csp: None,
             csp_report_only: None,
             storage,
@@ -3264,9 +3371,11 @@ mod tests {
     }
 
     #[test]
-    fn should_skip_external_scripts_when_the_page_loads() {
-        // A `src` script rides the fetch glue (the recorded later slice) —
-        // the page-load pass never evaluates its body.
+    fn should_leave_an_external_script_unfetched_when_the_page_carries_no_fetch_path() {
+        // The D44 re-measure of the pre-G1 skip pin: after D133 (G1) the
+        // fetch step owns the outcome — a page carrying neither a base URL
+        // nor a navigation surface (the file/default shape) has no fetch
+        // path, so the slot stays bodyless and the body never evaluates.
         let mut app = app_over("<body><script src=\"app.js\">window.__no = 1;</script></body>");
         let typeof_no = app
             .script
@@ -3277,7 +3386,98 @@ mod tests {
         assert_eq!(
             typeof_no,
             rowser_script::ScriptValue::String("undefined".to_owned()),
-            "the src script's body never evaluated"
+            "the unfetched src script's body never evaluated"
+        );
+    }
+
+    #[test]
+    fn should_fetch_and_execute_an_external_script_in_document_order() {
+        // D133 (G1): the page-load path fetches each src slot's body
+        // through the navigation client and the pass runs inline +
+        // external bodies in document order — a relative src resolves
+        // against the page URL (the mock records the request).
+        let (mock, captured) =
+            NavMock::new(&[("http://entry.test/app.js", "window.__ran = 'external';")]);
+        let mut app = app_navigating_at_build(
+            "<script src=\"app.js\"></script>\
+             <script>window.__ran += ',inline';</script>",
+            mock,
+            Some(Url::parse("http://entry.test/page").expect("the test url parses")),
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__ran"),
+            rowser_script::ScriptValue::String("external,inline".to_owned()),
+            "the external body ran first, then the inline sibling"
+        );
+        let urls: Vec<String> = {
+            let guard = captured.lock().expect("the recorder mutex is not poisoned");
+            guard.iter().map(|request| request.0.clone()).collect()
+        };
+        assert!(
+            urls.iter().any(|url| url == "http://entry.test/app.js"),
+            "the relative src resolved against the page URL: {urls:?}"
+        );
+    }
+
+    #[test]
+    fn should_report_and_continue_when_an_external_script_fetch_fails() {
+        // D133 (G1): the mock carries no canned response for app.js —
+        // the fetch fails, the slot stays bodyless, and the sibling
+        // inline script still runs (report-and-continue — the page
+        // survives).
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating_at_build(
+            "<script src=\"app.js\">window.__no = 1;</script>\
+             <script>window.__yes = 1;</script>",
+            mock,
+            Some(Url::parse("http://entry.test/page").expect("the test url parses")),
+        );
+        let requests: Vec<String> = {
+            let guard = captured.lock().expect("the recorder mutex is not poisoned");
+            guard.iter().map(|request| request.0.clone()).collect()
+        };
+        assert!(
+            requests.iter().any(|url| url == "http://entry.test/app.js"),
+            "the fetch step attempted the src (the mock recorded the request): {requests:?}"
+        );
+        let typeof_no = app
+            .script
+            .as_mut()
+            .expect("the script surface")
+            .evaluate("typeof window.__no")
+            .expect("valid source");
+        assert_eq!(
+            typeof_no,
+            rowser_script::ScriptValue::String("undefined".to_owned()),
+            "the failed fetch left the slot bodyless (the src element's body is ignored)"
+        );
+        assert_eq!(
+            realm_flag(&mut app, "__yes"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the sibling ran despite the failure"
+        );
+        assert!(app.script.is_some(), "the page survived");
+    }
+
+    #[test]
+    fn should_fetch_an_external_script_after_a_click_navigation() {
+        // D133 (G1) — the `apply_navigated_result` call site: page B
+        // carries an external script; the click navigation fetches and
+        // runs it (the mock serves both pages + the script body).
+        let (mock, _captured) = NavMock::new(&[
+            (
+                "http://nav.test/b.html",
+                "<b>BC</b><script src=\"b.js\"></script>",
+            ),
+            ("http://nav.test/b.js", "window.__from_b = 1;"),
+        ]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert_eq!(
+            realm_flag(&mut app, "__from_b"),
+            rowser_script::ScriptValue::Number(1.0),
+            "the navigated page's external script ran"
         );
     }
 
@@ -6493,6 +6693,23 @@ mod tests {
         app.navigation = Some(Navigation::new(mock));
         app.base_url = base_url;
         app
+    }
+
+    /// Builds a windowed app over `html` with a navigation surface
+    /// injected **before** the script surface builds (the D133 G1 shape —
+    /// the page-load external-script fetch rides the mock's canned
+    /// bodies) and the document's base URL (the realm binding + the
+    /// script-src resolution base).
+    fn app_navigating_at_build(html: &str, mock: Arc<NavMock>, base_url: Option<Url>) -> WindowApp {
+        let url = base_url.clone();
+        app_over_with_navigation(
+            html,
+            url.as_ref(),
+            None,
+            BTreeMap::new(),
+            Some(Navigation::new(mock)),
+            base_url,
+        )
     }
 
     /// Builds a windowed app over `html` with a **bound** realm (the

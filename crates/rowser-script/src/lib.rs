@@ -97,6 +97,7 @@ mod xhr;
 
 pub use engine::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
 pub use fetch::{FetchOutcome, PendingFetch};
+pub use scripts::{ScriptSlot, collect_script_slots};
 pub use snapshot::RealmSnapshot;
 pub use storage::{StorageWrite, StorageWriteKind, StorageWriteOp};
 pub use websocket::{WsOpenRequest, WsSend, WsSendRequest};

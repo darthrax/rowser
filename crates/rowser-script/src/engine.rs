@@ -345,10 +345,12 @@ impl JsEngine {
         }
     }
 
-    /// Runs the page-load script pass over a document (D73): every inline
-    /// classic script the gate admits (the `scripts` module's set — no
-    /// `src`, no `nomodule`, a JavaScript-or-absent `type`) evaluates in
-    /// document order over the hydrated realm.
+    /// Runs the page-load script pass over a document (D73): every
+    /// inline classic script the gate admits (the `scripts` module's set
+    /// — no `nomodule`, a JavaScript-or-absent `type`) evaluates in
+    /// document order over the hydrated realm. The convenience shape:
+    /// external `src` slots ride [`execute_script_slots`] with the fetch
+    /// step's outcome (a bodyless slot is skipped — the D133 G1 shape).
     ///
     /// **Report-and-continue** (the browser posture): each script
     /// evaluates independently; a script's failure — its own
@@ -383,9 +385,29 @@ impl JsEngine {
     /// );
     /// ```
     pub fn execute_inline_scripts(&mut self, document: &Document) -> InlineScriptReport {
+        self.execute_script_slots(&crate::scripts::collect_script_slots(document))
+    }
+
+    /// Runs the page-load script pass over collected script slots (the
+    /// D133 G1 shape): every slot carrying a body — an inline script's
+    /// text or a fetched external script's body — evaluates in document
+    /// order over the hydrated realm (one realm per page — the
+    /// classic-script semantics). A bodyless slot (an external slot
+    /// whose fetch failed) is skipped without counting.
+    ///
+    /// **Report-and-continue** rides unchanged (the D73 posture above):
+    /// each body evaluates independently; a failure lands in the
+    /// [`InlineScriptReport`] and never fails the page or its siblings.
+    pub fn execute_script_slots(
+        &mut self,
+        slots: &[crate::scripts::ScriptSlot],
+    ) -> InlineScriptReport {
         let mut report = InlineScriptReport::default();
-        for body in crate::scripts::collect_inline_scripts(document) {
-            match self.context.eval(Source::from_bytes(&body)) {
+        for slot in slots {
+            let Some(body) = slot.body.as_deref() else {
+                continue;
+            };
+            match self.context.eval(Source::from_bytes(body)) {
                 Ok(_) => report.executed += 1,
                 Err(error) => report.errors.push(classify(&error)),
             }

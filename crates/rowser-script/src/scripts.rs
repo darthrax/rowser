@@ -4,37 +4,58 @@
 //! D72 made a `<script>` body survive the parse verbatim (RAWTEXT); this
 //! module is the missing execution step. Collection is **pure data** over
 //! the parser's tree: a pre-order walk of the whole document — head
-//! included — gathering the bodies of the inline classic scripts in
-//! document order, gated:
+//! included — gathering the document's classic scripts in document order
+//! as [`ScriptSlot`]s, gated:
 //!
-//! - `src` present → skipped (external scripts ride the fetch glue — the
-//!   recorded later slice);
+//! - `src` present → an external slot carrying the `src` as written (the
+//!   fetch step resolves + fills the body; the element's inline body is
+//!   ignored — the browser shape; D133);
+//! - `src` absent → an inline slot carrying the element's text content;
 //! - `type` present and not a JavaScript MIME type (`text/javascript` /
 //!   `application/javascript`, ASCII case-insensitive; absent/empty
-//!   admits) → skipped (`module` and every other type included);
+//!   admits) → skipped (`module` and every other type included — with
+//!   or without `src`);
 //! - `nomodule` present → skipped (the modern-UA posture — Firefox/Chrome
-//!   skip them);
-//! - `defer`/`async` are inert inline (they only shape external fetches —
-//!   no gating).
+//!   skip them — with or without `src`);
+//! - `defer`/`async` are inert (they shape external fetch timing in the
+//!   browser; the v0 pass runs every admitted slot in document order).
 //!
-//! Execution rides [`JsEngine::execute_inline_scripts`
+//! Execution rides [`JsEngine::execute_script_slots`
 //! (crate::JsEngine)] over the hydrated realm: **report-and-continue** —
-//! each gated-in script evaluates independently, a script's failure (its
+//! each slot with a body evaluates independently, a script's failure (its
 //! own [`ScriptError`](crate::ScriptError)) lands in the report, and no
 //! script's failure ever fails the page or its siblings (the browser
-//! posture). Realm-level failures stay fail-closed (the D56–D59 class).
+//! posture); a bodyless slot (an external slot whose fetch failed) is
+//! skipped without counting. Realm-level failures stay fail-closed (the
+//! D56–D59 class).
 //!
 //! The attribute names are the parser's lowercased contract; hand-built
 //! documents follow the same convention (the hydration docs' shape).
 
 use rowser_dom::{Document, Element, Node};
 
-/// Collects the bodies of the document's inline classic scripts in
-/// document order (module docs — the gate set). The walk is iterative
-/// pre-order over the whole source tree — head included — so deep sources
-/// never meet a Rust recursion limit (the hydration walk's discipline).
-pub(crate) fn collect_inline_scripts(document: &Document) -> Vec<String> {
-    let mut bodies = Vec::new();
+/// One script slot in the page-load script pass (the D133 G1 collection
+/// shape): an inline classic script carries its body; an external
+/// classic script carries its `src` as written and no body until the
+/// fetch step fills it (the browser shape — a src element's inline body
+/// is ignored).
+pub struct ScriptSlot {
+    /// The element's `src` attribute value as written; `None` for an
+    /// inline script.
+    pub src: Option<String>,
+    /// The body to evaluate: the inline element's text content, or the
+    /// fetched external body. `None` means the slot has no body to run
+    /// (an external slot whose fetch failed) — the pass skips it.
+    pub body: Option<String>,
+}
+
+/// Collects the document's classic scripts — inline bodies + external
+/// `src` slots — in document order (the D133 G1 shape; module docs —
+/// the gate set). The walk is iterative pre-order over the whole source
+/// tree — head included — so deep sources never meet a Rust recursion
+/// limit (the hydration walk's discipline).
+pub fn collect_script_slots(document: &Document) -> Vec<ScriptSlot> {
+    let mut slots = Vec::new();
     // Pre-order with a stack of slice iterators: descending into an
     // element's children resumes the parent slice afterwards, so scripts
     // stay in strict document order (nesting included).
@@ -45,20 +66,30 @@ pub(crate) fn collect_inline_scripts(document: &Document) -> Vec<String> {
             continue;
         };
         if let Node::Element(element) = node {
-            if element.name == "script" && admits_inline(element) {
-                bodies.push(element.text_content());
+            if element.name == "script" && admits_script(element) {
+                match attribute_value(element, "src") {
+                    Some(src) => slots.push(ScriptSlot {
+                        src: Some(src.to_owned()),
+                        body: None,
+                    }),
+                    None => slots.push(ScriptSlot {
+                        src: None,
+                        body: Some(element.text_content()),
+                    }),
+                }
             }
             stack.push(element.children.iter());
         }
     }
-    bodies
+    slots
 }
 
-/// The gate (module docs): a `script` element admits inline execution
-/// only when it carries no `src` and no `nomodule`, and its `type` is
-/// absent, empty, or a JavaScript MIME type (ASCII case-insensitive).
-fn admits_inline(element: &Element) -> bool {
-    if has_attribute(element, "src") || has_attribute(element, "nomodule") {
+/// The gate (module docs): a `script` element admits the page-load pass
+/// only when it carries no `nomodule` and its `type` is absent, empty,
+/// or a JavaScript MIME type (ASCII case-insensitive). `src` shapes the
+/// slot (external vs inline), not the admission.
+fn admits_script(element: &Element) -> bool {
+    if has_attribute(element, "nomodule") {
         return false;
     }
     match attribute_value(element, "type") {
@@ -92,6 +123,7 @@ fn has_attribute(element: &Element, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{ScriptSlot, collect_script_slots};
     use crate::{InlineScriptReport, JsEngine, ScriptError, ScriptValue};
     use rowser_dom::parse;
 
@@ -309,5 +341,115 @@ mod tests {
         let (_engine, report) = load("<script></script>");
         assert_eq!(report.executed, 1, "the empty script counts");
         assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn should_collect_script_slots_in_document_order_with_the_inline_and_external_shapes() {
+        // D133 (G1): the collection carries inline bodies + external `src`
+        // slots in document order — the gate set applies to both shapes
+        // (`nomodule`/non-JS `type` skip with or without `src`), and `src`
+        // shapes the slot: an external slot carries the `src` as written and
+        // no body until the fetch step fills it (the browser shape — a
+        // src element's inline body is ignored).
+        let document = parse(
+            "<script>window.__a = 1;</script>\
+             <script src=\"one.js\"></script>\
+             <div><script src=\"two.js\"></script></div>\
+             <script type=\"module\" src=\"three.js\"></script>\
+             <script nomodule src=\"four.js\"></script>\
+             <script src=\"five.js\">window.__five = 1;</script>",
+        );
+        let slots = collect_script_slots(&document);
+        assert_eq!(
+            slots.len(),
+            4,
+            "the inline slot + three gated-in externals (module/nomodule skip)"
+        );
+        assert_eq!(slots[0].src, None, "the first slot is inline");
+        assert_eq!(slots[0].body.as_deref(), Some("window.__a = 1;"));
+        assert_eq!(
+            slots[1].src.as_deref(),
+            Some("one.js"),
+            "document order — one.js"
+        );
+        assert_eq!(
+            slots[1].body, None,
+            "the external slot carries no body until the fetch step"
+        );
+        assert_eq!(
+            slots[2].src.as_deref(),
+            Some("two.js"),
+            "document order — the nested two.js rides the walk"
+        );
+        assert_eq!(
+            slots[3].src.as_deref(),
+            Some("five.js"),
+            "document order — five.js"
+        );
+        assert_eq!(
+            slots[3].body, None,
+            "the src element's inline body is ignored"
+        );
+    }
+
+    #[test]
+    fn should_execute_script_slots_in_document_order_when_the_bodies_are_present() {
+        // D133 (G1): the pass runs the slot bodies in document order —
+        // inline and fetched-external bodies share one realm (the
+        // classic-script semantics) — and a bodyless slot (an external
+        // slot whose fetch failed) is skipped without counting.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let slots = vec![
+            ScriptSlot {
+                src: Some("a.js".to_owned()),
+                body: Some("window.__order = 'external';".to_owned()),
+            },
+            ScriptSlot {
+                src: None,
+                body: Some("window.__order += ',inline';".to_owned()),
+            },
+            ScriptSlot {
+                src: Some("b.js".to_owned()),
+                body: None,
+            },
+        ];
+        let report = engine.execute_script_slots(&slots);
+        assert_eq!(
+            report.executed, 2,
+            "the bodyless slot is skipped, not counted"
+        );
+        assert!(report.errors.is_empty(), "no script failed");
+        assert_eq!(
+            eval(&mut engine, "window.__order"),
+            ScriptValue::String("external,inline".to_owned()),
+            "the slots ran in document order"
+        );
+    }
+
+    #[test]
+    fn should_report_and_continue_when_a_script_slot_throws() {
+        // The report-and-continue posture (D73) rides the slot pass too:
+        // a throwing body — inline or fetched-external — fails into the
+        // report; the sibling still runs.
+        let mut engine = JsEngine::new().expect("the engine builds");
+        let slots = vec![
+            ScriptSlot {
+                src: Some("a.js".to_owned()),
+                body: Some("throw new TypeError('boom');".to_owned()),
+            },
+            ScriptSlot {
+                src: None,
+                body: Some("window.__after = 1;".to_owned()),
+            },
+        ];
+        let report = engine.execute_script_slots(&slots);
+        assert_eq!(report.executed, 1, "the sibling ran");
+        assert_eq!(report.errors.len(), 1, "the throw reported");
+        assert!(matches!(report.errors[0], ScriptError::Runtime(_)));
+        assert_eq!(
+            eval(&mut engine, "window.__after"),
+            ScriptValue::Number(1.0),
+            "the sibling ran despite the failure"
+        );
     }
 }
