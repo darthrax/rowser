@@ -609,12 +609,16 @@ impl WindowApp {
     /// restarts per navigation — the D94 posture); the request is always
     /// taken (the slot empties — the wake gate stops), and a request the
     /// window cannot ride (no navigation surface — the file/default
-    /// entries, D68; a malformed url; or a failed navigation) is dropped
-    /// (reported). A successful navigation replaces the realm and the
-    /// presented page (`apply_navigated_result` presents), so the caller
-    /// skips the realm-sync. Report-and-continue (the D26 policy): a
-    /// failure reports and the window survives. Returns whether a
-    /// navigation occurred.
+    /// entries, D68; a malformed url) is dropped (reported). A failed
+    /// navigation presents the error page over the presented page (the
+    /// D151 shape — the failure becomes visible); the realm was
+    /// replaced, so the caller skips the realm sync. A successful
+    /// navigation replaces the realm and the presented page
+    /// (`apply_navigated_result` presents), so the caller skips the
+    /// realm-sync too. Report-and-continue (the D26 policy): the window
+    /// survives every failure path. Returns whether a navigation-shaped
+    /// presentation occurred (the navigation succeeded, or the error
+    /// page presented over the failure).
     fn drain_navigations(&mut self) -> bool {
         let pending = {
             let Some(script) = self.script.as_mut() else {
@@ -663,9 +667,13 @@ impl WindowApp {
                 self.apply_navigated_result(result);
                 true
             }
+            // C13 (the D151 shape): the failure becomes visible — the
+            // error page presents (the realm was replaced, so the caller
+            // skips the realm sync); the stderr report stays the
+            // host-side log.
             Err(err) => {
                 eprintln!("rowser-app: location navigation to {url} failed ({err})");
-                false
+                self.present_error_page(&url, &err)
             }
         }
     }
@@ -1503,8 +1511,9 @@ impl WindowApp {
     /// Without a navigation surface the submission is a no-op (the D68
     /// recorded v0 state — the check comes first so a file-based page
     /// never reports resolution noise for forms it cannot submit).
-    /// Failures are reported and the window survives (the D26 degrade
-    /// policy — the mouse-click posture); a successful submission rebuilds
+    /// Failures report and present the error page over the presented
+    /// page (the D151 shape — [`present_error_page`]; the window
+    /// survives — the D26 posture); a successful submission rebuilds
     /// the windowed state over the fetched document (the D68
     /// `apply_navigated_result` posture — form/focus/scroll reset).
     fn submit_form(&mut self, facts: &rowser_layout::FormFacts) {
@@ -1598,7 +1607,13 @@ impl WindowApp {
         };
         match result {
             Ok(result) => self.apply_navigated_result(result),
-            Err(err) => eprintln!("rowser-app: form submission to {action_url} failed ({err})"),
+            // C13 (the D151 shape): the failure becomes visible — the
+            // error page presents over the old page (the browser shape);
+            // the stderr report stays the host-side log.
+            Err(err) => {
+                eprintln!("rowser-app: form submission to {action_url} failed ({err})");
+                self.present_error_page(&action_url, &err);
+            }
         }
         // D80: the submission's Set-Cookie headers ride the same gate.
         self.persist_cookies();
@@ -2515,7 +2530,9 @@ impl WindowApp {
     /// Navigates to a clicked link (leg 60, D68): resolves the href
     /// against the document's base URL, fetches through the shell's
     /// navigation surface (wall time + jar lifetime — D68), and rebuilds
-    /// the windowed state over the fetched document.
+    /// the windowed state over the fetched document. A failed fetch
+    /// presents the error page over the presented page (the D151 shape —
+    /// [`present_error_page`]).
     ///
     /// Without a navigation surface the click focuses the link and
     /// nothing else (the recorded v0 state — production injection rides
@@ -2541,7 +2558,13 @@ impl WindowApp {
         };
         match navigation.navigate_with_site(&url, &site) {
             Ok(result) => self.apply_navigated_result(result),
-            Err(err) => eprintln!("rowser-app: navigation to {url} failed ({err})"),
+            // C13 (the D151 shape): the failure becomes visible — the
+            // error page presents over the old page (the browser shape);
+            // the stderr report stays the host-side log.
+            Err(err) => {
+                eprintln!("rowser-app: navigation to {url} failed ({err})");
+                self.present_error_page(&url, &err);
+            }
         }
         // D80: the jar may have picked up Set-Cookie headers (the client
         // stores them per hop — even a failed navigation's hops count);
@@ -2769,6 +2792,140 @@ impl WindowApp {
             self.base_url.as_ref(),
             visit_title.as_deref(),
         );
+    }
+
+    /// Presents the error page over a failed navigation (leg 143, C13 —
+    /// features.md C13: the network errors, the invalid URL, the
+    /// actionable messages).
+    ///
+    /// The browser shape rides: the error page replaces the presented
+    /// page — a failed navigation never leaves the user staring at the
+    /// old page (the failure becomes visible with the failed URL, the
+    /// reason, and a RETRY anchor that re-attempts the absolute URL
+    /// through the ordinary link-click wiring — the D68 absolute-only
+    /// branch resolves it without a base). The error page is our own
+    /// document (the D151 display layer builds it): it binds no URL — no
+    /// storage/cookie binding, no history entry (the D50 default-page
+    /// shape) — and records no visit (the D150 restore posture's sibling
+    /// — an error presentation is not a navigation). The listing markers
+    /// and the presented query reset (the navigation shape — the listing
+    /// never outlives the failure that replaced it). The outgoing
+    /// realm's queued storage/cookie writes drain under their origin
+    /// before the swap (the D79/D84 posture — a handler write since the
+    /// last tick survives the realm death).
+    ///
+    /// Report-and-continue (the D26 posture): a failed error-page build
+    /// or realm build reports and keeps the presented page — the error
+    /// page is a report, and the old page + the stderr report survive.
+    /// Returns whether the error page presented (the caller's realm-swap
+    /// bookkeeping rides it: the tick's navigation drain skips the realm
+    /// sync when it did).
+    fn present_error_page(&mut self, failed_url: &Url, error: &NavError) -> bool {
+        let html = rowser_ui::errors::error_page_html(&failed_url.to_string(), &error.to_string());
+        let text = TextContext {
+            font_data: SAMPLE_FONT,
+            face_index: 0,
+        };
+        let (width, height) = self.canvas;
+        let page = match content::build(&html, width, &text) {
+            Ok(page) => page,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the error page for {failed_url} failed to build ({err}); \
+                     keeping the presented page"
+                );
+                return false;
+            }
+        };
+        // The realm restarts per navigation (the D94/D100 posture): the
+        // live WebSocket sessions die with the presented page.
+        self.ws_sessions.clear();
+        // D79/D84: the outgoing realm's queued writes drain under their
+        // origin before the swap (the apply_navigated_result posture).
+        let mut outgoing = self.script.take();
+        if let Some(script) = outgoing.as_mut() {
+            drain_storage_writes(
+                script,
+                &mut self.storage,
+                self.storage_origin.as_deref(),
+                &mut self.session_storage,
+            );
+            drain_cookie_writes(
+                script,
+                self.navigation.as_mut(),
+                self.cookie_host.as_deref(),
+                self.base_url.as_ref(),
+                wall_now_ms(),
+            );
+        }
+        // The error page's realm (the D50 default-page shape — no URL
+        // binding: no storage/cookie preload, no history entry beyond
+        // the empty-url seed; the page carries no scripts, so the
+        // page-load script pass never rides). A realm failure restores
+        // the outgoing realm and keeps the presented page (the D26
+        // posture).
+        let mut script = match JsEngine::new() {
+            Ok(script) => script,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the error page for {failed_url} could not build its script \
+                     surface ({err}); keeping the presented page"
+                );
+                self.script = outgoing;
+                return false;
+            }
+        };
+        if let Err(err) = script.bind_history(None) {
+            eprintln!(
+                "rowser-app: the error page for {failed_url} could not bind its history ({err}); \
+                 keeping the presented page"
+            );
+            self.script = outgoing;
+            return false;
+        }
+        if let Err(err) = script.hydrate(page.document()) {
+            eprintln!(
+                "rowser-app: the error page for {failed_url} failed to hydrate ({err}); \
+                 keeping the presented page"
+            );
+            self.script = outgoing;
+            return false;
+        }
+        // D83: the baseline signature — captured between hydration and
+        // the (scriptless) presentation, the apply_navigated_result
+        // posture.
+        let realm_signature = match script.realm_signature() {
+            Ok(signature) => signature,
+            Err(err) => {
+                eprintln!(
+                    "rowser-app: the error page for {failed_url} could not read its realm \
+                     baseline ({err}); keeping the presented page"
+                );
+                self.script = outgoing;
+                return false;
+            }
+        };
+        let content_height = page.content_height();
+        // The navigation-shape resets (the apply_navigated_result
+        // posture — the error page never carries a page origin).
+        self.base_url = None;
+        self.history_page = false;
+        self.bookmarks_page = false;
+        self.downloads_page = false;
+        self.presented_query = None;
+        self.csp = None;
+        self.csp_report_only = None;
+        self.page = Some(page);
+        self.script = Some(script);
+        self.script_epoch = Instant::now();
+        self.realm_signature = Some(realm_signature);
+        self.storage_origin = None;
+        self.cookie_host = None;
+        self.scroll = ScrollState::new(content_height, height as f32);
+        self.focus = FocusState::new();
+        self.form = FormState::new();
+        self.present();
+        true
     }
 
     /// Rebuilds the display list with the current focus, caret, and
@@ -5202,6 +5359,157 @@ mod tests {
             requests[0].0, "http://nav.test/second.html",
             "the second url (not the overwritten first) navigated"
         );
+    }
+
+    #[test]
+    fn should_present_the_error_page_when_a_link_navigation_fails() {
+        // C13 v0 (the D151 shape): a failed link navigation presents
+        // the error page over the failed URL — the browser shape (the
+        // failure becomes visible; the old page never outlives the
+        // attempt). The mock carries no canned response, so the
+        // connector fails.
+        let (mock, captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        // The bare anchor at the document origin (the D68 click shape —
+        // the probe-settled geometry).
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the attempt rode the wire once");
+        assert_eq!(requests[0].0, "http://nav.test/b.html");
+        // The error page presents over the old page.
+        let page = app.page.as_ref().expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("http://nav.test/b.html"),
+            "the failed URL rides the error page: {text:?}"
+        );
+        assert!(text.contains("ERROR"), "the error band rides: {text:?}");
+        // The presentation resets the windowed navigation state (the
+        // navigation shape — the old page's URL never survives).
+        assert_eq!(app.base_url, None, "the error page carries no base URL");
+        // The retry anchor resolves through the absolute-only branch
+        // (the D68 shape — the error page has no base URL).
+        assert!(
+            app.resolve_link_url("http://nav.test/b.html").is_some(),
+            "the retry href resolves without a base"
+        );
+    }
+
+    #[test]
+    fn should_record_no_visit_for_the_error_page() {
+        // The error presentation records no visit (the D150 restore
+        // posture's sibling — an error page is not a navigation; the
+        // visits table never grows the failed attempt).
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        let visits = app
+            .storage
+            .as_ref()
+            .expect("the injected store must be present")
+            .visits(10)
+            .expect("the visit read must not fail");
+        assert!(
+            visits.is_empty(),
+            "the error page records no visit: {visits:?}"
+        );
+    }
+
+    #[test]
+    fn should_reset_the_listing_state_when_the_error_page_presents() {
+        // The error page resets the listing markers + the presented
+        // query (the navigation shape — the listing never outlives the
+        // failure that replaced it).
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_navigating("<a href=\"http://nav.test/b.html\">AB</a>", mock, None);
+        app.history_page = true;
+        app.bookmarks_page = true;
+        app.downloads_page = true;
+        app.presented_query = Some("q".to_owned());
+        app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
+        app.apply_click();
+        assert!(!app.history_page, "the history marker resets");
+        assert!(!app.bookmarks_page, "the bookmark marker resets");
+        assert!(!app.downloads_page, "the download marker resets");
+        assert_eq!(app.presented_query, None, "the presented query resets");
+    }
+
+    #[test]
+    fn should_present_the_error_page_directly_without_a_navigation_surface() {
+        // The direct presentation shape (the D26 posture's sibling —
+        // the error page never needs the navigation surface): the
+        // listing markers + the query reset, the presentation reports,
+        // and the realm builds without a URL binding (the D50 shape).
+        let mut app = app_over("<p>AB</p>");
+        app.history_page = true;
+        app.presented_query = Some("q".to_owned());
+        let error = NavError::Net(rowser_net::NetError::Connector(
+            "the test failed".to_owned(),
+        ));
+        let presented =
+            app.present_error_page(&Url::parse("http://nav.test/x.html").unwrap(), &error);
+        assert!(presented, "the error page presented");
+        assert!(!app.history_page, "the history marker resets");
+        assert_eq!(app.presented_query, None, "the presented query resets");
+        assert_eq!(app.base_url, None, "the error page carries no base URL");
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("http://nav.test/x.html"),
+            "the failed URL rides the error page: {text:?}"
+        );
+        assert!(
+            text.contains("the test failed"),
+            "the reason rides the error page: {text:?}"
+        );
+    }
+
+    #[test]
+    fn should_present_the_error_page_when_a_location_navigation_fails() {
+        // C13 v0: a failed `location.assign` presents the error page
+        // (the navigation drain's Err arm rides the presentation — the
+        // tick skips the realm sync because the realm was replaced).
+        let (mock, _captured) = NavMock::new(&[]);
+        let mut app = app_location_navigating(
+            "<body><script>location.assign('http://unreachable.test/x.html');</script>\
+             <p>AB</p></body>",
+            mock,
+            Url::parse("http://nav.test/a.html").unwrap(),
+        );
+        app.tick_scripts_at(0);
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("http://unreachable.test/x.html"),
+            "the failed URL rides the error page: {text:?}"
+        );
+        assert_eq!(app.base_url, None, "the error page carries no base URL");
+    }
+
+    #[test]
+    fn should_present_the_error_page_when_a_form_submission_fails() {
+        // C13 v0: a failed form submission presents the error page
+        // (the submission's Err arm rides the presentation — the old
+        // page never outlives the attempt).
+        let (mut app, _captured) = form_app(
+            "<body><form action=\"/unreachable\"><input name=\"q\" value=\"x\"></form></body>",
+            Some("http://form.test/page"),
+            &[],
+        );
+        // The input's value run (the D39 measure-before-derive shape —
+        // the identical search-form geometry).
+        app.cursor = Some(PhysicalPosition::new(2.0, 8.0));
+        app.apply_click();
+        app.apply_key(&Key::Named(NamedKey::Enter));
+        let page = app.page.expect("the presented page must exist");
+        let text = document_text(page.document());
+        assert!(
+            text.contains("http://form.test/unreachable?q=x"),
+            "the failed URL (with the submitted query) rides the error page: {text:?}"
+        );
+        assert_eq!(app.base_url, None, "the error page carries no base URL");
     }
 
     #[test]
@@ -8298,10 +8606,12 @@ mod tests {
     }
 
     #[test]
-    fn should_keep_the_presented_page_when_navigation_fails() {
-        // The mock serves nothing: the fetch fails, the window survives
-        // (the D26 degrade policy), and the base URL stays with the
-        // presented page.
+    fn should_replace_the_presented_page_when_navigation_fails() {
+        // The mock serves nothing: the fetch fails. The D151 posture
+        // rides: the error page presents over the old page (the window
+        // survives; the failure becomes visible — the browser shape).
+        // The pre-D151 shape kept the presented page (the D26-era
+        // posture — the failure stayed on stderr only).
         let (mock, _captured) = NavMock::new(&[]);
         let mut app = app_navigating(
             "<a href=\"http://nav.test/b.html\">AB</a>",
@@ -8310,16 +8620,12 @@ mod tests {
         );
         app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
         app.apply_click();
-        assert_eq!(
-            app.base_url.as_ref().map(Url::to_string).as_deref(),
-            Some("http://nav.test/a.html"),
-            "a failed navigation keeps the presented page's URL"
-        );
+        assert_eq!(app.base_url, None, "the error page carries no base URL");
         let page = app.page.expect("the presented page must exist");
-        assert_eq!(
+        assert_ne!(
             document_text(page.document()),
             "AB",
-            "page A is still presented"
+            "the old page no longer survives the failed navigation"
         );
     }
 
@@ -8711,32 +9017,32 @@ mod tests {
     fn should_submit_the_focused_submit_button_on_enter() {
         // The keyboard shape (the D64/D70 ordering posture): Enter on the
         // focused submit button dispatches its click and submits — the
-        // activation mirrors the click path. The mock serves nothing: both
-        // submissions fail and the page survives (the D26 degrade policy).
+        // activation mirrors the click path. The method gate fail-closes
+        // the submission (no navigation — the D151 posture replaces the
+        // realm on a failed submission, so the gate is the failing shape
+        // that keeps both activations in the same realm's click counter).
         let (mut app, captured) = form_app(
-            "<body><form action=\"/s\"><button id=\"go\">Go</button></form></body>",
+            "<body><form action=\"/s\" method=\"weird\"><button id=\"go\">Go</button></form></body>",
             Some("http://form.test/page"),
             &[],
         );
         register_click_counter(&mut app, "go");
         app.cursor = Some(PhysicalPosition::new(5.0, 8.0));
-        app.apply_click(); // Click: dispatch (hits 1) + a failed submission.
+        app.apply_click(); // Click: dispatch (hit 1) + the method-gated fail-close.
         assert_eq!(
             script_hits(&mut app),
             rowser_script::ScriptValue::Number(1.0),
             "the clicking click dispatched"
         );
-        app.apply_key(&Key::Named(NamedKey::Enter)); // Enter: dispatch + submission.
+        app.apply_key(&Key::Named(NamedKey::Enter)); // Enter: dispatch + gated attempt.
         assert_eq!(
             script_hits(&mut app),
             rowser_script::ScriptValue::Number(2.0),
             "Enter activated the focused submit button"
         );
-        let requests = recorded(&captured);
-        assert_eq!(
-            requests.len(),
-            2,
-            "both activations attempted the submission"
+        assert!(
+            recorded(&captured).is_empty(),
+            "the method gate fail-closed both submissions"
         );
         let page = app.page.expect("the presented page must exist");
         assert_eq!(document_text(page.document()), "Go", "the page survived");

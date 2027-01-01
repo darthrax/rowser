@@ -12,10 +12,14 @@
 //! landed with leg 136 (D143 — features.md C6's listing half): [`downloads`]
 //! maps the D142 download store's rows onto the windowed download shelf
 //! page's document — the state labels, the progress text, the D138
-//! timestamp formatting, and the escaped listing HTML. The rest of the
-//! crate stays the Phase 0 skeleton — see docs/from-scratch-plan.md §2
-//! (crate table) and docs/decisions.md (tiers).
+//! timestamp formatting, and the escaped listing HTML. The error page's
+//! display layer landed with leg 143 (D151 — features.md C13): [`errors`]
+//! builds the windowed error page's document — the failed URL, the
+//! failure reason, and the RETRY anchor — over the D138 escape. The rest
+//! of the crate stays the Phase 0 skeleton — see docs/from-scratch-plan.md
+//! §2 (crate table) and docs/decisions.md (tiers).
 
 pub mod bookmarks;
 pub mod downloads;
+pub mod errors;
 pub mod history;
