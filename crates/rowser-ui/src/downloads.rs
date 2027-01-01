@@ -192,12 +192,15 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 /// - the search form (the [`SEARCH_FORM_ACTION`] token + the
 ///   [`SEARCH_QUERY_FIELD`] input baked with `query` — escaped — so the
 ///   query survives the re-render);
-/// - one row per entry — the filename line, the state label, the
-///   progress text, the source-url line, the formatted creation time,
-///   the completed-time line (when recorded — the D149 shape), and the
-///   per-row delete form (the [`DELETE_FORM_ACTION`] token + the row's
-///   id — the app's intercept removes the row by id) — or the
-///   empty-state band when there are none;
+/// - one row per entry — the filename row anchor (the source-url
+///   navigation — the href is the row's source url, escaped, and the
+///   D68 click wiring navigates it like any page link — the D153
+///   shape), the state label, the progress text, the source-url line,
+///   the formatted creation time, the completed-time line (when
+///   recorded — the D149 shape), and the per-row delete form (the
+///   [`DELETE_FORM_ACTION`] token + the row's id — the app's intercept
+///   removes the row by id) — or the empty-state band when there are
+///   none;
 /// - the clear-all form (the [`CLEAR_FORM_ACTION`] token — the D138
 ///   history-clear sibling shape, riding the rows listing and the empty
 ///   state alike).
@@ -222,7 +225,7 @@ pub fn entries_from_downloads(downloads: &[Download]) -> Vec<DownloadEntry> {
 /// };
 /// let entries = rowser_ui::downloads::entries_from_downloads(&[download]);
 /// let html = rowser_ui::downloads::listing_html(&entries, None);
-/// assert!(html.contains("<p class=\"file\">file.bin</p>"));
+/// assert!(html.contains("<a href=\"https://example.test/file.bin\">file.bin</a>"));
 /// assert!(html.contains("<p class=\"state\">COMPLETED</p>"));
 /// assert!(html.contains("<p class=\"progress\">1.0 KB / 1.0 KB (100%)</p>"));
 /// assert!(html.contains("2025-01-01 00:00:00"));
@@ -243,7 +246,8 @@ pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
         for entry in entries {
             rows.push_str("  <div class=\"download\">\n");
             rows.push_str(&format!(
-                "    <p class=\"file\">{}</p>\n",
+                "    <a href=\"{}\">{}</a>\n",
+                crate::history::escape_html(&entry.url),
                 crate::history::escape_html(&entry.filename)
             ));
             rows.push_str(&format!(
@@ -294,7 +298,7 @@ pub fn listing_html(entries: &[DownloadEntry], query: Option<&str>) -> String {
   .content {{ padding: 20px }}
   .search {{ margin: 0 0 16px }}
   .download {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px; margin-bottom: 16px }}
-  .download .file {{ font-size: 16px; color: #1a237e; margin: 0 }}
+  .download a {{ font-size: 16px; color: #1a237e }}
   .download p {{ font-size: 12px; margin: 4px 0 0 }}
   .delete {{ margin: 8px 0 0 }}
   .empty {{ background: #e8eaf6; border: 1px solid #9fa8da; padding: 12px 16px }}
@@ -553,18 +557,19 @@ mod tests {
 
     #[test]
     fn should_build_one_row_per_entry() {
-        // The row shape: one band per entry carrying the filename, the
-        // state label, the progress text, the source url, and the
-        // formatted time (the D138/D140 band shape — no anchor: the v0
-        // shelf has no open affordance).
+        // The row shape: one band per entry carrying the filename row
+        // anchor, the state label, the progress text, the source url,
+        // and the formatted time (the D138/D140 band shape — the row
+        // anchor rides the D153 source-url navigation: the href is the
+        // row's source url and the D68 click wiring navigates it).
         let entries = entries_from_downloads(&[
             download("https://example.test/a", "a.bin", 0),
             download("https://example.test/b", "b.bin", 86_400_000),
         ]);
         let html = listing_html(&entries, None);
         assert!(
-            html.contains("<p class=\"file\">a.bin</p>"),
-            "the filename rides: {html}"
+            html.contains("<a href=\"https://example.test/a\">a.bin</a>"),
+            "the filename row anchor rides: {html}"
         );
         assert!(
             html.contains("<p class=\"state\">INITIATED</p>"),
@@ -608,8 +613,12 @@ mod tests {
         assert!(html.contains("&lt;"), "the angle brackets escape: {html}");
         assert!(html.contains("&quot;"), "the quotes escape: {html}");
         assert!(
-            html.contains("<p class=\"file\">a &lt; B &amp; C &quot;D&quot;.bin</p>"),
-            "the escaped filename rides: {html}"
+            html.contains("href=\"https://example.test/?a=1&amp;b=2&quot;&lt;x&gt;\""),
+            "the escaped url rides in the row anchor's href: {html}"
+        );
+        assert!(
+            html.contains(">a &lt; B &amp; C &quot;D&quot;.bin</a>"),
+            "the escaped filename rides as the row anchor's label: {html}"
         );
     }
 

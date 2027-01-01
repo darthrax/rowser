@@ -4279,10 +4279,10 @@ pub(crate) fn run(
         // internal shelf built from the D142 download store. The profile
         // store opens like the sibling entries' (the open reports and the
         // shelf renders the empty state when it fails — the D26 degrade);
-        // the navigation surface rides like the sibling entries' (the v0
-        // shelf carries no row anchors — the open affordance rides the
-        // download manager's leg — but the surface shape stays uniform
-        // and the D68 wiring comes free if a row anchor ever rides).
+        // the navigation surface rides so the shelf's row anchors navigate
+        // like any page's links (the D68 wiring — the D153 source-url
+        // navigation; the recorded row hrefs are absolute, so the D68
+        // absolute-only branch resolves them without a base).
         // The shelf itself carries no URL: no base URL (the recorded
         // source urls are opaque strings, not the page's base), no cookie
         // binding, no visit recorded for its own presentation.
@@ -11018,9 +11018,12 @@ mod tests {
     /// the real profile never rides, the D137 posture), and the
     /// `downloads_page` marker arms the form intercept. The shelf builds
     /// through the same `download_listing_html` + `build_script_surface`
-    /// shape the `--downloads` entry rides. The shelf carries no row
-    /// anchors, so no navigation surface rides.
-    fn downloads_app(store: Storage) -> WindowApp {
+    /// shape the `--downloads` entry rides. The shelf carries row
+    /// anchors (the D153 source-url navigation); the optional
+    /// navigation surface serves the row anchors' clicks (the
+    /// presentation / search / delete / clear pins pass `None` — they
+    /// never click a row anchor).
+    fn downloads_app(store: Storage, navigation: Option<Navigation>) -> WindowApp {
         let listing = download_listing_html(Some(&store), None);
         let text = TextContext {
             font_data: SAMPLE_FONT,
@@ -11032,7 +11035,7 @@ mod tests {
         let framebuffer = content::raster(&page, 0.0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
         let mut storage = Some(store);
         let mut session = BTreeMap::new();
-        let mut navigation: Option<Navigation> = None;
+        let mut navigation = navigation;
         let (script, bound_origin, cookie_host, realm_signature) = build_script_surface(
             page.document(),
             "the downloads page",
@@ -11102,7 +11105,7 @@ mod tests {
             )
             .expect("the terminal write lands");
         seed_download(&store, "https://example.test/b", "b.bin", 1000);
-        let app = downloads_app(store);
+        let app = downloads_app(store, None);
         assert!(app.downloads_page, "the marker arms the form intercept");
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
@@ -11142,7 +11145,7 @@ mod tests {
         // form still reachable (the D138/D140 shape — the search stays
         // reachable on an empty shelf); no delete form rides (the D141
         // lesson: the assertion rides the button absence).
-        let app = downloads_app(memory_store());
+        let app = downloads_app(memory_store(), None);
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
         assert!(text.contains("NO DOWNLOADS"), "the empty band: {text}");
@@ -11166,7 +11169,7 @@ mod tests {
         let store = memory_store();
         seed_download(&store, "https://example.test/a", "a.bin", 0);
         seed_download(&store, "https://other.test/b", "b.bin", 1000);
-        let mut app = downloads_app(store);
+        let mut app = downloads_app(store, None);
         app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
         app.apply_click();
         assert!(app.focus.focused().is_some(), "the search input focuses");
@@ -11202,7 +11205,7 @@ mod tests {
         assert_eq!(seeded.len(), 2, "both downloads seed");
         // The newest-first order (D142): the first row is `b`.
         let drop_id = seeded[0].id.clone();
-        let mut app = downloads_app(store);
+        let mut app = downloads_app(store, None);
         app.submit_downloads_form(&rowser_layout::FormFacts {
             form_index: 0,
             action: Some(format!("{DOWNLOAD_DELETE_FORM_ACTION}:{drop_id}")),
@@ -11239,7 +11242,7 @@ mod tests {
         // posture: no store call, no re-render).
         let store = memory_store();
         seed_download(&store, "https://example.test/a", "a.bin", 0);
-        let mut app = downloads_app(store);
+        let mut app = downloads_app(store, None);
         app.submit_downloads_form(&rowser_layout::FormFacts {
             form_index: 0,
             action: Some(format!("{DOWNLOAD_DELETE_FORM_ACTION}:")),
@@ -11272,7 +11275,7 @@ mod tests {
         assert_eq!(seeded.len(), 2, "both downloads seed");
         // The newest-first order (D142): the first row is `b.bin`.
         let drop_id = seeded[0].id.clone();
-        let mut app = downloads_app(store);
+        let mut app = downloads_app(store, None);
         // The typed search — both rows match "test".
         app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
         app.apply_click();
@@ -11320,7 +11323,7 @@ mod tests {
         let store = memory_store();
         seed_download(&store, "https://example.test/a", "a.bin", 0);
         seed_download(&store, "https://other.test/b", "b.bin", 1000);
-        let mut app = downloads_app(store);
+        let mut app = downloads_app(store, None);
         app.submit_downloads_form(&rowser_layout::FormFacts {
             form_index: 0,
             action: Some(DOWNLOAD_CLEAR_FORM_ACTION.to_owned()),
@@ -11350,7 +11353,7 @@ mod tests {
         let store = memory_store();
         seed_download(&store, "https://example.test/a", "a.bin", 0);
         seed_download(&store, "https://other.test/b", "b.bin", 1000);
-        let mut app = downloads_app(store);
+        let mut app = downloads_app(store, None);
         // The typed search — both rows match "test".
         app.cursor = Some(PhysicalPosition::new(PROBE_SEARCH_X, PROBE_SEARCH_Y));
         app.apply_click();
@@ -11394,7 +11397,7 @@ mod tests {
         store
             .update_download(&id, DownloadState::Running, 512, None, None)
             .expect("the progress write lands");
-        let app = downloads_app(store);
+        let app = downloads_app(store, None);
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
         assert!(text.contains("512 B"), "the indeterminate progress: {text}");
@@ -11412,12 +11415,48 @@ mod tests {
         store
             .update_download(&id, DownloadState::Running, 512, Some(1024), None)
             .expect("the progress write lands");
-        let app = downloads_app(store);
+        let app = downloads_app(store, None);
         let page = app.page.expect("the presented page must exist");
         let text = document_text(page.document());
         assert!(
             text.contains("512 B / 1.0 KB (50%)"),
             "the determinate progress: {text}"
+        );
+    }
+
+    #[test]
+    fn should_navigate_to_a_download_row_anchor() {
+        // The row anchor's click (D153 over the D68 wiring): the
+        // filename anchor navigates to the download's source URL through
+        // the navigation surface, the windowed state rebuilds over the
+        // fetched page, and the listing marker resets (the form intercept
+        // never rides a document-source page).
+        // Geometry (the D39 measure-before-derive discipline — the probe
+        // dump settles it): the first row's anchor run spans the probe
+        // coordinates below.
+        let store = memory_store();
+        seed_download(&store, "https://example.test/a", "a.bin", 0);
+        let (mock, captured) = NavMock::new(&[("https://example.test/a", "<b>ABC</b>")]);
+        let mut app = downloads_app(store, Some(Navigation::new(mock)));
+        app.cursor = Some(PhysicalPosition::new(PROBE_LINK_X, PROBE_LINK_Y));
+        app.apply_click();
+        let requests = recorded(&captured);
+        assert_eq!(requests.len(), 1, "the row anchor navigated");
+        assert_eq!(requests[0].0, "https://example.test/a");
+        assert!(
+            !app.downloads_page,
+            "the navigation resets the listing marker"
+        );
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string).as_deref(),
+            Some("https://example.test/a"),
+            "the base URL tracks the navigated page"
+        );
+        let page = app.page.expect("the presented page must exist");
+        assert_eq!(
+            document_text(page.document()),
+            "ABC",
+            "the fetched page presents"
         );
     }
 
