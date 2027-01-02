@@ -176,10 +176,11 @@ fn button_zone_rect(border_box: RectF, is_video: bool) -> Rect {
 }
 
 /// The controls-bar interaction target a point inside a media box
-/// resolves onto (the D178 hit slice): the button zone toggles
-/// play/pause, the track seeks. The video area and the bar's gaps carry
-/// no v0 target (a recorded refinement — the video-area click-to-toggle
-/// shape rides a later leg).
+/// resolves onto (the D178 hit slice + the D183 refinement): the button
+/// zone toggles play/pause, the track seeks, and — the D183 refinement —
+/// the `<video>` box's area above the controls bar rides the
+/// click-to-toggle shape (the browser's click-a-video posture). The bar's
+/// gaps carry no target (the D178 v0 posture stands).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum MediaControlTarget {
     /// The play/pause button zone.
@@ -187,16 +188,21 @@ pub(crate) enum MediaControlTarget {
     /// The progress track — the point's fraction of the track width
     /// (`[0.0, 1.0]`, the clamped seek position).
     Track(f64),
+    /// The `<video>` box's area above the controls bar (the D183
+    /// refinement — the click-to-toggle shape; the audio box IS the bar,
+    /// so no area rides).
+    VideoArea,
 }
 
-/// Resolves the point onto a controls target (the D178 hit slice):
-/// `None` when the element carries no controls, the point misses the
-/// border box, or the point rides the video area / the bar's gaps /
-/// outside the track. The geometry rides the shared [`track_rect`]/
-/// [`button_zone_rect`] (the paint's text width shapes the track's right
-/// edge — the caller rides [`time_text_width`]). The zones are
-/// half-open (the D159 row-seam posture — the right/bottom edges
-/// exclude).
+/// Resolves the point onto a controls target (the D178 hit slice + the
+/// D183 refinement): `None` when the element carries no controls, the
+/// point misses the border box, or the point rides the bar's gaps /
+/// outside the track. The `<video>` area above the bar rides the
+/// [`MediaControlTarget::VideoArea`] shape (the D183 refinement). The
+/// geometry rides the shared [`track_rect`]/[`button_zone_rect`]/
+/// [`bar_rect`] (the paint's text width shapes the track's right edge —
+/// the caller rides [`time_text_width`]). The zones are half-open (the
+/// D159 row-seam posture — the right/bottom edges exclude).
 pub(crate) fn media_control_target_at(
     border_box: RectF,
     is_video: bool,
@@ -211,10 +217,19 @@ pub(crate) fn media_control_target_at(
     if point_in_rect(button_zone_rect(border_box, is_video), x, y) {
         return Some(MediaControlTarget::PlayButton);
     }
-    let track = track_rect(border_box, is_video, text_w)?;
-    if point_in_rect(track, x, y) {
+    if let Some(track) = track_rect(border_box, is_video, text_w)
+        && point_in_rect(track, x, y)
+    {
         let fraction = ((x - track.x as f32) / track.width as f32).clamp(0.0, 1.0);
         return Some(MediaControlTarget::Track(fraction as f64));
+    }
+    // The video area (the D183 refinement): a `<video>` box's rows above
+    // the controls bar ride the click-to-toggle shape. The bar spans the
+    // box's full width, so a point inside the border box but outside the
+    // bar rect rides the area above it. The audio box IS the bar — no
+    // area rides (the `is_video` gate).
+    if is_video && !point_in_rect_f(bar_rect(border_box, is_video), x, y) {
+        return Some(MediaControlTarget::VideoArea);
     }
     None
 }
@@ -545,8 +560,8 @@ mod tests {
         );
         assert_eq!(
             media_control_target_at(video, true, true, 88, 150.0, 60.0),
-            None,
-            "the video area rides no v0 target (a recorded refinement)"
+            Some(MediaControlTarget::VideoArea),
+            "the video area above the bar rides the click-to-toggle target (the D183 refinement)"
         );
         assert_eq!(
             media_control_target_at(video, true, true, 88, 26.0, 135.0),
@@ -567,6 +582,23 @@ mod tests {
             media_control_target_at(video, true, false, 88, 10.0, 130.0),
             None,
             "no controls rides no target"
+        );
+        // The half-open boundary (the D159 row-seam posture): the area's
+        // last row (y = 121) rides above the bar (the bar starts at
+        // y = 122 — `bar_rect`'s bottom edge excludes), so it resolves to
+        // the area target; the bar's first row (y = 122) rides the bar's
+        // gap (past the zone's x-band, above the track's y-band), not the
+        // area.
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 150.0, 121.0),
+            Some(MediaControlTarget::VideoArea),
+            "the area's last row (above the half-open bar) rides the area target"
+        );
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 150.0, 122.0),
+            None,
+            "the bar's first row rides the bar's gap (past the zone, above \
+             the track), not the area"
         );
     }
 
@@ -591,6 +623,16 @@ mod tests {
         assert_eq!(
             media_control_target_at(audio, false, true, 88, 126.0, 33.0),
             Some(MediaControlTarget::Track(0.5))
+        );
+        // The audio box IS the bar — no area rides above it, so a point
+        // in the box's gap never resolves to the video-area target (the
+        // `is_video` gate + the bar-equals-box geometry). (100, 25) rides
+        // the bar's rows above the track (track_y = 31) and past the
+        // zone's right edge (zone_x = 34) — the gap.
+        assert_eq!(
+            media_control_target_at(audio, false, true, 88, 100.0, 25.0),
+            None,
+            "the audio box's gap rides no target (the area shape is video-only)"
         );
     }
 

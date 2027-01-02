@@ -3350,19 +3350,21 @@ impl WindowApp {
             // document action).
             return;
         };
-        // The media controls (leg 170 — the D178 interaction slice): the
-        // controls' hit rides the media chrome over the page region — a
-        // click on the button zone toggles play/pause, a click on the
-        // progress track seeks (the realm's duration gates the seek — an
-        // unknown duration fail-closes, the streaming shape). The
-        // controls box consumes the click (the D177 paint posture — the
-        // chrome owns the box; the fallback content never becomes
-        // interactive): the focus blurs (the D158 click-away shape), the
-        // realm drives the posture (the events drain — the D115 host
-        // shape), and the repaint rides the live state. A media box
-        // without controls (or no media box) falls through to the normal
-        // path; the video area / the bar's gaps ride the inert zones
-        // (a recorded refinement).
+        // The media controls (leg 170 — the D178 interaction slice + the
+        // D183 refinement): the controls' hit rides the media chrome over
+        // the page region — a click on the button zone toggles play/pause,
+        // a click on the progress track seeks (the realm's duration gates
+        // the seek — an unknown duration fail-closes, the streaming shape),
+        // and — the D183 refinement — a click on the `<video>` box's area
+        // above the controls bar rides the click-to-toggle shape (the
+        // browser's click-a-video posture). The controls box consumes the
+        // click (the D177 paint posture — the chrome owns the box; the
+        // fallback content never becomes interactive): the focus blurs
+        // (the D158 click-away shape), the realm drives the posture (the
+        // events drain — the D115 host shape), and the repaint rides the
+        // live state. A media box without controls (or no media box) falls
+        // through to the normal path; the bar's gaps ride the inert zones
+        // (the D178 v0 posture stands).
         let media_hit = self
             .page
             .as_ref()
@@ -3414,6 +3416,17 @@ impl WindowApp {
                             && let Err(err) = script.media_seek(index, fraction * duration)
                         {
                             eprintln!("rowser-app: the media controls seek failed ({err})");
+                        }
+                    }
+                    // The video area above the controls bar rides the
+                    // click-to-toggle shape (the D183 refinement — the
+                    // browser's click-a-video posture): the same toggle
+                    // seam the button zone rides.
+                    Some(crate::media_paint::MediaControlTarget::VideoArea) => {
+                        if let Some(script) = self.script.as_mut()
+                            && let Err(err) = script.media_toggle_play(index)
+                        {
+                            eprintln!("rowser-app: the media controls toggle failed ({err})");
                         }
                     }
                     None => {}
@@ -17949,12 +17962,105 @@ mod tests {
     }
 
     #[test]
-    fn should_leave_a_video_area_click_on_the_normal_path() {
-        // The D178 v0 posture: the video area carries no interaction
-        // target (a recorded refinement) — the click rides the normal
-        // page path (no posture change; the realm reads untouched).
+    fn should_toggle_playback_when_the_video_area_is_clicked() {
+        // The D183 refinement (the D178 recorded map's first seat): the
+        // video area — the `<video>` box's rows above the controls bar —
+        // rides the click-to-toggle shape (the browser's click-a-video
+        // posture). The click consumes (the D177 paint posture — the
+        // chrome owns the box), the realm drives the posture, and the
+        // repaint rides the live state (the play glyph swaps to pause).
         let mut app = app_over(&format!(
             "<video id=\"v\" controls src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        eval_app(
+            &mut app,
+            "window.__got = ''; var v = document.getElementById('v'); \
+             v.addEventListener('play', function () { window.__got += 'play'; });",
+        );
+        app.tick_scripts_at(0);
+        // The video area: the box's rows above the bar (y < 122) —
+        // (150, 60) rides the area's middle.
+        app.cursor = Some(PhysicalPosition::new(150.0, 60.0));
+        app.apply_click();
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("play".to_owned()),
+            "the video-area click toggles playback (the D183 refinement)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(false),
+            "the element plays after the video-area toggle"
+        );
+        let white = Color::new(255, 255, 255, 255);
+        assert_eq!(
+            app.framebuffer.pixel(10, 130),
+            Some(white),
+            "the pause glyph rides the frame after the video-area toggle (the \
+             repaint rides the live state)"
+        );
+    }
+
+    #[test]
+    fn should_leave_an_audio_box_click_on_the_button_zone_path() {
+        // The D183 refinement's scope boundary: the video-area
+        // click-to-toggle rides the `<video>` box only (the audio box IS
+        // the bar — no area above it). An `<audio controls>` box's click
+        // rides the existing button-zone/track path; the area shape never
+        // fires.
+        let mut app = app_over(&format!(
+            "<audio id=\"a\" controls src=\"{}\"></audio>",
+            data_url_wav()
+        ));
+        app.tick_scripts_at(0);
+        // The audio box is the 300x28 bar at the origin — a click at
+        // (150, 14) rides the bar's middle (between the zone and the
+        // track's end — the gap rides inert, the D178 v0 posture).
+        app.cursor = Some(PhysicalPosition::new(150.0, 14.0));
+        app.apply_click();
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('a').paused"),
+            ScriptValue::Boolean(true),
+            "the audio box's gap click rides no posture change (the area \
+             shape is video-only)"
+        );
+    }
+
+    #[test]
+    fn should_pause_when_a_playing_elements_video_area_is_clicked() {
+        // The D183 refinement's pause half: the click-to-toggle shape
+        // rides both directions — a second video-area click on a playing
+        // element pauses it (the realm's toggle_play shape).
+        let mut app = app_over(&format!(
+            "<video id=\"v\" controls autoplay src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(false),
+            "the autoplay feed starts the element playing"
+        );
+        // The video area: (150, 60) rides the box's rows above the bar.
+        app.cursor = Some(PhysicalPosition::new(150.0, 60.0));
+        app.apply_click();
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(true),
+            "the video-area click on a playing element pauses it"
+        );
+    }
+
+    #[test]
+    fn should_leave_a_video_area_click_on_the_normal_path_without_controls() {
+        // The D183 refinement's controls gate: the click-to-toggle shape
+        // rides the controls posture only (the D177 paint posture — the
+        // chrome owns the box). A `<video>` without `controls` carries no
+        // controls box, so a video-area click rides the normal page path
+        // (no posture change).
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>",
             data_url_wav()
         ));
         app.tick_scripts_at(0);
@@ -17963,7 +18069,7 @@ mod tests {
         assert_eq!(
             eval_app(&mut app, "document.getElementById('v').paused"),
             ScriptValue::Boolean(true),
-            "the video-area click rides no posture change"
+            "a controls-less video's area click rides no posture change"
         );
     }
 
