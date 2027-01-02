@@ -31,8 +31,9 @@
 //! the remaining pure-glue D8 nouns: input injection (the `input` tool
 //! — text/key/click over the window's injection seams), downloads
 //! (the store seams), and preferences (the settings seams). The DOM
-//! and screenshot capture nouns ride later legs (they need the
-//! serializer / PNG-encoder / framebuffer-readback design layers).
+//! capture noun landed at leg 172 (D180 — the `dom` tool over the
+//! `rowser-dom` serializer); the screenshot capture noun rides later
+//! legs (it needs the PNG-encoder / framebuffer-readback design layers).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -62,11 +63,13 @@ pub(crate) const JSONRPC_INVALID_PARAMS: i64 = -32602;
 /// The v0 tool vocabulary (the names `tools/list` advertises and
 /// `tools/call` dispatches). The v1 extension (leg 171 — D179) rides
 /// the remaining pure-glue D8 nouns: input injection + downloads +
-/// preferences.
-const TOOLS: [&str; 14] = [
+/// preferences. The v2 extension (leg 172 — D180) adds the DOM capture
+/// noun (`dom`).
+const TOOLS: [&str; 15] = [
     "navigate",
     "evaluate",
     "state",
+    "dom",
     "new_tab",
     "close_tab",
     "switch_tab",
@@ -105,6 +108,11 @@ pub(crate) fn tool_definitions() -> Vec<Json> {
         tool(
             "state",
             "Reads the window state: the document URL, the tab title, the tab count, and the active index.",
+            object_schema(&[], &[]),
+        ),
+        tool(
+            "dom",
+            "Reads the presented page's DOM as an HTML string (the app's presented document tree — realm-fresh across script mutations, the D83 snapshot shape).",
             object_schema(&[], &[]),
         ),
         tool(
@@ -250,6 +258,8 @@ pub(crate) enum ControlCommand {
     Evaluate { script: String },
     /// Read the window state.
     State,
+    /// Capture the presented document as an HTML string.
+    Dom,
     /// Open a fresh tab.
     NewTab,
     /// Close the tab at the index.
@@ -290,6 +300,7 @@ pub(crate) fn parse_command(name: &str, arguments: &Json) -> Result<ControlComma
             script: evaluate_arguments(arguments)?,
         }),
         "state" => Ok(ControlCommand::State),
+        "dom" => Ok(ControlCommand::Dom),
         "new_tab" => Ok(ControlCommand::NewTab),
         "close_tab" => Ok(ControlCommand::CloseTab {
             index: tab_index_arguments(name, arguments)?,
@@ -725,6 +736,16 @@ pub(crate) fn dispatch_command(
             ("tabs".to_owned(), Json::Number(app.tabs.len() as f64)),
             ("active_tab".to_owned(), Json::Number(app.active_tab as f64)),
         ])),
+        ControlCommand::Dom => {
+            // The DOM capture noun (leg 172 — D180): the app's presented
+            // document tree rides the D83 snapshot's realm-fresh mirror;
+            // the serializer is the parser's pure inverse walk.
+            let page = app.page.as_ref().ok_or("the window presents no document")?;
+            Ok(Json::Object(vec![(
+                "html".to_owned(),
+                Json::String(page.document().to_html()),
+            )]))
+        }
         ControlCommand::NewTab => {
             app.new_tab();
             Ok(tab_state(app))
@@ -1175,6 +1196,12 @@ mod tests {
         assert_eq!(
             parse_command("list_tabs", &empty).expect("the gate passes"),
             ControlCommand::ListTabs
+        );
+        // The DOM capture tool (leg 172 — D180) rides the absent shape:
+        // the capture reads the presented document, no arguments gate.
+        assert_eq!(
+            parse_command("dom", &empty).expect("the gate passes"),
+            ControlCommand::Dom
         );
     }
 

@@ -273,7 +273,9 @@ pub(crate) struct WindowApp {
     /// re-rasterizes it, D37). `None` is the recorded placeholder state
     /// (D24) — the windowed entry no longer constructs it (D50), but the
     /// machinery stays: the placeholder fits the canvas and never scrolls.
-    page: Option<Page>,
+    /// Crate-visible for the control plane's DOM capture seam (leg 172 —
+    /// D180 — the D179 `storage` promotion precedent).
+    pub(crate) page: Option<Page>,
     /// The page's script surface (D60): the engine hydrates the presented
     /// page's document, and the windowed click→dispatch wiring resolves a
     /// hit run's element identity onto a hydrated realm element through it.
@@ -18054,6 +18056,53 @@ mod tests {
         assert_eq!(result.get("active_tab"), Some(&Json::Number(0.0)));
     }
 
+    // The DOM capture pins (leg 172 — D180): the `dom` tool rides the
+    // app's presented document tree (the D83 snapshot keeps it
+    // realm-fresh across script mutations).
+
+    #[test]
+    fn should_capture_the_dom_when_the_control_plane_drives_dom() {
+        let mut app = app_over("<title>Dom</title>hello <b>world</b>");
+        let result =
+            dispatch_command(&mut app, ControlCommand::Dom).expect("the dom dispatch succeeds");
+        assert_eq!(
+            result.get("html"),
+            Some(&Json::String(
+                "<title>Dom</title>hello <b>world</b>".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_dom_capture_has_no_document() {
+        let mut app = app_over("<title>Dom</title>hello");
+        app.page = None;
+        let err = dispatch_command(&mut app, ControlCommand::Dom)
+            .expect_err("the document gate fails closed");
+        assert!(err.contains("no document"), "got {err:?}");
+    }
+
+    #[test]
+    fn should_capture_the_live_dom_when_the_realm_mutates() {
+        let mut app = app_over("<title>Dom</title>hello");
+        {
+            let engine = app.script.as_mut().expect("the realm rides");
+            engine
+                .evaluate("document.body.appendChild(document.createElement('p'))")
+                .expect("the mutation evaluates");
+        }
+        // The D83 sync step (the tick rides it): the realm's mutated tree
+        // mirrors back into the presented document before the capture.
+        app.sync_realm_to_page();
+        let result =
+            dispatch_command(&mut app, ControlCommand::Dom).expect("the dom dispatch succeeds");
+        let html = result
+            .get("html")
+            .and_then(Json::as_str)
+            .expect("the html rides");
+        assert!(html.contains("<p></p>"), "the mutation must ride: {html}");
+    }
+
     #[test]
     fn should_open_a_tab_when_the_control_plane_drives_new_tab() {
         let mut app = app_over("<title>Start</title>start");
@@ -18150,10 +18199,10 @@ mod tests {
             .and_then(|result| result.get("tools"))
             .and_then(Json::as_array)
             .expect("the tools ride");
-        assert_eq!(tools.len(), 14, "the v1 vocabulary rides");
-        // The v0 + v1 names ride (leg 171 — D179: the remaining
+        assert_eq!(tools.len(), 15, "the v2 vocabulary rides");
+        // The v0 + v1 + v2 names ride (leg 171 — D179: the remaining
         // pure-glue D8 nouns — input injection + downloads +
-        // preferences).
+        // preferences; leg 172 — D180: the DOM capture noun).
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Json::as_str))
@@ -18164,6 +18213,7 @@ mod tests {
                 "navigate",
                 "evaluate",
                 "state",
+                "dom",
                 "new_tab",
                 "close_tab",
                 "switch_tab",
