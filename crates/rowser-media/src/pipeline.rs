@@ -18,13 +18,15 @@
 //!   replaced even when the new load fails (the browser shape — the
 //!   load algorithm reruns on every source set).
 //!
-//! The pipeline is pure state — zero dependencies (the crate stays
-//! dependency-free; the cpal output + the FLAC/MP3/Ogg/Opus decoders
-//! ride later legs per the plan §2 crate table's Tier-A reservation —
-//! the WebM container demux landed at leg 185 (D193) as the pure
-//! parse layer). The host loading layer (the document-base resolution +
-//! the http(s)/file fetch) rides rowser-shell's `load_media_resource`
-//! (D170) — the pipeline consumes its resource shape.
+//! The pipeline is pure state — the pipeline module itself carries no
+//! dependencies (the cpal output seat landed at leg 187 (D195) as the
+//! crate's [`crate::output`] module; the FLAC/MP3/Ogg/Opus decoders +
+//! the WebM codec decoders ride later legs per the plan §2 crate table's
+//! Tier-A reservation — the WebM container demux landed at leg 185
+//! (D193) as the pure parse layer). The host loading layer (the
+//! document-base resolution + the http(s)/file fetch) rides
+//! rowser-shell's `load_media_resource` (D170) — the pipeline consumes
+//! its resource shape.
 //!
 //! # Examples
 //!
@@ -132,6 +134,21 @@ const WAV_MEDIA_TYPES: [&str; 4] = ["audio/wav", "audio/x-wav", "audio/wave", "a
 /// `video/webm` token; the audio-only shape rides `audio/webm`).
 const WEBM_MEDIA_TYPES: [&str; 2] = ["video/webm", "audio/webm"];
 
+/// The decoded PCM payload view (the D195 output seat's payload): the
+/// format facts + the normalized interleaved `f32` frame view (the D168
+/// decoder's shape — the host's playback tick pushes it through the
+/// [`crate::output`] sink at the element's gain).
+#[derive(Debug)]
+pub struct PcmPayload {
+    /// The sample rate in Hz (the D168 metadata shape).
+    pub sample_rate: u32,
+    /// The channel count (the D168 metadata shape — interleaved).
+    pub channels: u16,
+    /// The normalized interleaved `f32` samples (the D168 view — the
+    /// output seat's push payload; owned, the D194 owned-copy posture).
+    pub samples: Vec<f32>,
+}
+
 /// One playback session: the D167 element state spine + the opened
 /// resource (the dispatch seam the decoder/output legs extend — the v0
 /// set: the WAV decoder + the WebM demux). The pipeline owns the load
@@ -180,6 +197,22 @@ impl MediaPipeline {
     /// volume/mute/loop/rate/autoplay posture the browser legs ride).
     pub fn element_mut(&mut self) -> &mut MediaElement {
         &mut self.element
+    }
+
+    /// The decoded PCM payload view of the opened resource (the D195
+    /// output seat's read side): the WAV family exposes its D168 f32
+    /// view + the format facts; the WebM family reports `None` at v0
+    /// (the codec decoders ride later legs — the D193/D194 recorded
+    /// maps). `None` also when no resource is open.
+    pub fn opened_pcm(&self) -> Option<PcmPayload> {
+        match self.resource.as_ref()? {
+            OpenedResource::Wav(decoder) => Some(PcmPayload {
+                sample_rate: decoder.sample_rate(),
+                channels: decoder.channels(),
+                samples: decoder.to_f32_samples(),
+            }),
+            OpenedResource::Webm(_) => None,
+        }
     }
 
     /// Opens a loaded media resource onto the pipeline: the element's
@@ -581,5 +614,39 @@ mod tests {
             .load("clip.webm", &minimal_webm(), Some("video/webm"))
             .expect("the webm resource opens");
         assert_eq!(pipeline.element().state(), PlaybackState::Playing);
+    }
+
+    #[test]
+    fn should_expose_the_wav_pcm_payload_on_the_pipeline() {
+        // A 16-bit mono 8 kHz one-second fixture: the payload view
+        // carries the format facts + the normalized f32 frame view (the
+        // D168 decoder's shape — the output seat's payload).
+        let data: Vec<u8> = vec![0u8; 16_000]; // 8_000 frames × 2 bytes
+        let mut pipeline = MediaPipeline::new(MediaKind::Audio);
+        pipeline
+            .load(
+                "tone.wav",
+                &wav_file(1, 8_000, 16, &data),
+                Some("audio/wav"),
+            )
+            .expect("the wav resource opens");
+        let payload = pipeline
+            .opened_pcm()
+            .expect("the wav family exposes its payload");
+        assert_eq!(payload.sample_rate, 8_000);
+        assert_eq!(payload.channels, 1);
+        assert_eq!(payload.samples.len(), 8_000);
+    }
+
+    #[test]
+    fn should_report_no_pcm_payload_for_the_webm_family() {
+        // The WebM family carries no decoded payload at v0 (the codec
+        // decoders ride later legs — the D193/D194 recorded maps); the
+        // honest shape is `None`.
+        let mut pipeline = MediaPipeline::new(MediaKind::Video);
+        pipeline
+            .load("clip.webm", &minimal_webm(), Some("video/webm"))
+            .expect("the webm resource opens");
+        assert!(pipeline.opened_pcm().is_none());
     }
 }

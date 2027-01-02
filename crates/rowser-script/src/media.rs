@@ -85,7 +85,9 @@ const EVENT_ENDED: &str = "ended";
 /// plain primitives only — no media-crate type crosses the realm boundary
 /// (the D56 hidden-state discipline's corollary — the host legs decode
 /// the tokens at their wiring).
-#[derive(Debug, Clone, PartialEq, Eq)]
+// The PartialEq-only derive: the playback primitives carry f64 (the
+// D186/D191 Eq-reshape precedent — f64 never implements Eq).
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaLoadIntent {
     /// The element's tree-order index (the D172 feed seams' which-th key).
     pub which: usize,
@@ -97,6 +99,21 @@ pub struct MediaLoadIntent {
     /// playing/ended — the host reads it to find the pending loads and
     /// the playing postures).
     pub state: String,
+    /// The element's current position in seconds (the D167 mirror — the
+    /// output seat's position read; a tampered non-number fails closed
+    /// through the `get_number` reader's taxonomy).
+    pub current_time: f64,
+    /// The element's volume in `[0, 1]` (the D167 mirror — the output
+    /// seat's gain read; the realm's setter gates the range, a tampered
+    /// non-number fails closed).
+    pub volume: f64,
+    /// Whether the element reads as muted (the D167 mirror — the output
+    /// seat's silence gate; a tampered non-boolean fails closed).
+    pub muted: bool,
+    /// The element's playback rate (the D167 mirror — the output seat
+    /// gates its push on the normal rate; a tampered non-number fails
+    /// closed).
+    pub playback_rate: f64,
 }
 
 /// Whether a tag names a media element (`<audio>`/`<video>` — the
@@ -892,6 +909,10 @@ pub(crate) fn load_intents(context: &mut Context) -> JsResult<Vec<MediaLoadInten
             kind,
             src: get_src(&state, context)?,
             state: get_state(&state, context)?,
+            current_time: get_number(&state, FIELD_CURRENT_TIME, context)?,
+            volume: get_number(&state, FIELD_VOLUME, context)?,
+            muted: get_bool(&state, FIELD_MUTED, context)?,
+            playback_rate: get_number(&state, FIELD_PLAYBACK_RATE, context)?,
         });
     }
     Ok(intents)
@@ -1433,17 +1454,26 @@ mod tests {
                     kind: "audio".to_owned(),
                     src: Some("a.wav".to_owned()),
                     state: "loading".to_owned(),
+                    current_time: 0.0,
+                    volume: 1.0,
+                    muted: false,
+                    playback_rate: 1.0,
                 },
                 MediaLoadIntent {
                     which: 1,
                     kind: "video".to_owned(),
                     src: None,
                     state: "unloaded".to_owned(),
+                    current_time: 0.0,
+                    volume: 1.0,
+                    muted: false,
+                    playback_rate: 1.0,
                 },
             ],
             "the discovery pass is the tree-order DFS with the kind/src/\
-             posture record (the seeded src rides the loading posture; the \
-             source-less element rides the unloaded posture)"
+             posture record + the playback primitives at their defaults \
+             (the seeded src rides the loading posture; the source-less \
+             element rides the unloaded posture)"
         );
     }
 
@@ -1472,6 +1502,43 @@ mod tests {
             engine.media_load_intents().is_err(),
             "a tampered hidden field fails closed (the D56 class — the \
              host reads the record fail-closed)"
+        );
+    }
+
+    #[test]
+    fn should_carry_the_playback_primitives_on_the_load_intents() {
+        let mut engine = hydrate("<audio id=\"a\" src=\"a.wav\"></audio>");
+        eval(
+            &mut engine,
+            "var s = document.getElementById('a').__rowser_script_media; \
+             s.current_time = 1.5; s.volume = 0.25; s.muted = true; \
+             s.playback_rate = 2.0;",
+        );
+        let intents = engine.media_load_intents().expect("the discovery rides");
+        assert_eq!(
+            (
+                intents[0].current_time,
+                intents[0].volume,
+                intents[0].muted,
+                intents[0].playback_rate
+            ),
+            (1.5, 0.25, true, 2.0),
+            "the discovery pass carries the playback primitives (the \
+             output seat's read side — the D56 plain-primitives shape)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_playback_primitive_is_tampered() {
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        eval(
+            &mut engine,
+            "document.getElementById('v').__rowser_script_media.volume = 'x';",
+        );
+        assert!(
+            engine.media_load_intents().is_err(),
+            "a tampered numeric primitive fails closed (the D56 class — \
+             the get_number reader's taxonomy rides)"
         );
     }
 

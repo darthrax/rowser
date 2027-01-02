@@ -427,6 +427,14 @@ pub(crate) struct WindowApp {
     /// precedent — the reset rides the three realm-restart sites; the
     /// per-tab survival rides a recorded refinement).
     media_host: media::MediaHostState,
+    /// The window's audio output sink (leg 187, D195 — the Phase 5
+    /// output seat): the D8 device surface the playback tick pushes
+    /// decoded frames through. `None` degrades honestly (the headless
+    /// entries + the device-less band ride no sink — the element clock
+    /// still advances, the D26 posture). The production windowed entry
+    /// opens the default output device; the test pins inject a recording
+    /// sink (the hermetic posture — no device in unit tests).
+    audio_sink: Option<Box<dyn rowser_media::output::AudioSink>>,
     /// The scroll state of the presented page (D37); the placeholder's
     /// state has zero scrollable range.
     scroll: ScrollState,
@@ -809,16 +817,31 @@ impl WindowApp {
             if !self.media_host.should_drive(intent.which, src) {
                 continue;
             }
+            // The D195 output seat: a claimed re-load stops the previous
+            // payload's queued audio (the new resource takes over — the
+            // sink-less band rides the skip).
+            if self.media_host.stop_output(intent.which)
+                && let Some(sink) = self.audio_sink.as_mut()
+            {
+                sink.flush();
+            }
             let outcome = {
                 let client = self.navigation.as_mut().map(Navigation::client_mut);
                 media::drive_load(intent, self.base_url.as_ref(), client, wall_now_ms())
             };
             match outcome {
-                Ok(duration) => {
+                Ok(drive) => {
+                    // The D195 output seat: the decoded payload stores
+                    // for the output pass (the WebM band rides `None` —
+                    // the codec decoders ride later legs per the
+                    // D193/D194 recorded maps).
+                    if let Some(pcm) = drive.pcm {
+                        self.media_host.note_pcm(intent.which, pcm);
+                    }
                     let Some(script) = self.script.as_mut() else {
                         break;
                     };
-                    match script.media_note_metadata(intent.which, duration) {
+                    match script.media_note_metadata(intent.which, drive.duration) {
                         Ok(()) => self.media_host.note_settled(intent.which),
                         Err(err) => {
                             eprintln!(
@@ -830,6 +853,63 @@ impl WindowApp {
                 }
                 Err(err) => {
                     eprintln!("rowser-app: the media tick could not drive {src:?} ({err})");
+                }
+            }
+        }
+        // The output pass (leg 187 — the D195 seat): the playing elements
+        // with a decoded payload push their position-derived window
+        // through the sink at the element's gain. The pass re-reads the
+        // postures fresh (the D178 cadence's re-read shape — the clock
+        // pass advanced the positions + the load pass can start
+        // autoplay this tick, so the discovery read above is stale).
+        // The sink-less band degrades honestly (the headless entries +
+        // the device-less posture — the element clock still rides).
+        // The decision rides the pure `output_action` core (the
+        // transition bands re-prime on the seek/loop/re-load
+        // discontinuities; the pause band flushes; the ended band lets
+        // the queue drain). Report-and-continue (the D26 posture).
+        if let Some(sink) = self.audio_sink.as_mut() {
+            let fresh = self
+                .script
+                .as_mut()
+                .and_then(|script| match script.media_load_intents() {
+                    Ok(intents) => Some(intents),
+                    Err(err) => {
+                        eprintln!(
+                            "rowser-app: the media output pass could not read the postures ({err})"
+                        );
+                        None
+                    }
+                });
+            if let Some(fresh) = fresh {
+                for intent in &fresh {
+                    let Some(record) = self.media_host.pcm_record_mut(intent.which) else {
+                        continue;
+                    };
+                    match media::output_action(record, intent, delta) {
+                        media::OutputAction::Push {
+                            flush_first,
+                            start_sample,
+                            end_sample,
+                            gain,
+                        } => {
+                            if flush_first {
+                                sink.flush();
+                            }
+                            if end_sample > start_sample {
+                                let scaled: Vec<f32> = record.payload.samples
+                                    [start_sample..end_sample]
+                                    .iter()
+                                    .map(|sample| sample * gain)
+                                    .collect();
+                                sink.write_samples(&scaled);
+                            }
+                        }
+                        media::OutputAction::Flush => {
+                            sink.flush();
+                        }
+                        media::OutputAction::Idle => {}
+                    }
                 }
             }
         }
@@ -7351,6 +7431,7 @@ pub(crate) fn run(
         ws_connector,
         ws_sessions: Vec::new(),
         media_host: media::MediaHostState::new(),
+        audio_sink: media::open_default_sink(),
         scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -7584,6 +7665,7 @@ pub(crate) fn run_wpt(
         ws_connector: None,
         ws_sessions: Vec::new(),
         media_host: media::MediaHostState::new(),
+        audio_sink: None,
         scroll: resolved.scroll,
         focus: FocusState::new(),
         form: FormState::new(),
@@ -7658,9 +7740,11 @@ pub(crate) fn run_wpt(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream as StdTcpStream};
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex, mpsc};
 
     use super::*;
@@ -7669,6 +7753,7 @@ mod tests {
         WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame, ws_accept_key,
     };
     use rowser_render::Color;
+    use rowser_script::MediaLoadIntent;
     use rowser_storage::DownloadState;
 
     // The agent control surface pins (leg 167 — the charter P1 control
@@ -7824,6 +7909,7 @@ mod tests {
             ws_connector: None,
             ws_sessions: Vec::new(),
             media_host: media::MediaHostState::new(),
+            audio_sink: None,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -14390,6 +14476,7 @@ mod tests {
             ws_connector: None,
             ws_sessions: Vec::new(),
             media_host: media::MediaHostState::new(),
+            audio_sink: None,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -14780,6 +14867,7 @@ mod tests {
             ws_connector: None,
             ws_sessions: Vec::new(),
             media_host: media::MediaHostState::new(),
+            audio_sink: None,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -15569,6 +15657,7 @@ mod tests {
             ws_connector: None,
             ws_sessions: Vec::new(),
             media_host: media::MediaHostState::new(),
+            audio_sink: None,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -17075,6 +17164,7 @@ mod tests {
             ws_connector: None,
             ws_sessions: Vec::new(),
             media_host: media::MediaHostState::new(),
+            audio_sink: None,
             scroll,
             focus: FocusState::new(),
             form: FormState::new(),
@@ -17843,6 +17933,33 @@ mod tests {
         format!("data:audio/wav;base64,{}", base64_of(&one_second_wav()))
     }
 
+    /// A one-second mono 8 kHz WAV at half-scale (the D195 gain-pin
+    /// fixture — every i16 sample rides 16384, the D168 view's 0.5:
+    /// the gain bands distinguishable at the push side).
+    fn tone_wav() -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM format tag
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&8_000u32.to_le_bytes()); // sample rate
+        fmt.extend_from_slice(&16_000u32.to_le_bytes()); // byte rate
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // block align
+        fmt.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        // 8_000 half-scale samples: the LE i16 16384 byte pair repeated.
+        let data: Vec<u8> = (0..8_000).flat_map(|_| [0x00u8, 0x40]).collect();
+        let mut body = b"WAVE".to_vec();
+        body.extend_from_slice(&wav_chunk(b"fmt ", &fmt));
+        body.extend_from_slice(&wav_chunk(b"data", &data));
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// The half-scale tone as a `data:` URL (the D195 gain-pin shape).
+    fn data_url_tone_wav() -> String {
+        format!("data:audio/wav;base64,{}", base64_of(&tone_wav()))
+    }
+
     /// The minimal WebM fixture (the D193 hand-built-bytes shape — the
     /// D168 wav-builder precedent — FS-free): the EBML header (the
     /// `webm` DocType) + the Segment with the 1 MHz scale + the 1000.0
@@ -17972,6 +18089,233 @@ mod tests {
             eval_app(&mut app, "document.getElementById('v').paused"),
             ScriptValue::Boolean(true),
             "the element rides paused after the metadata (no autoplay)"
+        );
+    }
+
+    // --- the D195 audio output seat ---------------------------------------
+
+    /// The recording sink's shared data (the pins read it after the
+    /// tick — the Rc<RefCell> shape keeps the sink injectable while the
+    /// app holds the `Box<dyn AudioSink>`).
+    #[derive(Default)]
+    struct RecordingData {
+        samples: Vec<f32>,
+        flushes: usize,
+    }
+
+    /// A recording sink (the D195 test-double shape — the pins observe
+    /// the pushed samples + the flush count without a device; the
+    /// hermetic posture keeps unit tests IO-free).
+    struct RecordingSink {
+        shared: Rc<RefCell<RecordingData>>,
+    }
+
+    impl RecordingSink {
+        fn new(shared: Rc<RefCell<RecordingData>>) -> Self {
+            Self { shared }
+        }
+    }
+
+    impl rowser_media::output::AudioSink for RecordingSink {
+        fn write_samples(&mut self, samples: &[f32]) {
+            self.shared.borrow_mut().samples.extend_from_slice(samples);
+        }
+
+        fn flush(&mut self) {
+            self.shared.borrow_mut().flushes += 1;
+        }
+    }
+
+    /// Builds an app with a recording sink injected + the shared handle
+    /// back (the D195 pin shape).
+    fn app_with_recorder(html: &str) -> (WindowApp, Rc<RefCell<RecordingData>>) {
+        let shared = Rc::new(RefCell::new(RecordingData::default()));
+        let mut app = app_over(html);
+        app.audio_sink = Some(Box::new(RecordingSink::new(Rc::clone(&shared))));
+        (app, shared)
+    }
+
+    #[test]
+    fn should_push_the_decoded_wav_payload_through_the_sink_when_playing() {
+        // The autoplay seat: the tick drives the load (the D173 feed —
+        // autoplay starts playback), the output pass primes the queue at
+        // the playhead, and the steady tick pushes the advanced window
+        // (the D195 shape — the half-scale tone rides the gain 1.0).
+        let (mut app, shared) = app_with_recorder(&format!(
+            "<audio id=\"a\" src=\"{}\" autoplay></audio>",
+            data_url_tone_wav()
+        ));
+        app.tick_scripts_at(0);
+        {
+            let data = shared.borrow();
+            assert_eq!(
+                data.samples.len(),
+                4_000,
+                "the prime window rides the 0.5 s lookahead (8 kHz mono)"
+            );
+            assert_eq!(data.samples[0], 0.5, "the tone rides the gain 1.0");
+            assert_eq!(data.flushes, 1, "the prime band flushes once");
+        }
+        app.tick_scripts_at(100);
+        {
+            let data = shared.borrow();
+            assert_eq!(
+                data.samples.len(),
+                4_800,
+                "the steady tick pushes the advanced window (100 ms × 8 kHz)"
+            );
+            assert_eq!(data.flushes, 1, "the steady band rides no flush");
+        }
+    }
+
+    #[test]
+    fn should_apply_the_muted_gain_at_the_push_side() {
+        let (mut app, shared) = app_with_recorder(&format!(
+            "<audio id=\"a\" src=\"{}\" autoplay muted></audio>",
+            data_url_tone_wav()
+        ));
+        app.tick_scripts_at(0);
+        let data = shared.borrow();
+        assert_eq!(data.samples.len(), 4_000);
+        assert!(
+            data.samples.iter().all(|&sample| sample == 0.0),
+            "the muted posture rides the silence gain"
+        );
+    }
+
+    #[test]
+    fn should_apply_the_volume_gain_at_the_push_side() {
+        let (mut app, shared) = app_with_recorder(&format!(
+            "<audio id=\"a\" src=\"{}\" autoplay></audio>",
+            data_url_tone_wav()
+        ));
+        eval_app(&mut app, "document.getElementById('a').volume = 0.5;");
+        app.tick_scripts_at(0);
+        let data = shared.borrow();
+        assert_eq!(data.samples.len(), 4_000);
+        assert!(
+            data.samples
+                .iter()
+                .all(|&sample| (sample - 0.25).abs() < 1e-6),
+            "the half volume scales the 0.5 tone to 0.25"
+        );
+    }
+
+    #[test]
+    fn should_not_push_when_the_playback_rate_leaves_normal() {
+        let (mut app, shared) = app_with_recorder(&format!(
+            "<audio id=\"a\" src=\"{}\" autoplay></audio>",
+            data_url_tone_wav()
+        ));
+        app.tick_scripts_at(0);
+        eval_app(&mut app, "document.getElementById('a').playbackRate = 2.0;");
+        app.tick_scripts_at(100);
+        let data = shared.borrow();
+        assert_eq!(
+            data.samples.len(),
+            4_000,
+            "the v0 seat plays at the normal rate only — the rate-2 \
+             element rides no further push (the recorded refinement)"
+        );
+    }
+
+    #[test]
+    fn should_flush_the_queue_when_the_element_pauses() {
+        let (mut app, shared) = app_with_recorder(&format!(
+            "<audio id=\"a\" src=\"{}\" autoplay></audio>",
+            data_url_tone_wav()
+        ));
+        app.tick_scripts_at(0);
+        eval_app(&mut app, "document.getElementById('a').pause();");
+        app.tick_scripts_at(100);
+        let data = shared.borrow();
+        assert_eq!(
+            data.flushes, 2,
+            "the pause transition flushes the queued audio (the browser's \
+             cut shape — the prime + the pause)"
+        );
+        assert_eq!(data.samples.len(), 4_000, "no push rides the pause");
+    }
+
+    #[test]
+    fn should_reprime_the_queue_on_a_seek_discontinuity() {
+        let (mut app, shared) = app_with_recorder(&format!(
+            "<audio id=\"a\" src=\"{}\" autoplay></audio>",
+            data_url_tone_wav()
+        ));
+        app.tick_scripts_at(0);
+        eval_app(&mut app, "document.getElementById('a').currentTime = 0.5;");
+        app.tick_scripts_at(100);
+        let data = shared.borrow();
+        // The seek to 0.5 + the 100 ms clock delta land at 0.6 s = 4_800
+        // frames; the discontinuity band re-primes [4_800, 8_000).
+        assert_eq!(data.flushes, 2, "the seek re-primes with a flush");
+        assert_eq!(
+            data.samples.len(),
+            7_200,
+            "the prime (4_000) + the re-prime window (3_200 — clamped to \
+             the payload end)"
+        );
+    }
+
+    #[test]
+    fn should_flush_the_previous_payload_on_a_reloaded_source() {
+        let (mut app, shared) = app_with_recorder(&format!(
+            "<audio id=\"a\" src=\"{}\" autoplay></audio>",
+            data_url_tone_wav()
+        ));
+        app.tick_scripts_at(0);
+        // The re-load: the new source claims the drive gate — the
+        // previous payload's queued audio must not ride the new load.
+        eval_app(
+            &mut app,
+            &format!("document.getElementById('a').src = '{}';", data_url_webm()),
+        );
+        app.tick_scripts_at(100);
+        let data = shared.borrow();
+        assert!(
+            data.flushes >= 2,
+            "the re-load flushes the previous payload's audio (the prime \
+             + the re-load stop)"
+        );
+    }
+
+    #[test]
+    fn should_drive_a_data_url_wav_load_to_a_pcm_payload() {
+        // The D195 drive-outcome shape: the WAV family exposes the
+        // decoded payload; the WebM family reports `None` (the codec
+        // decoders ride later legs — the D193/D194 recorded maps).
+        let intent = MediaLoadIntent {
+            which: 0,
+            kind: "audio".to_owned(),
+            src: Some(data_url_wav()),
+            state: "loading".to_owned(),
+            current_time: 0.0,
+            volume: 1.0,
+            muted: false,
+            playback_rate: 1.0,
+        };
+        let outcome = media::drive_load(&intent, None, None, 0).expect("the data-url wav drives");
+        assert_eq!(outcome.duration, Some(1.0));
+        let pcm = outcome.pcm.expect("the wav family exposes its payload");
+        assert_eq!(pcm.sample_rate, 8_000);
+        assert_eq!(pcm.channels, 1);
+        assert_eq!(pcm.samples.len(), 8_000);
+
+        let webm_intent = MediaLoadIntent {
+            which: 0,
+            kind: "audio".to_owned(),
+            src: Some(data_url_webm()),
+            state: "loading".to_owned(),
+            current_time: 0.0,
+            volume: 1.0,
+            muted: false,
+            playback_rate: 1.0,
+        };
+        let outcome = media::drive_load(&webm_intent, None, None, 0).expect("the webm drives");
+        assert!(
+            outcome.pcm.is_none(),
+            "the webm family reports no payload at v0"
         );
     }
 

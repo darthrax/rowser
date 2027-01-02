@@ -35,10 +35,11 @@
 //! collection rides a bounded cap ([`MAX_WEBM_BLOCKS`]) — the over-limit
 //! resource fails closed as [`WebmError::BlockLimit`].
 //!
-//! Zero dependencies (the crate stays dependency-free — the cpal output
-//! and the FLAC/MP3/Ogg/Opus decoders ride later legs per the plan §2
-//! crate table's Tier-A reservation; the container parse is our code
-//! per the Tier-C posture).
+//! The demux module itself carries zero dependencies (the cpal output
+//! seat landed at leg 187 (D195) as the crate's `output` module; the
+//! FLAC/MP3/Ogg/Opus + the WebM codec decoders ride later legs per the
+//! plan §2 crate table's Tier-A reservation; the container parse is our
+//! code per the Tier-C posture).
 //!
 //! # Examples
 //!

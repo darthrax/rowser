@@ -4,5 +4,11 @@ description = "Audio/video elements, decoders, and captions."
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+# The D8 locked audio stack (docs/decisions.md D8: "cpal + pure-Rust
+# decoders"); the plan §2 crate table reserves Tier-A for cpal in
+# rowser-media. Apache-2.0 (the D18 licensing posture).
+cpal = "0.15.3"
+
 [lints]
 workspace = true

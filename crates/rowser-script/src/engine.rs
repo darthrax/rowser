@@ -309,9 +309,12 @@ impl JsEngine {
     /// The host-visible discovery pass over the realm's media elements
     /// (the D172 load-intent discovery seam — the host wiring leg's read
     /// side): every media element in tree order with its kind/src/posture
-    /// record — the host reads it to find the pending loads (the loading
-    /// posture + a present source) and the playing postures (the clock
-    /// pass). Fail-closed on a malformed hidden state (the D56 class).
+    /// record + the playback primitives (the position/volume/mute/rate
+    /// mirror — the D195 output seat's read side) — the host reads it to
+    /// find the pending loads (the loading posture + a present source),
+    /// the playing postures (the clock pass), and the output windows (the
+    /// playback primitives over the decoded payload). Fail-closed on a
+    /// malformed hidden state (the D56 class).
     pub fn media_load_intents(
         &mut self,
     ) -> Result<Vec<crate::media::MediaLoadIntent>, ScriptError> {

@@ -21,7 +21,16 @@
 //!   orchestration layer of the decoder/output leg — the resource shape
 //!   (bytes + mediatype) opened onto the decoder dispatch (v0: the WAV
 //!   family + the WebM container family) and the element metadata/clock
-//!   seams.
+//!   seams; the [`pipeline::PcmPayload`] view (D195) exposes the WAV
+//!   family's decoded f32 payload to the output seat.
+//! - [`output`] — the audio output seat v0 (D195): the Phase 5
+//!   decoder/output leg's output half (the D8 locked audio stack — cpal;
+//!   the crate's first dependency, the plan §2 crate table's Tier-A
+//!   reservation) — the [`output::AudioSink`] surface + the
+//!   [`output::CpalSink`] device seat (the bounded sample queue + the
+//!   per-format monomorphized stream builder) + the fail-closed open
+//!   taxonomy; the FLAC/MP3/Ogg/Opus decoders + the WebM codec decoders
+//!   ride later legs.
 //! - [`webm`] — the WebM (EBML/Matroska) container demux v0 (D193): the
 //!   pure parse layer of the WebM demux — the EBML header walk (the
 //!   DocType gate) + the Segment's Info (the timestamp scale + the
@@ -36,12 +45,13 @@
 //!   (timing + raw text + the optional identifier); the NOTE/STYLE/
 //!   REGION vocabulary skips.
 //!
-//! What stands (the D167–D172 recorded refinement maps): the rest of the
-//! decoder/output leg (the D8/D9 cpal output + the FLAC/MP3/Ogg/Opus
-//! decoders; the WebM container demux landed at D193 — the VP8/VP9 +
-//! Vorbis/Opus decoders + the cluster payload walk ride later legs per
-//! D9), the layout/paint (the element rendering + the basic-controls UI
-//! — features.md M1), and the captions' consumer legs (features.md M2's
+//! What stands (the D167–D172 + D195 recorded refinement maps): the rest
+//! of the decoder/output leg (the D8 FLAC/MP3/Ogg/Opus decoders + the
+//! WebM VP8/VP9 + Vorbis/Opus codec decoders — the cpal output seat
+//! landed at D195 riding the WAV payload; the WebM container demux
+//! landed at D193/D194 — the codec decoders ride later legs per D9), the
+//! layout/paint (the element rendering + the basic-controls UI —
+//! features.md M1), and the captions' consumer legs (features.md M2's
 //! `<track>` element surface + the host fetch + the cue display — the
 //! parser layer landed at D186; the inline markup + the cue settings +
 //! the region wiring ride the recorded refinements). The realm surface
@@ -53,6 +63,7 @@
 //! (tiers; the D8/D9 media-floor choices).
 
 pub mod element;
+pub mod output;
 pub mod pipeline;
 pub mod source;
 pub mod wav;
