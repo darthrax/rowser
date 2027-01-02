@@ -147,6 +147,7 @@ use rowser_ui::settings::{SET_FORM_ACTION, SET_VALUE_FIELD, SettingEntry};
 use crate::chrome;
 use crate::content::{self, ContentError, Page};
 use crate::control;
+use crate::control_stdio;
 use crate::crash::contain_tab_work;
 use crate::default_page;
 use crate::form::{FormKey, FormState, ToggleKind};
@@ -485,6 +486,14 @@ pub(crate) struct WindowApp {
     /// commands drive the window state, not the realm — the D49 thin
     /// control plane's discipline).
     control: Option<control::ControlListener>,
+    /// The stdio MCP transport (leg 174 — the charter P1 control plane,
+    /// D182): the newline-delimited JSON-RPC over stdin/stdout the tick
+    /// pumps (the MCP spec's first standard transport — the shared
+    /// router rides; stdout carries only the protocol). `None` is the
+    /// default posture (the surface is opt-in via `--control-stdio`;
+    /// the flag coexists with `--control`/`--webdriver`). App-lifetime
+    /// state — the transport outlives the realm swap.
+    control_stdio: Option<control_stdio::StdioTransport>,
     /// The WebDriver endpoint (leg 168 — the charter P1 control plane,
     /// D49/D176): the localhost HTTP listener the tick pumps (the
     /// WebDriver classic wire protocol over the from-scratch HTTP
@@ -686,6 +695,24 @@ impl WindowApp {
         if let Some(mut listener) = self.control.take() {
             listener.pump(self);
             self.control = Some(listener);
+        }
+    }
+
+    /// Pumps the stdio MCP transport over the tick (leg 174 — the
+    /// charter P1 control plane, D182): the transport drains the
+    /// reader channel's pending frames, dispatches them over the window
+    /// state through the shared router, and writes the responses to
+    /// stdout (the protocol writer — the transport's diagnostics ride
+    /// stderr). Report-and-continue (the D26 posture — the transport
+    /// owns its failure bands); the take/restore shape rides the
+    /// control sibling (a closed transport drops — the window survives).
+    fn tick_control_stdio(&mut self) {
+        if let Some(mut transport) = self.control_stdio.take() {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            if !transport.pump(self, &mut out) {
+                self.control_stdio = Some(transport);
+            }
         }
     }
 
@@ -1491,10 +1518,10 @@ impl WindowApp {
         let ws_wake = (!self.ws_sessions.is_empty()).then(|| Instant::now() + WS_PUMP_INTERVAL);
         // Leg 167 (D49): the control surface re-arms the loop at the
         // pump interval — the v0 shape has no socket readiness
-        // notification (the D100 WS_PUMP_INTERVAL sibling).
-        let control_wake = self
-            .control
-            .is_some()
+        // notification (the D100 WS_PUMP_INTERVAL sibling). The leg-174
+        // stdio transport re-arms with it (the reader thread frames
+        // stdin independently; the window side pumps on the tick).
+        let control_wake = (self.control.is_some() || self.control_stdio.is_some())
             .then(|| Instant::now() + control::CONTROL_POLL_INTERVAL);
         // Leg 168 (D49/D176): the WebDriver endpoint re-arms the loop at
         // the pump interval (the D175 control-surface sibling).
@@ -5280,8 +5307,11 @@ impl ApplicationHandler for WindowApp {
         match GpuBackend::probe() {
             Err(err) => {
                 // No usable GPU: keep the empty window (D4 fallback). The
-                // window is untouched by the probe, so it survives.
-                println!("rowser-app: wgpu unavailable ({err}); empty-window fallback (D4)");
+                // window is untouched by the probe, so it survives. The
+                // report rides stderr (the diagnostics band — the leg-174
+                // stdio transport reserves stdout for the JSON-RPC
+                // protocol).
+                eprintln!("rowser-app: wgpu unavailable ({err}); empty-window fallback (D4)");
                 self.window = Some(window);
             }
             Ok(backend) => {
@@ -5289,7 +5319,10 @@ impl ApplicationHandler for WindowApp {
                 // target); a failure here consumes it and is fatal.
                 match backend.attach(window) {
                     Ok(renderer) => {
-                        println!(
+                        // The report rides stderr (the diagnostics band —
+                        // the leg-174 stdio transport reserves stdout for
+                        // the JSON-RPC protocol).
+                        eprintln!(
                             "rowser-app: wgpu rendering active (adapter: {})",
                             renderer.adapter_name()
                         );
@@ -5368,6 +5401,9 @@ impl ApplicationHandler for WindowApp {
         self.tick_scripts();
         // Leg 167 (D49): the control surface pumps its pending session.
         self.tick_control();
+        // Leg 174 (D182): the stdio transport pumps its pending frames
+        // (the standard MCP transport's window side).
+        self.tick_control_stdio();
         // Leg 168 (D49/D176): the WebDriver endpoint pumps its pending
         // connection (the sibling shape).
         self.tick_webdriver();
@@ -6661,6 +6697,7 @@ pub(crate) fn run(
     downloads: bool,
     settings: bool,
     control_port: Option<u16>,
+    control_stdio: bool,
     webdriver_port: Option<u16>,
 ) -> Result<(), WindowError> {
     // The control surface binds before the event loop starts (the D36
@@ -6682,6 +6719,19 @@ pub(crate) fn run(
             Some(listener)
         }
         None => None,
+    };
+    // The stdio transport spawns before the event loop starts (the D36
+    // discipline — the spawn failure fails fast): the reader thread
+    // frames stdin's newline-delimited lines into the bounded channel;
+    // the tick pumps the window side (leg 174 — the D182 standard MCP
+    // transport). The report rides stderr — stdout carries only the
+    // JSON-RPC protocol (the transport's contract).
+    let control_stdio = if control_stdio {
+        let transport = control_stdio::StdioTransport::spawn().map_err(WindowError::Control)?;
+        eprintln!("rowser-app: control-stdio surface riding (stdin/stdout)");
+        Some(transport)
+    } else {
+        None
     };
     // The WebDriver endpoint binds before the event loop starts (the
     // D36 discipline — a bad port never consumes a window): the
@@ -7050,6 +7100,7 @@ pub(crate) fn run(
         navigation,
         base_url,
         control,
+        control_stdio,
         webdriver,
         csp,
         csp_report_only,
@@ -7164,7 +7215,10 @@ pub(crate) fn run(
     match app.failure {
         Some(err) => Err(err),
         None => {
-            println!("rowser-app window closed (v{})", env!("CARGO_PKG_VERSION"));
+            // The report rides stderr (the diagnostics band — the
+            // leg-174 stdio transport reserves stdout for the JSON-RPC
+            // protocol; the window-mode stdout carries only the protocol).
+            eprintln!("rowser-app window closed (v{})", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
     }
@@ -7278,6 +7332,7 @@ pub(crate) fn run_wpt(
         navigation: Some(navigation),
         base_url: Some(resolved.final_url),
         control: None,
+        control_stdio: None,
         webdriver: None,
         csp: resolved.csp,
         csp_report_only: resolved.csp_report_only,
@@ -7368,9 +7423,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream as StdTcpStream};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
 
     use super::*;
+    use crate::control_stdio::{StdioFrame, StdioTransport};
     use rowser_net::{
         WsError, WsFrame, WsOpcode, build_close_payload, decode_frame, encode_frame, ws_accept_key,
     };
@@ -7404,6 +7460,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             None,
         )
         .expect_err("a missing HTML file must fail the run");
@@ -7510,6 +7567,7 @@ mod tests {
             navigation,
             base_url,
             control: None,
+            control_stdio: None,
             webdriver: None,
             csp: None,
             csp_report_only: None,
@@ -12882,6 +12940,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             None,
         )
         .expect_err("an unreachable URL must fail the run");
@@ -14067,6 +14126,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            control_stdio: None,
             webdriver: None,
             history_page: true,
             bookmarks_page: false,
@@ -14455,6 +14515,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            control_stdio: None,
             webdriver: None,
             history_page: false,
             bookmarks_page: true,
@@ -15242,6 +15303,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            control_stdio: None,
             webdriver: None,
             history_page: false,
             bookmarks_page: false,
@@ -16746,6 +16808,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            control_stdio: None,
             webdriver: None,
             history_page: false,
             bookmarks_page: false,
@@ -18529,6 +18592,216 @@ mod tests {
         let response = Json::parse(line.trim_end()).expect("the response is JSON");
         assert_eq!(response.get("id"), Some(&Json::Number(1.0)));
         assert!(response.get("result").is_some());
+    }
+
+    // The standard MCP stdio transport pins (leg 174 — D182 — the
+    // charter P1 control plane's first standard transport): the pump
+    // vectors ride the shared router over a Vec writer (the injected
+    // channel stands in for the reader thread — the D179
+    // injection-seam shape); the tick pins carry the window wiring
+    // (the retention + the close bands).
+
+    /// Builds a transport under test + its sender (the injected-channel
+    /// shape — the reader thread never rides in the pins).
+    fn stdio_pair() -> (StdioTransport, mpsc::Sender<StdioFrame>) {
+        let (tx, rx) = mpsc::channel();
+        (StdioTransport::from_receiver(rx), tx)
+    }
+
+    /// The write band's failing writer (the pipe-gone shape).
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the pipe is gone",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn should_answer_initialize_when_the_stdio_transport_pumps() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Line(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#.to_vec(),
+        ))
+        .expect("the frame sends");
+        let mut out = Vec::new();
+        assert!(!transport.pump(&mut app, &mut out), "the transport rides");
+        let response =
+            Json::parse(std::str::from_utf8(&out).expect("the response is utf8")).expect("json");
+        assert_eq!(response.get("id"), Some(&Json::Number(1.0)));
+        let result = response.get("result").expect("the result rides");
+        assert_eq!(
+            result.get("protocolVersion"),
+            Some(&Json::String(MCP_PROTOCOL_VERSION.to_owned()))
+        );
+        let info = result.get("serverInfo").expect("the identity rides");
+        assert_eq!(info.get("name"), Some(&Json::String("rowser".to_owned())));
+    }
+
+    #[test]
+    fn should_answer_tools_list_when_the_stdio_transport_pumps() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Line(
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_vec(),
+        ))
+        .expect("the frame sends");
+        let mut out = Vec::new();
+        assert!(!transport.pump(&mut app, &mut out));
+        let response =
+            Json::parse(std::str::from_utf8(&out).expect("the response is utf8")).expect("json");
+        let tools = response
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .and_then(Json::as_array)
+            .expect("the tools ride");
+        assert_eq!(tools.len(), 16);
+    }
+
+    #[test]
+    fn should_answer_a_parse_error_when_the_stdio_line_is_malformed() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Line(b"not json".to_vec()))
+            .expect("the frame sends");
+        tx.send(StdioFrame::Line(vec![0xff, 0xfe]))
+            .expect("the frame sends");
+        let mut out = Vec::new();
+        assert!(!transport.pump(&mut app, &mut out));
+        let text = std::str::from_utf8(&out).expect("the response is utf8");
+        let mut lines = text.lines();
+        let first = Json::parse(lines.next().expect("the first line rides")).expect("json");
+        let error = first.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_PARSE_ERROR as f64))
+        );
+        let second = Json::parse(lines.next().expect("the second line rides")).expect("json");
+        assert_eq!(
+            second.get("error").expect("the error rides").get("code"),
+            Some(&Json::Number(JSONRPC_PARSE_ERROR as f64))
+        );
+        assert!(lines.next().is_none(), "no further response rides");
+    }
+
+    #[test]
+    fn should_ride_no_response_when_a_stdio_notification_rides() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Line(
+            br#"{"jsonrpc":"2.0","method":"ping"}"#.to_vec(),
+        ))
+        .expect("the frame sends");
+        tx.send(StdioFrame::Line(Vec::new()))
+            .expect("the frame sends");
+        let mut out = Vec::new();
+        assert!(!transport.pump(&mut app, &mut out));
+        assert!(
+            out.is_empty(),
+            "the notification + the empty line ride no response"
+        );
+    }
+
+    #[test]
+    fn should_report_tool_failure_when_a_stdio_tools_call_fails_its_gate() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Line(
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"navigate","arguments":{"url":3}}}"#.to_vec(),
+        ))
+        .expect("the frame sends");
+        let mut out = Vec::new();
+        assert!(!transport.pump(&mut app, &mut out));
+        let response =
+            Json::parse(std::str::from_utf8(&out).expect("the response is utf8")).expect("json");
+        let result = response.get("result").expect("the result rides");
+        assert_eq!(result.get("isError"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn should_close_the_stdio_transport_when_the_peer_ends() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Eof).expect("the frame sends");
+        assert!(
+            transport.pump(&mut app, &mut Vec::new()),
+            "the EOF closes the transport"
+        );
+    }
+
+    #[test]
+    fn should_close_the_stdio_transport_when_the_cap_is_exceeded() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Oversize).expect("the frame sends");
+        assert!(
+            transport.pump(&mut app, &mut Vec::new()),
+            "the oversize closes the transport"
+        );
+    }
+
+    #[test]
+    fn should_close_the_stdio_transport_when_the_write_fails() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (mut transport, tx) = stdio_pair();
+        tx.send(StdioFrame::Line(
+            br#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#.to_vec(),
+        ))
+        .expect("the frame sends");
+        assert!(
+            transport.pump(&mut app, &mut FailingWriter),
+            "the failed write closes the transport"
+        );
+    }
+
+    #[test]
+    fn should_retain_the_stdio_transport_when_the_tick_pumps_a_frame() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (transport, tx) = stdio_pair();
+        app.control_stdio = Some(transport);
+        tx.send(StdioFrame::Line(
+            br#"{"jsonrpc":"2.0","method":"ping"}"#.to_vec(),
+        ))
+        .expect("the frame sends");
+        app.tick_control_stdio();
+        assert!(
+            app.control_stdio.is_some(),
+            "the transport rides the next tick"
+        );
+    }
+
+    #[test]
+    fn should_close_the_stdio_transport_on_the_tick_when_the_peer_ends() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (transport, tx) = stdio_pair();
+        app.control_stdio = Some(transport);
+        tx.send(StdioFrame::Eof).expect("the frame sends");
+        app.tick_control_stdio();
+        assert!(
+            app.control_stdio.is_none(),
+            "the EOF closes the transport on the tick"
+        );
+    }
+
+    #[test]
+    fn should_close_the_stdio_transport_on_the_tick_when_the_cap_is_exceeded() {
+        let mut app = app_over("<title>Stdio</title>stdio");
+        let (transport, tx) = stdio_pair();
+        app.control_stdio = Some(transport);
+        tx.send(StdioFrame::Oversize).expect("the frame sends");
+        app.tick_control_stdio();
+        assert!(
+            app.control_stdio.is_none(),
+            "the oversize closes the transport on the tick"
+        );
     }
 
     #[test]

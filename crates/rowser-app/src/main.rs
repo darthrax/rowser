@@ -33,6 +33,7 @@ mod chrome;
 mod content;
 mod control;
 mod control_json;
+mod control_stdio;
 mod crash;
 mod default_page;
 mod form;
@@ -99,6 +100,14 @@ enum Mode {
         /// newline-delimited JSON-RPC listener the tick pumps. `None`
         /// is the default posture (the surface is opt-in).
         control: Option<u16>,
+        /// Bind the agent control surface over stdin/stdout (leg 174,
+        /// D182 — the charter P1 MCP control plane's first standard
+        /// MCP transport): the newline-delimited JSON-RPC the tick
+        /// pumps; stdout carries only the protocol (the transport's
+        /// diagnostics ride stderr). `false` is the default posture
+        /// (the surface is opt-in); the flag coexists with
+        /// `--control`/`--webdriver`.
+        control_stdio: bool,
         /// Bind the WebDriver endpoint on the localhost port (leg
         /// 168, D49/D176 — the charter P1 WebDriver surface): the
         /// WebDriver classic wire protocol over the from-scratch
@@ -207,6 +216,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
     let mut downloads = false;
     let mut settings = false;
     let mut control: Option<u16> = None;
+    let mut control_stdio = false;
     let mut webdriver: Option<u16> = None;
     let mut exit_after: Option<Duration> = None;
     let mut scroll: Option<f32> = None;
@@ -287,6 +297,16 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 control = Some(value.parse().ok()?);
                 index += 2;
             }
+            "--control-stdio" => {
+                if control_stdio {
+                    return None;
+                }
+                // The stdio transport's flag (leg 174 — D182): no value
+                // rides (the streams are the process's own); the flag
+                // coexists with `--control`/`--webdriver`.
+                control_stdio = true;
+                index += 1;
+            }
             "--webdriver" => {
                 if webdriver.is_some() {
                     return None;
@@ -317,6 +337,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
         downloads,
         settings,
         control,
+        control_stdio,
         webdriver,
         exit_after,
         scroll: scroll.unwrap_or(0.0),
@@ -342,6 +363,7 @@ fn main() -> ExitCode {
             downloads,
             settings,
             control,
+            control_stdio,
             webdriver,
             exit_after,
             scroll,
@@ -355,6 +377,7 @@ fn main() -> ExitCode {
             downloads,
             settings,
             control,
+            control_stdio,
             webdriver,
         ) {
             Ok(()) => ExitCode::SUCCESS,
@@ -442,6 +465,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: Some(8080),
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -463,6 +487,60 @@ mod tests {
     }
 
     #[test]
+    fn should_accept_the_control_stdio_flag() {
+        // Leg 174 (D182): the standard MCP stdio transport's flag rides
+        // the window mode (the surface is opt-in; stdout carries only
+        // the JSON-RPC protocol — the transport's diagnostics ride
+        // stderr).
+        assert_eq!(
+            parse(&["--control-stdio".to_string()]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: None,
+                scroll: 0.0,
+                history: false,
+                bookmarks: false,
+                downloads: false,
+                settings: false,
+                control: None,
+                control_stdio: true,
+                webdriver: None,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_a_duplicate_control_stdio_flag() {
+        // The duplicate-flag gate (the D65 posture).
+        assert_eq!(
+            parse(&["--control-stdio".to_string(), "--control-stdio".to_string(),]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_ride_the_control_stdio_flag_with_the_control_port_flag() {
+        // The flag coexists with `--control` — the two surfaces bind
+        // independently (the D176 coexistence posture extends).
+        match parse(&[
+            "--control".to_string(),
+            "8080".to_string(),
+            "--control-stdio".to_string(),
+        ]) {
+            Mode::Window {
+                control,
+                control_stdio,
+                ..
+            } => {
+                assert_eq!(control, Some(8080));
+                assert!(control_stdio);
+            }
+            other => panic!("the window mode rides, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn should_accept_the_webdriver_port_flag() {
         // Leg 168 (D49/D176): the WebDriver-endpoint flag rides the
         // window mode (the port parses whole; zero rides the ephemeral
@@ -480,6 +558,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: Some(8080),
             }
         );
@@ -513,6 +592,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -532,6 +612,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -551,6 +632,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -574,6 +656,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -597,6 +680,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -674,6 +758,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -699,6 +784,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -768,6 +854,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -841,6 +928,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -863,6 +951,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -923,6 +1012,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -995,6 +1085,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -1020,6 +1111,7 @@ mod tests {
                 downloads: false,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -1043,6 +1135,7 @@ mod tests {
                 downloads: true,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -1123,6 +1216,7 @@ mod tests {
                 downloads: true,
                 settings: false,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -1146,6 +1240,7 @@ mod tests {
                 downloads: false,
                 settings: true,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
@@ -1222,6 +1317,7 @@ mod tests {
                 downloads: false,
                 settings: true,
                 control: None,
+                control_stdio: false,
                 webdriver: None,
             }
         );
