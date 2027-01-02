@@ -86,6 +86,12 @@ pub struct MediaHostState {
     records: Vec<Option<DriveRecord>>,
     /// The last tick's realm-clock value (the clock delta's base).
     clock_ms: u64,
+    /// Whether the last tick observed a playing element (the D178
+    /// playback-cadence flag: the loop's wake re-arms + the repaint
+    /// ride it — the tick's fresh posture read at its end sets it; the
+    /// realm-restart reset clears it with the rest). Crate-visible: the
+    /// window's tick writes it, the wake read + the pins observe it.
+    pub(crate) playing: bool,
 }
 
 impl MediaHostState {

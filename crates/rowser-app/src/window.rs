@@ -244,6 +244,13 @@ struct WsSession {
 /// shape; the recorded refinement).
 const WS_PUMP_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The media playback-cadence repaint interval (leg 170 — the D178
+/// leg): a playing element re-arms the loop at this interval so the
+/// controls' bar advances between repaints (the fixed cadence — the
+/// frame-paced/vsync shape rides a recorded refinement; the D100/D175
+/// pump-interval sibling).
+const MEDIA_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+
 pub(crate) struct WindowApp {
     /// Instant at which the loop exits itself; `None` runs until the window
     /// closes.
@@ -711,6 +718,7 @@ impl WindowApp {
             // The clock base still rides every pass (a later pass may add
             // elements — the delta stays honest).
             self.media_host.clock_delta_seconds(elapsed_ms);
+            self.media_host.playing = false;
             return;
         }
         // The clock pass: the playing postures over the tick delta.
@@ -766,6 +774,27 @@ impl WindowApp {
                     eprintln!("rowser-app: the media tick could not drive {src:?} ({err})");
                 }
             }
+        }
+        // The playback cadence (the D178 leg): the fresh posture read
+        // drives the wake flag + the repaint — the load pass can start
+        // playback (the autoplay feed) and the clock pass can end it, so
+        // the flag rides the post-transition posture. The repaint rides
+        // the was-or-now playing shape: the transition frame (the ended
+        // posture's glyph swap) paints on the tick that observed it.
+        let was_playing = self.media_host.playing;
+        let now_playing = match self.script.as_mut() {
+            Some(script) => match script.media_load_intents() {
+                Ok(intents) => intents.iter().any(|intent| intent.state == "playing"),
+                Err(err) => {
+                    eprintln!("rowser-app: the media cadence could not read the postures ({err})");
+                    false
+                }
+            },
+            None => false,
+        };
+        self.media_host.playing = now_playing;
+        if was_playing || now_playing {
+            self.repaint();
         }
     }
 
@@ -1470,6 +1499,13 @@ impl WindowApp {
             .webdriver
             .is_some()
             .then(|| Instant::now() + webdriver::WEBDRIVER_POLL_INTERVAL);
+        // The playback cadence (leg 170, D178): a playing element
+        // re-arms the loop at the repaint interval — the controls' bar
+        // advances between repaints (the D100/D175 sibling shape).
+        let media_wake = self
+            .media_host
+            .playing
+            .then(|| Instant::now() + MEDIA_REPAINT_INTERVAL);
         [
             timer_wake,
             fetch_wake,
@@ -1477,6 +1513,7 @@ impl WindowApp {
             ws_wake,
             control_wake,
             webdriver_wake,
+            media_wake,
             self.deadline,
         ]
         .into_iter()
@@ -3246,6 +3283,78 @@ impl WindowApp {
             // document action).
             return;
         };
+        // The media controls (leg 170 — the D178 interaction slice): the
+        // controls' hit rides the media chrome over the page region — a
+        // click on the button zone toggles play/pause, a click on the
+        // progress track seeks (the realm's duration gates the seek — an
+        // unknown duration fail-closes, the streaming shape). The
+        // controls box consumes the click (the D177 paint posture — the
+        // chrome owns the box; the fallback content never becomes
+        // interactive): the focus blurs (the D158 click-away shape), the
+        // realm drives the posture (the events drain — the D115 host
+        // shape), and the repaint rides the live state. A media box
+        // without controls (or no media box) falls through to the normal
+        // path; the video area / the bar's gaps ride the inert zones
+        // (a recorded refinement).
+        let media_hit = self
+            .page
+            .as_ref()
+            .and_then(|page| crate::media_paint::media_box_at(&page.result().root, x, y))
+            .map(|hit| {
+                (
+                    hit.media.index,
+                    hit.media.tag == "video",
+                    hit.media.controls,
+                    hit.border_box,
+                )
+            });
+        if let Some((index, is_video, true, border_box)) = media_hit {
+            self.focus.click(None);
+            // The realm display state shapes the hit geometry (the time
+            // text's width) + the seek's duration; a realm failure
+            // reports and the click rides inert (the D26 posture).
+            let state = match self.script.as_mut() {
+                Some(script) => match script.media_display_states() {
+                    Ok(states) => states.into_iter().find(|state| state.id == index),
+                    Err(err) => {
+                        eprintln!(
+                            "rowser-app: the media controls click could not read the display states ({err})"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            if let Some(state) = state {
+                let text_w =
+                    crate::media_paint::time_text_width(state.current_time, state.duration);
+                match crate::media_paint::media_control_target_at(
+                    border_box, is_video, true, text_w, x, y,
+                ) {
+                    Some(crate::media_paint::MediaControlTarget::PlayButton) => {
+                        if let Some(script) = self.script.as_mut()
+                            && let Err(err) = script.media_toggle_play(index)
+                        {
+                            eprintln!("rowser-app: the media controls toggle failed ({err})");
+                        }
+                    }
+                    Some(crate::media_paint::MediaControlTarget::Track(fraction)) => {
+                        // The duration gates the seek: an unknown/
+                        // zero/non-positive duration fail-closes (the
+                        // D168 streaming posture — a recorded refinement).
+                        if let Some(duration) = state.duration.filter(|d| d.is_finite() && *d > 0.0)
+                            && let Some(script) = self.script.as_mut()
+                            && let Err(err) = script.media_seek(index, fraction * duration)
+                        {
+                            eprintln!("rowser-app: the media controls seek failed ({err})");
+                        }
+                    }
+                    None => {}
+                }
+            }
+            self.repaint();
+            return;
+        }
         // The hit phase reads the kept tree; the mutation phase (focus,
         // toggle) follows once the hit's borrow has served its last use.
         let target = {
@@ -17612,6 +17721,167 @@ mod tests {
             ScriptValue::Number(1.0),
             "the settled record's identical source rides the re-drive (the \
              D167 re-set reloads — the browser shape)"
+        );
+    }
+
+    // --- The media interaction pins (leg 170 — the D178 slice) ----------
+    //
+    // The controls' hit rides the media chrome over the page region: the
+    // button-zone click toggles play/pause, the track click seeks (the
+    // realm's duration gates), and the playback cadence re-arms the loop
+    // + repaints while an element plays. The geometry rides the D177
+    // design set (the 300x150 video box at the origin — the bar's bottom
+    // 28 px, the zone [4, 24) x [122, 150), the track [28, 204) x
+    // [133, 139) at the 11-character time text).
+
+    #[test]
+    fn should_toggle_playback_when_the_button_zone_is_clicked() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" controls src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        eval_app(
+            &mut app,
+            "window.__got = ''; var v = document.getElementById('v'); \
+             v.addEventListener('play', function () { window.__got += 'play'; });",
+        );
+        app.tick_scripts_at(0);
+        // The button zone: [4, 24) x [122, 150) — the click rides the
+        // D178 toggle seam (the realm drives the posture + the events
+        // drain); the repaint rides the live state (the pause glyph).
+        app.cursor = Some(PhysicalPosition::new(10.0, 130.0));
+        app.apply_click();
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("play".to_owned()),
+            "the button-zone click toggles playback (the D178 seam)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(false),
+            "the element plays after the toggle"
+        );
+        let white = Color::new(255, 255, 255, 255);
+        assert_eq!(
+            app.framebuffer.pixel(10, 130),
+            Some(white),
+            "the pause glyph rides the frame after the toggle (the repaint \
+             rides the live state)"
+        );
+    }
+
+    #[test]
+    fn should_seek_when_the_track_is_clicked() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" controls src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        eval_app(
+            &mut app,
+            "window.__got = ''; document.getElementById('v').addEventListener('seeked', \
+             function () { window.__got += 'seeked'; });",
+        );
+        app.tick_scripts_at(0);
+        // The track's midpoint (116, 135): the 176 px track's half
+        // fraction maps onto the 1.0s duration (the D178 seek seam).
+        app.cursor = Some(PhysicalPosition::new(116.0, 135.0));
+        app.apply_click();
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("seeked".to_owned()),
+            "the track click rides the D178 seek seam"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').currentTime"),
+            ScriptValue::Number(0.5),
+            "the fraction of the track maps onto the duration (0.5 of 1.0s)"
+        );
+    }
+
+    #[test]
+    fn should_leave_a_video_area_click_on_the_normal_path() {
+        // The D178 v0 posture: the video area carries no interaction
+        // target (a recorded refinement) — the click rides the normal
+        // page path (no posture change; the realm reads untouched).
+        let mut app = app_over(&format!(
+            "<video id=\"v\" controls src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        app.tick_scripts_at(0);
+        app.cursor = Some(PhysicalPosition::new(150.0, 60.0));
+        app.apply_click();
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(true),
+            "the video-area click rides no posture change"
+        );
+    }
+
+    #[test]
+    fn should_rearm_the_cadence_and_repaint_while_an_element_plays() {
+        // The D178 playback cadence: the autoplay feed arms the host
+        // flag + repaints the frame; the wake re-arms at the interval;
+        // the second tick advances the clock + repaints — the progress
+        // fill reaches the advanced position between repaints.
+        let mut app = app_over(&format!(
+            "<video controls autoplay src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        app.tick_scripts_at(0);
+        assert!(
+            app.media_host.playing,
+            "the autoplay feed's play posture arms the cadence flag"
+        );
+        assert!(
+            app.next_wake().is_some(),
+            "the cadence re-arms the loop (the playing element rides a wake)"
+        );
+        let track = Color::new(100, 100, 100, 255);
+        let white = Color::new(255, 255, 255, 255);
+        assert_eq!(
+            app.framebuffer.pixel(100, 135),
+            Some(track),
+            "the zero-position frame rides the bare track"
+        );
+        // The 500ms delta advances the one-second clock to the half —
+        // the fill's 88 px reach the midpoint pixel.
+        app.tick_scripts_at(500);
+        assert_eq!(
+            app.framebuffer.pixel(100, 135),
+            Some(white),
+            "the progress fill reaches the midpoint at the half-second (the \
+             cadence repaint rides the advanced position)"
+        );
+    }
+
+    #[test]
+    fn should_repaint_the_transition_frame_when_playback_ends() {
+        // The cadence's transition shape: the tick that ends the
+        // element (was-playing) still repaints — the frame rides the
+        // ended posture (the play glyph's empty row-0 taper vs the
+        // pause glyph's full bar).
+        let mut app = app_over(&format!(
+            "<video controls autoplay src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        let white = Color::new(255, 255, 255, 255);
+        let bar = Color::new(40, 40, 40, 255);
+        app.tick_scripts_at(0);
+        assert_eq!(
+            app.framebuffer.pixel(10, 130),
+            Some(white),
+            "the playing frame rides the pause glyph's bar"
+        );
+        app.tick_scripts_at(1000);
+        assert!(
+            !app.media_host.playing,
+            "the ended posture clears the cadence flag"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(10, 130),
+            Some(bar),
+            "the ended frame rides the play glyph (the row-0 taper empties \
+             — the transition repaint rides the ended posture)"
         );
     }
 

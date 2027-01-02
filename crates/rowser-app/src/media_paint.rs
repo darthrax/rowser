@@ -1,8 +1,11 @@
-//! The media controls paint layer (the D177 media rendering leg): the
-//! `<video>`/`<audio>` box chrome the display-list glue rides — the video
-//! area placeholder, the controls bar (the play/pause glyph + the
-//! progress track/fill + the time text), over the realm's display states
-//! (the D177 read seam).
+//! The media controls layer (the D177 media rendering leg + the D178
+//! interaction leg): the `<video>`/`<audio>` box chrome the display-list
+//! glue rides — the video area placeholder, the controls bar (the
+//! play/pause glyph + the progress track/fill + the time text), over the
+//! realm's display states (the D177 read seam) — and the hit geometry
+//! the windowed click path rides (the D178 interaction slice): the
+//! shared track/zone rects + the controls-target resolution + the
+//! innermost media-box walk.
 //!
 //! The geometry is the v0 design set (recorded in D177): the controls bar
 //! rides the band's 28 px height aesthetic; the play triangle is a
@@ -10,13 +13,16 @@
 //! display list carries fills, not paths); the time text rides the
 //! from-scratch band glyph font at scale 2 (the D158 surface — printable
 //! ASCII coverage; the band never rides the headless gate references, so
-//! the glyph surface stays free of the D28 hermetic policy).
+//! the glyph surface stays free of the D28 hermetic policy). The hit
+//! geometry rides the same constants (the single source — [`track_rect`]/
+//! [`button_zone_rect`/`time_text_width`] serve the paint and the hit;
+//! the zones are half-open — the D159 row-seam posture).
 //!
 //! The colors are the v0 design set: the video area rides the browser
 //! placeholder black; the bar rides the dark band's 40,40,40; the track
 //! rides a mid gray; the glyph/fill/text ride white.
 
-use rowser_layout::{LaidBox, RectF};
+use rowser_layout::{LaidBox, LaidChild, MediaBox, RectF};
 use rowser_render::{Color, DisplayList, PaintOp, Rect};
 use rowser_script::MediaDisplayState;
 
@@ -92,34 +98,174 @@ pub(crate) fn paint_media_box(
         push_pause_bars(list, zone_x, by);
     }
     let text = format_time_range(current_time, duration);
-    let text_w = text.chars().count() as i32 * band_font::advance(GLYPH_SCALE) as i32;
+    let text_w = time_text_width(current_time, duration);
     let text_x = bx + bw - BAR_PAD as i32 - text_w;
     let text_y = by + (BAR_HEIGHT as i32 - band_font::GLYPH_HEIGHT as i32 * GLYPH_SCALE as i32) / 2;
     push_band_text(list, text_x, text_y, &text, INK);
-    let track_x = zone_x + BUTTON_ZONE as i32 + CONTROL_GAP as i32;
-    let track_w = bx + bw - CONTROL_GAP as i32 - text_w - CONTROL_GAP as i32 - track_x;
-    if track_w > 0 {
-        let track_y = by + (BAR_HEIGHT as i32 - TRACK_HEIGHT as i32) / 2;
+    // The track geometry rides the shared [`track_rect`] — the hit
+    // resolution (the D178 leg) rides the same rect.
+    if let Some(track) = track_rect(border, is_video, text_w) {
         push_fill(
             list,
-            track_x,
-            track_y,
-            track_w,
-            TRACK_HEIGHT as i32,
+            track.x,
+            track.y,
+            track.width as i32,
+            track.height as i32,
             TRACK_COLOR,
         );
-        let progress = progress_width(track_w as f32, current_time, duration);
+        let progress = progress_width(track.width as f32, current_time, duration);
         if progress >= 1.0 {
             push_fill(
                 list,
-                track_x,
-                track_y,
+                track.x,
+                track.y,
                 progress.floor() as i32,
-                TRACK_HEIGHT as i32,
+                track.height as i32,
                 INK,
             );
         }
     }
+}
+
+/// The formatted time text's width in px — the shared format-width
+/// computation: the paint rides it for the text fill's placement and the
+/// hit geometry rides it for the track's right edge (the single source —
+/// the two cannot drift).
+pub(crate) fn time_text_width(current_time: f64, duration: Option<f64>) -> i32 {
+    format_time_range(current_time, duration).chars().count() as i32
+        * band_font::advance(GLYPH_SCALE) as i32
+}
+
+/// The progress track's rect (the shared geometry — the paint rides the
+/// fills and the hit rides the zone): between the button zone and the
+/// time text with the control gaps, at the bar's middle rows. `None`
+/// when the width floors at zero (a too-narrow box — the text + the gaps
+/// + the zone eat the bar).
+pub(crate) fn track_rect(border_box: RectF, is_video: bool, text_w: i32) -> Option<Rect> {
+    let bar = bar_rect(border_box, is_video);
+    let bx = bar.x.floor() as i32;
+    let by = bar.y.floor() as i32;
+    let bw = bar.width.floor() as i32;
+    let track_x = bx + BAR_PAD as i32 + BUTTON_ZONE as i32 + CONTROL_GAP as i32;
+    let track_w = bx + bw - CONTROL_GAP as i32 - text_w - CONTROL_GAP as i32 - track_x;
+    if track_w <= 0 {
+        return None;
+    }
+    let track_y = by + (BAR_HEIGHT as i32 - TRACK_HEIGHT as i32) / 2;
+    Some(Rect::new(
+        track_x,
+        track_y,
+        track_w as u32,
+        TRACK_HEIGHT as i32 as u32,
+    ))
+}
+
+/// The play/pause button zone's rect (the hit geometry — the paint rides
+/// the same zone for the glyph): the bar's left padding + the zone width,
+/// over the bar's full (clamped) height.
+fn button_zone_rect(border_box: RectF, is_video: bool) -> Rect {
+    let bar = bar_rect(border_box, is_video);
+    let bx = bar.x.floor() as i32;
+    let by = bar.y.floor() as i32;
+    Rect::new(
+        bx + BAR_PAD as i32,
+        by,
+        BUTTON_ZONE as i32 as u32,
+        bar.height.floor() as i32 as u32,
+    )
+}
+
+/// The controls-bar interaction target a point inside a media box
+/// resolves onto (the D178 hit slice): the button zone toggles
+/// play/pause, the track seeks. The video area and the bar's gaps carry
+/// no v0 target (a recorded refinement — the video-area click-to-toggle
+/// shape rides a later leg).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MediaControlTarget {
+    /// The play/pause button zone.
+    PlayButton,
+    /// The progress track — the point's fraction of the track width
+    /// (`[0.0, 1.0]`, the clamped seek position).
+    Track(f64),
+}
+
+/// Resolves the point onto a controls target (the D178 hit slice):
+/// `None` when the element carries no controls, the point misses the
+/// border box, or the point rides the video area / the bar's gaps /
+/// outside the track. The geometry rides the shared [`track_rect`]/
+/// [`button_zone_rect`] (the paint's text width shapes the track's right
+/// edge — the caller rides [`time_text_width`]). The zones are
+/// half-open (the D159 row-seam posture — the right/bottom edges
+/// exclude).
+pub(crate) fn media_control_target_at(
+    border_box: RectF,
+    is_video: bool,
+    controls: bool,
+    text_w: i32,
+    x: f32,
+    y: f32,
+) -> Option<MediaControlTarget> {
+    if !controls || !point_in_rect_f(border_box, x, y) {
+        return None;
+    }
+    if point_in_rect(button_zone_rect(border_box, is_video), x, y) {
+        return Some(MediaControlTarget::PlayButton);
+    }
+    let track = track_rect(border_box, is_video, text_w)?;
+    if point_in_rect(track, x, y) {
+        let fraction = ((x - track.x as f32) / track.width as f32).clamp(0.0, 1.0);
+        return Some(MediaControlTarget::Track(fraction as f64));
+    }
+    None
+}
+
+/// One media box hit (the D178 box walk's record): the media identity +
+/// the box's absolute border box.
+pub(crate) struct MediaBoxHit<'a> {
+    /// The media identity (the D60 parser-id key + the tag + the
+    /// controls flag).
+    pub media: &'a MediaBox,
+    /// The box's absolute border box.
+    pub border_box: RectF,
+}
+
+/// Finds the innermost media box whose border box contains the point
+/// (the D178 hit slice's box walk): the media boxes are block boxes (the
+/// inline groups carry no media identity — the D177 display defaults),
+/// so the walk rides the block children; descendants ride first (the
+/// innermost wins — a nested media box rides over its ancestor). `None`
+/// when no media box contains the point.
+pub(crate) fn media_box_at<'a>(root: &'a LaidBox, x: f32, y: f32) -> Option<MediaBoxHit<'a>> {
+    for child in &root.children {
+        if let LaidChild::Block(block) = child
+            && let Some(hit) = media_box_at(block, x, y)
+        {
+            return Some(hit);
+        }
+    }
+    let media = root.media.as_ref()?;
+    if point_in_rect_f(root.border_box, x, y) {
+        Some(MediaBoxHit {
+            media,
+            border_box: root.border_box,
+        })
+    } else {
+        None
+    }
+}
+
+/// Whether a point lies within a float rect (half-open — the D159
+/// row-seam posture: the right/bottom edges exclude).
+fn point_in_rect_f(rect: RectF, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+/// Whether a point lies within an integer rect (half-open — the D159
+/// row-seam posture; the f64 arithmetic never overflows the u32 sizes).
+fn point_in_rect(rect: Rect, x: f32, y: f32) -> bool {
+    let (x0, y0) = (rect.x as f64, rect.y as f64);
+    let (x, y) = (x as f64, y as f64);
+    x >= x0 && x < x0 + rect.width as f64 && y >= y0 && y < y0 + rect.height as f64
 }
 
 /// The controls bar's rect: the video box's bottom [`BAR_HEIGHT`] strip
@@ -232,6 +378,7 @@ fn push_fill(list: &mut DisplayList, x: i32, y: i32, width: i32, height: i32, co
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rowser_layout::BoxStyle;
 
     #[test]
     fn should_format_a_position_as_minutes_and_zero_padded_seconds() {
@@ -331,5 +478,176 @@ mod tests {
             0.0,
             "a zero duration never divides"
         );
+    }
+
+    #[test]
+    fn should_share_the_time_text_width_between_the_paint_and_the_hit() {
+        // "0:03 / 0:12" rides 11 characters; the scale-2 glyph advance
+        // shapes the shared width the paint's text fill and the hit's
+        // track right edge ride.
+        let advance = band_font::advance(GLYPH_SCALE) as i32;
+        assert_eq!(time_text_width(3.0, Some(12.0)), 11 * advance);
+        assert_eq!(
+            time_text_width(0.0, None),
+            12 * advance,
+            "the unknown duration's dash shape rides one character more"
+        );
+    }
+
+    #[test]
+    fn should_place_the_track_between_the_button_zone_and_the_time_text() {
+        // The 300x150 video box (the D177 design set): the track rides
+        // between the button zone + gap and the time text + gap, at the
+        // bar's middle rows.
+        let video = RectF {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 150.0,
+        };
+        // track_x = 4 + 20 + 4 = 28; track_w = 300 - 4 - 88 - 4 - 28 = 176;
+        // track_y = 122 + (28 - 6) / 2 = 133.
+        let track = track_rect(video, true, 88).expect("the 300 px box rides the track");
+        assert_eq!(
+            (track.x, track.y, track.width, track.height),
+            (28, 133, 176, 6)
+        );
+        assert!(
+            track_rect(video, true, 264).is_none(),
+            "a degenerate track width floors at zero (the text + the gaps \
+             + the zone eat the bar)"
+        );
+    }
+
+    #[test]
+    fn should_resolve_the_button_zone_and_the_track_zones() {
+        let video = RectF {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 150.0,
+        };
+        // The button zone: [4, 24) x [122, 150) — the half-open rows.
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 10.0, 130.0),
+            Some(MediaControlTarget::PlayButton)
+        );
+        // The track: [28, 204) x [133, 139) — the click's fraction.
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 116.0, 135.0),
+            Some(MediaControlTarget::Track(0.5)),
+            "the 176 px track's midpoint rides the half fraction"
+        );
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 28.0, 133.0),
+            Some(MediaControlTarget::Track(0.0)),
+            "the track's left edge rides the zero fraction"
+        );
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 150.0, 60.0),
+            None,
+            "the video area rides no v0 target (a recorded refinement)"
+        );
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 26.0, 135.0),
+            None,
+            "the zone-track gap rides no target"
+        );
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 204.0, 135.0),
+            None,
+            "the half-open right edge misses"
+        );
+        assert_eq!(
+            media_control_target_at(video, true, true, 88, 400.0, 135.0),
+            None,
+            "a point outside the box misses"
+        );
+        assert_eq!(
+            media_control_target_at(video, true, false, 88, 10.0, 130.0),
+            None,
+            "no controls rides no target"
+        );
+    }
+
+    #[test]
+    fn should_resolve_the_audio_bar_over_the_whole_box() {
+        // The audio box (300x28 with controls): the bar is the whole box
+        // — the zone/track geometry rides the same constants at the box's
+        // origin.
+        let audio = RectF {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 28.0,
+        };
+        // zone_x = 10 + 4 = 14: the zone [14, 34) x [20, 48).
+        assert_eq!(
+            media_control_target_at(audio, false, true, 88, 20.0, 30.0),
+            Some(MediaControlTarget::PlayButton)
+        );
+        // track_x = 14 + 20 + 4 = 38; track_w = 10 + 300 - 4 - 88 - 4 - 38 = 176;
+        // track_y = 20 + 11 = 31: the track [38, 214) x [31, 37).
+        assert_eq!(
+            media_control_target_at(audio, false, true, 88, 126.0, 33.0),
+            Some(MediaControlTarget::Track(0.5))
+        );
+    }
+
+    #[test]
+    fn should_find_the_innermost_media_box_at_the_point() {
+        // The nested shape: the parent video box (0,0,300,150) carries a
+        // child media box (50,50,100,50) — the innermost box wins.
+        let child = LaidBox {
+            style: BoxStyle::default(),
+            border_box: RectF {
+                x: 50.0,
+                y: 50.0,
+                width: 100.0,
+                height: 50.0,
+            },
+            children: vec![],
+            media: Some(MediaBox {
+                index: 7,
+                tag: "audio".to_owned(),
+                controls: true,
+            }),
+        };
+        let root = LaidBox {
+            style: BoxStyle::default(),
+            border_box: RectF {
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 150.0,
+            },
+            children: vec![LaidChild::Block(child)],
+            media: Some(MediaBox {
+                index: 3,
+                tag: "video".to_owned(),
+                controls: true,
+            }),
+        };
+        let hit = media_box_at(&root, 80.0, 60.0).expect("the inner box contains the point");
+        assert_eq!(hit.media.index, 7, "the innermost media box wins");
+        let hit = media_box_at(&root, 250.0, 100.0).expect("the parent contains the far point");
+        assert_eq!(hit.media.index, 3);
+        assert!(
+            media_box_at(&root, 400.0, 100.0).is_none(),
+            "a point outside the box misses"
+        );
+        // A non-media box rides no hit (the walk's None shape).
+        let plain = LaidBox {
+            style: BoxStyle::default(),
+            border_box: RectF {
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 150.0,
+            },
+            children: vec![],
+            media: None,
+        };
+        assert!(media_box_at(&plain, 100.0, 100.0).is_none());
     }
 }
