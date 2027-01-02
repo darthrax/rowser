@@ -147,6 +147,7 @@ use rowser_ui::settings::{SET_FORM_ACTION, SET_VALUE_FIELD, SettingEntry};
 use crate::chrome;
 use crate::content::{self, ContentError, Page};
 use crate::control;
+use crate::control_http;
 use crate::control_stdio;
 use crate::crash::contain_tab_work;
 use crate::default_page;
@@ -494,6 +495,15 @@ pub(crate) struct WindowApp {
     /// the flag coexists with `--control`/`--webdriver`). App-lifetime
     /// state — the transport outlives the realm swap.
     control_stdio: Option<control_stdio::StdioTransport>,
+    /// The Streamable HTTP MCP transport (leg 176 — the charter P1
+    /// control surface, D184): the localhost HTTP listener carrying the
+    /// MCP `/mcp` endpoint the tick pumps (the MCP spec's second
+    /// standard transport — the shared router rides). `None` is the
+    /// default posture (the surface is opt-in via `--control-http`;
+    /// the flag coexists with `--control`/`--control-stdio`/
+    /// `--webdriver`). App-lifetime state — the listener outlives the
+    /// realm swap.
+    control_http: Option<control_http::ControlHttpListener>,
     /// The WebDriver endpoint (leg 168 — the charter P1 control plane,
     /// D49/D176): the localhost HTTP listener the tick pumps (the
     /// WebDriver classic wire protocol over the from-scratch HTTP
@@ -713,6 +723,20 @@ impl WindowApp {
             if !transport.pump(self, &mut out) {
                 self.control_stdio = Some(transport);
             }
+        }
+    }
+
+    /// Pumps the Streamable HTTP MCP transport over the tick (leg 176
+    /// — the charter P1 control surface, D184): the listener reads the
+    /// pending connection's HTTP requests, dispatches the MCP messages
+    /// over the window state through the shared router, and queues the
+    /// serialized responses. Report-and-continue (the D26 posture — the
+    /// listener owns its failure bands); the take/restore shape rides
+    /// the control sibling.
+    fn tick_control_http(&mut self) {
+        if let Some(mut listener) = self.control_http.take() {
+            listener.pump(self);
+            self.control_http = Some(listener);
         }
     }
 
@@ -1520,9 +1544,12 @@ impl WindowApp {
         // pump interval — the v0 shape has no socket readiness
         // notification (the D100 WS_PUMP_INTERVAL sibling). The leg-174
         // stdio transport re-arms with it (the reader thread frames
-        // stdin independently; the window side pumps on the tick).
-        let control_wake = (self.control.is_some() || self.control_stdio.is_some())
-            .then(|| Instant::now() + control::CONTROL_POLL_INTERVAL);
+        // stdin independently; the window side pumps on the tick); the
+        // leg-176 Streamable HTTP transport re-arms with it too (the
+        // D184 sibling).
+        let control_wake =
+            (self.control.is_some() || self.control_stdio.is_some() || self.control_http.is_some())
+                .then(|| Instant::now() + control::CONTROL_POLL_INTERVAL);
         // Leg 168 (D49/D176): the WebDriver endpoint re-arms the loop at
         // the pump interval (the D175 control-surface sibling).
         let webdriver_wake = self
@@ -5417,6 +5444,9 @@ impl ApplicationHandler for WindowApp {
         // Leg 174 (D182): the stdio transport pumps its pending frames
         // (the standard MCP transport's window side).
         self.tick_control_stdio();
+        // Leg 176 (D184): the Streamable HTTP transport pumps its
+        // pending connection (the second standard MCP transport).
+        self.tick_control_http();
         // Leg 168 (D49/D176): the WebDriver endpoint pumps its pending
         // connection (the sibling shape).
         self.tick_webdriver();
@@ -6711,6 +6741,7 @@ pub(crate) fn run(
     settings: bool,
     control_port: Option<u16>,
     control_stdio: bool,
+    control_http_port: Option<u16>,
     webdriver_port: Option<u16>,
 ) -> Result<(), WindowError> {
     // The control surface binds before the event loop starts (the D36
@@ -6745,6 +6776,27 @@ pub(crate) fn run(
         Some(transport)
     } else {
         None
+    };
+    // The Streamable HTTP MCP transport binds before the event loop
+    // starts (the D36 discipline — a bad port never consumes a window):
+    // the localhost HTTP listener the tick pumps (leg 176 — the D184
+    // second standard MCP transport). `None` is the default posture
+    // (the surface is opt-in via `--control-http`). The bind failure
+    // rides `WindowError::Control` (the variant's meaning extends to
+    // "the control surface failed to start" — the D182 posture).
+    let control_http = match control_http_port {
+        Some(port) => {
+            let listener =
+                control_http::ControlHttpListener::bind(port).map_err(WindowError::Control)?;
+            // The lifecycle report rides stderr (the diagnostics band —
+            // the leg-174 stdout contract).
+            eprintln!(
+                "rowser-app: control-http surface listening on {}",
+                listener.local_addr()
+            );
+            Some(listener)
+        }
+        None => None,
     };
     // The WebDriver endpoint binds before the event loop starts (the
     // D36 discipline — a bad port never consumes a window): the
@@ -7114,6 +7166,7 @@ pub(crate) fn run(
         base_url,
         control,
         control_stdio,
+        control_http,
         webdriver,
         csp,
         csp_report_only,
@@ -7346,6 +7399,7 @@ pub(crate) fn run_wpt(
         base_url: Some(resolved.final_url),
         control: None,
         control_stdio: None,
+        control_http: None,
         webdriver: None,
         csp: resolved.csp,
         csp_report_only: resolved.csp_report_only,
@@ -7454,6 +7508,9 @@ mod tests {
         handle_mcp_message, parse_command,
     };
     use crate::control_json::Json;
+    // The control-HTTP transport pins (leg 176 — the charter P1 control
+    // plane, D184): the Streamable HTTP transport's round-trips.
+    use crate::control_http::ControlHttpListener;
     // The WebDriver endpoint pins (leg 168 — the charter P1 control
     // plane, D49/D176): the router vectors + the transport round-trips.
     use crate::webdriver::{WdRoute, WdSessionStore, WebDriverListener, classify, handle_request};
@@ -7474,6 +7531,7 @@ mod tests {
             false,
             None,
             false,
+            None,
             None,
         )
         .expect_err("a missing HTML file must fail the run");
@@ -7581,6 +7639,7 @@ mod tests {
             base_url,
             control: None,
             control_stdio: None,
+            control_http: None,
             webdriver: None,
             csp: None,
             csp_report_only: None,
@@ -12955,6 +13014,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .expect_err("an unreachable URL must fail the run");
         assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
@@ -14140,6 +14200,7 @@ mod tests {
             base_url: None,
             control: None,
             control_stdio: None,
+            control_http: None,
             webdriver: None,
             history_page: true,
             bookmarks_page: false,
@@ -14529,6 +14590,7 @@ mod tests {
             base_url: None,
             control: None,
             control_stdio: None,
+            control_http: None,
             webdriver: None,
             history_page: false,
             bookmarks_page: true,
@@ -15317,6 +15379,7 @@ mod tests {
             base_url: None,
             control: None,
             control_stdio: None,
+            control_http: None,
             webdriver: None,
             history_page: false,
             bookmarks_page: false,
@@ -16822,6 +16885,7 @@ mod tests {
             base_url: None,
             control: None,
             control_stdio: None,
+            control_http: None,
             webdriver: None,
             history_page: false,
             bookmarks_page: false,
@@ -19471,6 +19535,291 @@ mod tests {
             .set_nonblocking(true)
             .expect("the non-blocking set succeeds");
         webdriver_read_response(app, &mut stream)
+    }
+
+    // The control-HTTP transport pins (leg 176 — the charter P1 control
+    // plane, D184): the Streamable HTTP MCP transport's round-trips over
+    // the real localhost wire (the `webdriver_round_trip` sibling shape).
+
+    /// Builds one raw HTTP/1.1 request for the control-HTTP transport
+    /// pins (the pins ride the wire bytes, not the codec — the raw
+    /// request shape the client writes).
+    fn control_http_request(method: &str, target: &str, body: Option<&str>) -> String {
+        let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        match body {
+            Some(body) => {
+                raw.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                raw.push_str(body);
+            }
+            None => raw.push_str("\r\n"),
+        }
+        raw
+    }
+
+    /// The control-HTTP transport test client: pumps the loop until one
+    /// complete HTTP response lands over the open connection, then
+    /// parses the status line + the raw body bytes (the bounded
+    /// pump-and-read shape — the `webdriver_read_response` sibling; the
+    /// body rides raw because the 202 notification band carries none).
+    fn control_http_read_response(
+        app: &mut WindowApp,
+        stream: &mut StdTcpStream,
+    ) -> (u16, Vec<u8>) {
+        let mut buf = Vec::new();
+        for _ in 0..50 {
+            app.tick_control_http();
+            let mut chunk = [0u8; 512];
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => panic!("the control-http read failed: {err}"),
+            }
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                let len: usize = headers
+                    .lines()
+                    .find(|line| line.starts_with("content-length:"))
+                    .and_then(|line| line.split(':').nth(1))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break;
+                }
+            }
+        }
+        let end = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response carries headers");
+        let status_line = String::from_utf8_lossy(&buf[..end])
+            .lines()
+            .next()
+            .expect("the status line rides")
+            .to_owned();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("the status rides")
+            .parse()
+            .expect("the status is a number");
+        (status, buf[end + 4..].to_vec())
+    }
+
+    /// The control-HTTP transport round-trip: connects, writes one raw
+    /// HTTP request, and reads one response (the `webdriver_round_trip`
+    /// sibling shape).
+    fn control_http_round_trip(app: &mut WindowApp, request: &str) -> (u16, Vec<u8>) {
+        let addr = app
+            .control_http
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        stream
+            .write_all(request.as_bytes())
+            .expect("the write succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        control_http_read_response(app, &mut stream)
+    }
+
+    /// Attaches a freshly bound Streamable HTTP listener to the app
+    /// (the test injection shape — the production bind rides the run()
+    /// band).
+    fn app_with_control_http(app: &mut WindowApp) {
+        app.control_http =
+            Some(ControlHttpListener::bind(0).expect("the control-http bind succeeds"));
+    }
+
+    #[test]
+    fn should_round_trip_an_initialize_over_the_streamable_http_transport() {
+        // The MCP initialize round-trip: the response envelope rides
+        // 200 + the application/json body (the protocol version + the
+        // server identity — the D175 router's shape).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let request = control_http_request(
+            "POST",
+            "/mcp",
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+        );
+        let (status, body) = control_http_round_trip(&mut app, &request);
+        assert_eq!(status, 200);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        assert_eq!(json.get("jsonrpc"), Some(&Json::String("2.0".to_owned())));
+        assert_eq!(json.get("id"), Some(&Json::Number(1.0)));
+        let result = json.get("result").expect("the result rides");
+        assert_eq!(
+            result.get("protocolVersion"),
+            Some(&Json::String(MCP_PROTOCOL_VERSION.to_owned()))
+        );
+        let server_info = result.get("serverInfo").expect("the server info rides");
+        assert_eq!(
+            server_info.get("name"),
+            Some(&Json::String("rowser".to_owned()))
+        );
+    }
+
+    #[test]
+    fn should_answer_a_notification_with_202_and_no_body() {
+        // The MCP notification band: a request without an id rides
+        // 202 Accepted with no body (the Streamable HTTP shape — the
+        // router's `None` posture).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let request = control_http_request(
+            "POST",
+            "/mcp",
+            Some(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        );
+        let (status, body) = control_http_round_trip(&mut app, &request);
+        assert_eq!(status, 202);
+        assert!(body.is_empty(), "the notification band carries no body");
+    }
+
+    #[test]
+    fn should_keep_the_connection_alive_across_mcp_messages() {
+        // The keep-alive shape: two requests ride one connection and
+        // both responses ride in order (the HTTP codec's keep-alive
+        // loop — the D176 posture extends).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let addr = app
+            .control_http
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        let ping = control_http_request(
+            "POST",
+            "/mcp",
+            Some(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#),
+        );
+        stream
+            .write_all(ping.as_bytes())
+            .expect("the write succeeds");
+        let (status, body) = control_http_read_response(&mut app, &mut stream);
+        assert_eq!(status, 200);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        assert_eq!(json.get("id"), Some(&Json::Number(7.0)));
+        let list = control_http_request(
+            "POST",
+            "/mcp",
+            Some(r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#),
+        );
+        stream
+            .write_all(list.as_bytes())
+            .expect("the write succeeds");
+        let (status, body) = control_http_read_response(&mut app, &mut stream);
+        assert_eq!(status, 200);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        let result = json.get("result").expect("the result rides");
+        let tools = result
+            .get("tools")
+            .and_then(Json::as_array)
+            .expect("the tools array rides");
+        assert!(!tools.is_empty(), "the v0 tool vocabulary rides");
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_message_body_is_not_json() {
+        // The parse band: a body that is not valid JSON rides 400 + the
+        // JSON-RPC parse-error envelope (the id rides null — the
+        // protocol's band shape; the stdio transport's sibling).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let request = control_http_request("POST", "/mcp", Some("not json"));
+        let (status, body) = control_http_round_trip(&mut app, &request);
+        assert_eq!(status, 400);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        assert_eq!(json.get("id"), Some(&Json::Null));
+        let error = json.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_PARSE_ERROR as f64))
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_message_body_is_not_an_object() {
+        // The v0 shape rides no batch: a JSON array body rides 400 +
+        // the invalid-request envelope (the MCP spec: the POST body is
+        // one JSON-RPC message object).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let request = control_http_request("POST", "/mcp", Some("[1,2]"));
+        let (status, body) = control_http_round_trip(&mut app, &request);
+        assert_eq!(status, 400);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        assert_eq!(json.get("id"), Some(&Json::Null));
+        let error = json.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_INVALID_REQUEST as f64))
+        );
+    }
+
+    #[test]
+    fn should_report_method_not_allowed_when_get_rides_the_endpoint() {
+        // The stream band: the v0 server offers no SSE stream at
+        // `GET /mcp` (the spec makes the stream optional — the recorded
+        // refinement).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let request = control_http_request("GET", "/mcp", None);
+        let (status, body) = control_http_round_trip(&mut app, &request);
+        assert_eq!(status, 405);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        assert!(json.get("error").is_some(), "the error body rides");
+    }
+
+    #[test]
+    fn should_report_not_found_when_the_path_is_not_the_endpoint() {
+        // The path band: a path that is not `/mcp` rides 404 (the
+        // honest band — the unknown-command shape's sibling).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let request = control_http_request("GET", "/nope", None);
+        let (status, body) = control_http_round_trip(&mut app, &request);
+        assert_eq!(status, 404);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        assert!(json.get("error").is_some(), "the error body rides");
+    }
+
+    #[test]
+    fn should_answer_an_unknown_method_with_the_in_band_jsonrpc_error() {
+        // The protocol's in-band error: an unknown method on a valid
+        // message rides 200 + the JSON-RPC error envelope (the JSON-RPC
+        // shape — the error rides in-band, not as an HTTP band).
+        let mut app = app_over("<title>Mcp</title>mcp");
+        app_with_control_http(&mut app);
+        let request = control_http_request(
+            "POST",
+            "/mcp",
+            Some(r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#),
+        );
+        let (status, body) = control_http_round_trip(&mut app, &request);
+        assert_eq!(status, 200);
+        let json = Json::parse(std::str::from_utf8(&body).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        assert_eq!(json.get("id"), Some(&Json::Number(3.0)));
+        let error = json.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_METHOD_NOT_FOUND as f64))
+        );
     }
 
     #[test]

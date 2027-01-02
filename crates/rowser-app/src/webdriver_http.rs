@@ -304,6 +304,9 @@ impl HttpResponse {
 pub(crate) fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        // The MCP Streamable HTTP transport's notification band (leg
+        // 176 — D184): the 202 rides with no body.
+        202 => "Accepted",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",

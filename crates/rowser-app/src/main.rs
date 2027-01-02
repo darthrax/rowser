@@ -15,7 +15,9 @@
 //! leg 152, D160) — or the agent control surface binds on `--control
 //! <port>` (leg 167, D49 — the charter P1 MCP control plane) — or the
 //! WebDriver endpoint binds on `--webdriver <port>` (leg 168, D49/D176
-//! — the charter P1 WebDriver surface) — through the
+//! — the charter P1 WebDriver surface) — or the standard MCP transports
+//! bind (`--control-stdio`, leg 174, D182; `--control-http <port>`,
+//! leg 176, D184) — through the
 //! wgpu backend when a usable GPU exists and falls back to the empty window
 //! otherwise (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run
 //! for headless/CI use, a headless screenshot of the placeholder page
@@ -32,6 +34,7 @@ mod band_font;
 mod chrome;
 mod content;
 mod control;
+mod control_http;
 mod control_json;
 mod control_stdio;
 mod crash;
@@ -108,6 +111,14 @@ enum Mode {
         /// (the surface is opt-in); the flag coexists with
         /// `--control`/`--webdriver`.
         control_stdio: bool,
+        /// Bind the agent control surface as the MCP Streamable HTTP
+        /// transport (leg 176, D184 — the charter P1 MCP control
+        /// plane's second standard transport): the JSON-RPC 2.0 over
+        /// HTTP POST on the localhost `/mcp` endpoint, the tick-pumped
+        /// listener. `None` is the default posture (the surface is
+        /// opt-in); the flag coexists with `--control`/
+        /// `--control-stdio`/`--webdriver`.
+        control_http: Option<u16>,
         /// Bind the WebDriver endpoint on the localhost port (leg
         /// 168, D49/D176 — the charter P1 WebDriver surface): the
         /// WebDriver classic wire protocol over the from-scratch
@@ -217,6 +228,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
     let mut settings = false;
     let mut control: Option<u16> = None;
     let mut control_stdio = false;
+    let mut control_http: Option<u16> = None;
     let mut webdriver: Option<u16> = None;
     let mut exit_after: Option<Duration> = None;
     let mut scroll: Option<f32> = None;
@@ -307,6 +319,17 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 control_stdio = true;
                 index += 1;
             }
+            "--control-http" => {
+                if control_http.is_some() {
+                    return None;
+                }
+                let value = args.get(index + 1)?;
+                // Argument-level validation: the value must be a whole
+                // port number (the D65 model; port zero rides the
+                // kernel's ephemeral allocation — the D67 shape).
+                control_http = Some(value.parse().ok()?);
+                index += 2;
+            }
             "--webdriver" => {
                 if webdriver.is_some() {
                     return None;
@@ -338,6 +361,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
         settings,
         control,
         control_stdio,
+        control_http,
         webdriver,
         exit_after,
         scroll: scroll.unwrap_or(0.0),
@@ -364,6 +388,7 @@ fn main() -> ExitCode {
             settings,
             control,
             control_stdio,
+            control_http,
             webdriver,
             exit_after,
             scroll,
@@ -378,6 +403,7 @@ fn main() -> ExitCode {
             settings,
             control,
             control_stdio,
+            control_http,
             webdriver,
         ) {
             Ok(()) => ExitCode::SUCCESS,
@@ -466,6 +492,7 @@ mod tests {
                 settings: false,
                 control: Some(8080),
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -505,6 +532,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: true,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -541,6 +569,77 @@ mod tests {
     }
 
     #[test]
+    fn should_accept_the_control_http_flag() {
+        // Leg 176 (D184): the standard MCP Streamable HTTP transport's
+        // flag rides the window mode (the port parses whole; zero rides
+        // the kernel's ephemeral allocation — the D67 shape).
+        assert_eq!(
+            parse(&["--control-http".to_string(), "9090".to_string()]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: None,
+                scroll: 0.0,
+                history: false,
+                bookmarks: false,
+                downloads: false,
+                settings: false,
+                control: None,
+                control_stdio: false,
+                control_http: Some(9090),
+                webdriver: None,
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_a_duplicate_control_http_flag() {
+        // The duplicate-flag gate (the D65 posture — one surface per
+        // concern).
+        assert_eq!(
+            parse(&[
+                "--control-http".to_string(),
+                "9090".to_string(),
+                "--control-http".to_string(),
+                "8080".to_string(),
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
+    fn should_accept_the_control_http_flag_beside_the_other_surfaces() {
+        // The flag coexists with the control line transport + the stdio
+        // transport + the WebDriver endpoint (the surfaces bind
+        // independently — the D182 coexistence posture extends).
+        assert_eq!(
+            parse(&[
+                "--control".to_string(),
+                "8080".to_string(),
+                "--control-stdio".to_string(),
+                "--control-http".to_string(),
+                "9090".to_string(),
+                "--webdriver".to_string(),
+                "7070".to_string(),
+            ]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: None,
+                scroll: 0.0,
+                history: false,
+                bookmarks: false,
+                downloads: false,
+                settings: false,
+                control: Some(8080),
+                control_stdio: true,
+                control_http: Some(9090),
+                webdriver: Some(7070),
+            }
+        );
+    }
+
+    #[test]
     fn should_accept_the_webdriver_port_flag() {
         // Leg 168 (D49/D176): the WebDriver-endpoint flag rides the
         // window mode (the port parses whole; zero rides the ephemeral
@@ -559,6 +658,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: Some(8080),
             }
         );
@@ -593,6 +693,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -613,6 +714,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -633,6 +735,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -657,6 +760,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -681,6 +785,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -759,6 +864,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -785,6 +891,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -855,6 +962,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -929,6 +1037,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -952,6 +1061,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -1013,6 +1123,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -1086,6 +1197,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -1112,6 +1224,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -1136,6 +1249,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -1217,6 +1331,7 @@ mod tests {
                 settings: false,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -1241,6 +1356,7 @@ mod tests {
                 settings: true,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
@@ -1318,6 +1434,7 @@ mod tests {
                 settings: true,
                 control: None,
                 control_stdio: false,
+                control_http: None,
                 webdriver: None,
             }
         );
