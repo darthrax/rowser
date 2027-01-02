@@ -22,9 +22,10 @@
 //!
 //! v0 recorded refinements: no MCP standard transports (stdio /
 //! Streamable HTTP — the localhost line protocol rides until they do);
-//! no WebDriver HTTP endpoint; no protocol-version negotiation; the
-//! remaining charter nouns (input injection, DOM/screenshot capture,
-//! downloads, preferences) ride later legs.
+//! no protocol-version negotiation; the remaining charter nouns (input
+//! injection, DOM/screenshot capture, downloads, preferences) ride
+//! later legs. The WebDriver endpoint (the charter's second mandated
+//! surface) rides its own module (`crate::webdriver`, leg 168 — D176).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

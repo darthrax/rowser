@@ -156,6 +156,7 @@ use crate::sample::{SAMPLE_FONT, SAMPLE_HEIGHT, SAMPLE_WIDTH};
 use crate::scroll::{ScrollInput, ScrollState};
 use crate::submit;
 use crate::tabs::{self, Tab};
+use crate::webdriver;
 use crate::wpt::{WptRunOutcome, WptVerdict, classify_wpt_summary};
 
 /// Title of the window.
@@ -198,6 +199,11 @@ pub(crate) enum WindowError {
     /// starts, so it is fatal without consuming the window (the D36
     /// discipline).
     Control(std::io::Error),
+    /// Binding the WebDriver endpoint failed (leg 168 — the D49 control
+    /// plane's second surface): the localhost HTTP listener could not
+    /// bind. Resolved before the event loop starts, so it is fatal
+    /// without consuming the window (the D36 discipline).
+    WebDriver(std::io::Error),
 }
 
 impl fmt::Display for WindowError {
@@ -214,6 +220,7 @@ impl fmt::Display for WindowError {
             Self::Gpu(err) => write!(f, "windowed rendering failed: {err}"),
             Self::Storage(err) => write!(f, "failed to open the WPT run's storage: {err}"),
             Self::Control(err) => write!(f, "failed to bind the control surface: {err}"),
+            Self::WebDriver(err) => write!(f, "failed to bind the WebDriver endpoint: {err}"),
         }
     }
 }
@@ -469,6 +476,14 @@ pub(crate) struct WindowApp {
     /// commands drive the window state, not the realm — the D49 thin
     /// control plane's discipline).
     control: Option<control::ControlListener>,
+    /// The WebDriver endpoint (leg 168 — the charter P1 control plane,
+    /// D49/D176): the localhost HTTP listener the tick pumps (the
+    /// WebDriver classic wire protocol over the from-scratch HTTP
+    /// codec). `None` is the default posture (the surface is opt-in via
+    /// `--webdriver`; the flag coexists with `--control` — the two
+    /// surfaces bind independently). App-lifetime state — the listener
+    /// outlives the realm swap.
+    webdriver: Option<webdriver::WebDriverListener>,
     /// The omnibox's focus state (leg 150, D158 — features.md C2's input
     /// slice): `true` while the band's address-bar input carries the
     /// keyboard. The click on the band's omnibox rect focuses it (the
@@ -661,6 +676,20 @@ impl WindowApp {
         if let Some(mut listener) = self.control.take() {
             listener.pump(self);
             self.control = Some(listener);
+        }
+    }
+
+    /// Pumps the WebDriver endpoint over the tick (leg 168 — the
+    /// charter P1 control plane, D49/D176): the listener reads the
+    /// pending connection's HTTP requests, dispatches the WebDriver
+    /// commands over the window state through the shared control
+    /// vocabulary, and queues the serialized responses. Report-and-
+    /// continue (the D26 posture — the listener owns its failure
+    /// bands); the take/restore shape rides the control sibling.
+    fn tick_webdriver(&mut self) {
+        if let Some(mut listener) = self.webdriver.take() {
+            listener.pump(self);
+            self.webdriver = Some(listener);
         }
     }
 
@@ -1435,12 +1464,19 @@ impl WindowApp {
             .control
             .is_some()
             .then(|| Instant::now() + control::CONTROL_POLL_INTERVAL);
+        // Leg 168 (D49/D176): the WebDriver endpoint re-arms the loop at
+        // the pump interval (the D175 control-surface sibling).
+        let webdriver_wake = self
+            .webdriver
+            .is_some()
+            .then(|| Instant::now() + webdriver::WEBDRIVER_POLL_INTERVAL);
         [
             timer_wake,
             fetch_wake,
             nav_wake,
             ws_wake,
             control_wake,
+            webdriver_wake,
             self.deadline,
         ]
         .into_iter()
@@ -5166,6 +5202,9 @@ impl ApplicationHandler for WindowApp {
         self.tick_scripts();
         // Leg 167 (D49): the control surface pumps its pending session.
         self.tick_control();
+        // Leg 168 (D49/D176): the WebDriver endpoint pumps its pending
+        // connection (the sibling shape).
+        self.tick_webdriver();
         // The run's exit deadline bounds the lifecycle (bounded runs):
         // past it, the loop exits.
         if self
@@ -6456,6 +6495,7 @@ pub(crate) fn run(
     downloads: bool,
     settings: bool,
     control_port: Option<u16>,
+    webdriver_port: Option<u16>,
 ) -> Result<(), WindowError> {
     // The control surface binds before the event loop starts (the D36
     // discipline — a bad port never consumes a window): the localhost
@@ -6467,6 +6507,23 @@ pub(crate) fn run(
             let listener = control::ControlListener::bind(port).map_err(WindowError::Control)?;
             println!(
                 "rowser-app: control surface listening on {}",
+                listener.local_addr()
+            );
+            Some(listener)
+        }
+        None => None,
+    };
+    // The WebDriver endpoint binds before the event loop starts (the
+    // D36 discipline — a bad port never consumes a window): the
+    // localhost HTTP listener the tick pumps (leg 168 — the D49 thin
+    // control plane's second surface). `None` is the default posture
+    // (the surface is opt-in via `--webdriver`).
+    let webdriver = match webdriver_port {
+        Some(port) => {
+            let listener =
+                webdriver::WebDriverListener::bind(port).map_err(WindowError::WebDriver)?;
+            println!(
+                "rowser-app: WebDriver endpoint listening on {}",
                 listener.local_addr()
             );
             Some(listener)
@@ -6820,6 +6877,7 @@ pub(crate) fn run(
         navigation,
         base_url,
         control,
+        webdriver,
         csp,
         csp_report_only,
         storage,
@@ -7047,6 +7105,7 @@ pub(crate) fn run_wpt(
         navigation: Some(navigation),
         base_url: Some(resolved.final_url),
         control: None,
+        webdriver: None,
         csp: resolved.csp,
         csp_report_only: resolved.csp_report_only,
         storage,
@@ -7153,6 +7212,10 @@ mod tests {
         handle_mcp_message,
     };
     use crate::control_json::Json;
+    // The WebDriver endpoint pins (leg 168 — the charter P1 control
+    // plane, D49/D176): the router vectors + the transport round-trips.
+    use crate::webdriver::{WdSessionStore, WebDriverListener, handle_request};
+    use crate::webdriver_http::{HttpParse, HttpRequest, parse_request as parse_http_request};
 
     #[test]
     fn should_fail_fast_when_the_html_file_cannot_be_read() {
@@ -7167,6 +7230,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
         )
         .expect_err("a missing HTML file must fail the run");
@@ -7273,6 +7337,7 @@ mod tests {
             navigation,
             base_url,
             control: None,
+            webdriver: None,
             csp: None,
             csp_report_only: None,
             storage,
@@ -12604,6 +12669,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         )
         .expect_err("an unreachable URL must fail the run");
         assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
@@ -13788,6 +13854,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            webdriver: None,
             history_page: true,
             bookmarks_page: false,
             downloads_page: false,
@@ -14175,6 +14242,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            webdriver: None,
             history_page: false,
             bookmarks_page: true,
             downloads_page: false,
@@ -14961,6 +15029,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            webdriver: None,
             history_page: false,
             bookmarks_page: false,
             downloads_page: true,
@@ -16464,6 +16533,7 @@ mod tests {
             navigation,
             base_url: None,
             control: None,
+            webdriver: None,
             history_page: false,
             bookmarks_page: false,
             downloads_page: false,
@@ -18009,5 +18079,583 @@ mod tests {
         );
         assert_eq!(response.get("id"), Some(&Json::Number(2.0)));
         assert!(response.get("result").is_some());
+    }
+
+    // ----------------------------------------------------------------
+    // The WebDriver endpoint pins (leg 168 — the charter P1 control
+    // plane, D49/D176): the router vectors over the window state + the
+    // transport round-trips. The pure pins (the session store, the
+    // envelopes, the route classifier, the HTTP codec) ride
+    // `webdriver.rs`'s + `webdriver_http.rs`'s own test modules.
+    // ----------------------------------------------------------------
+
+    /// Builds one HTTP request fixture over the real codec (the router
+    /// pins ride the parsed shape — never a hand-built struct).
+    fn webdriver_request(method: &str, target: &str, body: Option<&str>) -> HttpRequest {
+        let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        match body {
+            Some(body) => {
+                raw.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                raw.push_str(body);
+            }
+            None => raw.push_str("\r\n"),
+        }
+        match parse_http_request(raw.as_bytes()) {
+            HttpParse::Complete { request, .. } => request,
+            other => panic!("the fixture must parse, got {other:?}"),
+        }
+    }
+
+    /// The WebDriver-transport test client: pumps the loop until one
+    /// complete HTTP response lands over the open connection, then
+    /// parses the status line + the JSON body (the bounded pump-and-read
+    /// shape — the D100 sibling, the control round-trip's HTTP shape).
+    fn webdriver_read_response(app: &mut WindowApp, stream: &mut StdTcpStream) -> (u16, Json) {
+        let mut buf = Vec::new();
+        for _ in 0..50 {
+            app.tick_webdriver();
+            let mut chunk = [0u8; 512];
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => panic!("the webdriver read failed: {err}"),
+            }
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                let len: usize = headers
+                    .lines()
+                    .find(|line| line.starts_with("content-length:"))
+                    .and_then(|line| line.split(':').nth(1))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break;
+                }
+            }
+        }
+        let end = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response carries headers");
+        let status_line = String::from_utf8_lossy(&buf[..end])
+            .lines()
+            .next()
+            .expect("the status line rides")
+            .to_owned();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("the status rides")
+            .parse()
+            .expect("the status is a number");
+        let body = Json::parse(std::str::from_utf8(&buf[end + 4..]).expect("the body is UTF-8"))
+            .expect("the body is JSON");
+        (status, body)
+    }
+
+    fn webdriver_round_trip(app: &mut WindowApp, request: &str) -> (u16, Json) {
+        let addr = app
+            .webdriver
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        stream
+            .write_all(request.as_bytes())
+            .expect("the write succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        webdriver_read_response(app, &mut stream)
+    }
+
+    #[test]
+    fn should_answer_status_when_the_webdriver_router_meets_status() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        let request = webdriver_request("GET", "/status", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(value.get("ready"), Some(&Json::Bool(true)));
+        assert_eq!(
+            value.get("message"),
+            Some(&Json::String("rowser webdriver v0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn should_create_a_session_when_post_session_rides() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        let request = webdriver_request(
+            "POST",
+            "/session",
+            Some(r#"{"capabilities":{"browserName":"x"}}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value.get("sessionId"),
+            Some(&Json::String("session-1".to_owned()))
+        );
+        let capabilities = value.get("capabilities").expect("the capabilities ride");
+        assert_eq!(
+            capabilities.get("browserName"),
+            Some(&Json::String("x".to_owned()))
+        );
+        let session = store.get("session-1").expect("the session rides");
+        assert_eq!(session.current_handle, app.active_tab);
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_session_is_unknown() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        let request = webdriver_request("DELETE", "/session/nope", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 404);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value.get("error"),
+            Some(&Json::String("no such session".to_owned()))
+        );
+    }
+
+    #[test]
+    fn should_delete_the_session_when_delete_session_rides() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        let request = webdriver_request("POST", "/session", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        let request = webdriver_request("DELETE", "/session/session-1", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.body,
+            Json::Object(vec![("value".to_owned(), Json::Null)])
+        );
+        assert_eq!(store.len(), 0);
+        let request = webdriver_request("DELETE", "/session/session-1", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 404);
+    }
+
+    #[test]
+    fn should_read_url_and_title_for_the_session_handle() {
+        let (mock, _captured) =
+            NavMock::new(&[("https://wd.example/page", "<title>Wd</title>page")]);
+        let mut app = app_navigating("<title>Start</title>start", mock, None);
+        app.base_url = Some(Url::parse("https://wd.example/page").expect("parses"));
+        let mut store = WdSessionStore::new();
+        store.create(app.active_tab);
+        let request = webdriver_request("GET", "/session/session-1/url", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.body,
+            Json::Object(vec![(
+                "value".to_owned(),
+                Json::String("https://wd.example/page".to_owned())
+            )])
+        );
+        let request = webdriver_request("GET", "/session/session-1/title", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert!(outcome.body.get("value").is_some());
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_session_handle_dangles() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        store.create(9);
+        let request = webdriver_request("GET", "/session/session-1/url", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 404);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value.get("error"),
+            Some(&Json::String("no such window".to_owned()))
+        );
+    }
+
+    #[test]
+    fn should_navigate_when_post_url_rides() {
+        let (mock, captured) =
+            NavMock::new(&[("https://wd.example/page", "<title>Wd</title>page")]);
+        let mut app = app_navigating("<title>Start</title>start", mock, None);
+        let mut store = WdSessionStore::new();
+        store.create(app.active_tab);
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/url",
+            Some(r#"{"url":"https://wd.example/page"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.body,
+            Json::Object(vec![("value".to_owned(), Json::Null)])
+        );
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string),
+            Some("https://wd.example/page".to_owned())
+        );
+        let saw_fetch = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .iter()
+            .any(|(url, ..)| url == "https://wd.example/page");
+        assert!(saw_fetch, "the mock must see the navigation fetch");
+    }
+
+    #[test]
+    fn should_switch_to_the_session_handle_before_navigating() {
+        let mut app = app_over("<title>Start</title>start");
+        dispatch_command(&mut app, ControlCommand::NewTab).expect("the new tab dispatch succeeds");
+        assert_eq!(app.active_tab, 1);
+        let mut store = WdSessionStore::new();
+        store.create(0);
+        app.navigation = None;
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/url",
+            Some(r#"{"url":"https://wd.example/"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        // The window has no navigation surface — the gate fails closed;
+        // but the implicit switch to the session's handle rides first.
+        assert_eq!(outcome.status, 500);
+        assert_eq!(app.active_tab, 0);
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_url_argument_is_invalid() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        store.create(app.active_tab);
+        for body in [
+            None,
+            Some("{}"),
+            Some(r#"{"url":""}"#),
+            Some(r#"{"url":"not a url"}"#),
+        ] {
+            let request = webdriver_request("POST", "/session/session-1/url", body);
+            let outcome = handle_request(&mut app, &mut store, &request);
+            assert_eq!(outcome.status, 400, "the body {body:?} must fail closed");
+            let value = outcome.body.get("value").expect("the value rides");
+            assert_eq!(
+                value.get("error"),
+                Some(&Json::String("invalid argument".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn should_execute_script_when_execute_sync_rides() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        store.create(app.active_tab);
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/execute/sync",
+            Some(r#"{"script":"1+1"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.body,
+            Json::Object(vec![("value".to_owned(), Json::Number(2.0))])
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_the_execute_sync_gates() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        store.create(app.active_tab);
+        // A script error rides the javascript error shape.
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/execute/sync",
+            Some(r#"{"script":"throw 1"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 500);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value.get("error"),
+            Some(&Json::String("javascript error".to_owned()))
+        );
+        // Non-empty arguments fail closed (the v0 no-binding posture).
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/execute/sync",
+            Some(r#"{"script":"1","args":[1]}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 400);
+        // An absent script fails closed.
+        let request = webdriver_request("POST", "/session/session-1/execute/sync", Some("{}"));
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 400);
+        // A malformed body fails closed.
+        let request =
+            webdriver_request("POST", "/session/session-1/execute/sync", Some("not json"));
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 400);
+    }
+
+    #[test]
+    fn should_list_window_handles_and_read_the_current_window() {
+        let mut app = app_over("<title>Wd</title>wd");
+        dispatch_command(&mut app, ControlCommand::NewTab).expect("the new tab dispatch succeeds");
+        let mut store = WdSessionStore::new();
+        store.create(0);
+        let request = webdriver_request("GET", "/session/session-1/window/handles", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.body,
+            Json::Object(vec![(
+                "value".to_owned(),
+                Json::Array(vec![
+                    Json::String("0".to_owned()),
+                    Json::String("1".to_owned()),
+                ])
+            )])
+        );
+        let request = webdriver_request("GET", "/session/session-1/window", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(
+            outcome.body,
+            Json::Object(vec![("value".to_owned(), Json::String("0".to_owned()))])
+        );
+    }
+
+    #[test]
+    fn should_switch_window_when_post_window_rides() {
+        let mut app = app_over("<title>Wd</title>wd");
+        dispatch_command(&mut app, ControlCommand::NewTab).expect("the new tab dispatch succeeds");
+        let mut store = WdSessionStore::new();
+        store.create(0);
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/window",
+            Some(r#"{"handle":"1"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(
+            store
+                .get("session-1")
+                .expect("the session rides")
+                .current_handle,
+            1
+        );
+        // An out-of-range handle fails closed; a non-numeric one too.
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/window",
+            Some(r#"{"handle":"9"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 404);
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/window",
+            Some(r#"{"handle":"x"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 400);
+    }
+
+    #[test]
+    fn should_open_a_window_when_window_new_rides() {
+        let mut app = app_over("<title>Wd</title>wd");
+        let mut store = WdSessionStore::new();
+        store.create(0);
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/window/new",
+            Some(r#"{"type":"tab"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.body,
+            Json::Object(vec![("value".to_owned(), Json::String("1".to_owned()))])
+        );
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(
+            store
+                .get("session-1")
+                .expect("the session rides")
+                .current_handle,
+            1
+        );
+        // The "window" type rides the same tab shape (the v0 posture).
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/window/new",
+            Some(r#"{"type":"window"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        // An unknown type fails closed.
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/window/new",
+            Some(r#"{"type":"frame"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 400);
+    }
+
+    #[test]
+    fn should_close_a_window_when_delete_window_rides() {
+        let mut app = app_over("<title>Wd</title>wd");
+        dispatch_command(&mut app, ControlCommand::NewTab).expect("the new tab dispatch succeeds");
+        let mut store = WdSessionStore::new();
+        store.create(1);
+        let request = webdriver_request("DELETE", "/session/session-1/window", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(app.tabs.len(), 1);
+        // The session follows the window's new active tab.
+        assert_eq!(
+            store
+                .get("session-1")
+                .expect("the session rides")
+                .current_handle,
+            app.active_tab
+        );
+        // An out-of-range handle fails closed.
+        store
+            .get_mut("session-1")
+            .expect("the session rides")
+            .current_handle = 9;
+        let request = webdriver_request("DELETE", "/session/session-1/window", None);
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 404);
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_navigate_surface_is_absent() {
+        let mut app = app_over("<title>Wd</title>wd");
+        app.navigation = None;
+        let mut store = WdSessionStore::new();
+        store.create(app.active_tab);
+        let request = webdriver_request(
+            "POST",
+            "/session/session-1/url",
+            Some(r#"{"url":"https://wd.example/"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut store, &request);
+        assert_eq!(outcome.status, 500);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value.get("error"),
+            Some(&Json::String("unknown error".to_owned()))
+        );
+    }
+
+    #[test]
+    fn should_answer_and_keep_when_the_webdriver_client_round_trips() {
+        let mut app = app_over("<title>Wd</title>wd");
+        app.webdriver = Some(WebDriverListener::bind(0).expect("the bind succeeds"));
+        let (status, body) = webdriver_round_trip(
+            &mut app,
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        let value = body.get("value").expect("the value rides");
+        assert_eq!(value.get("ready"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn should_keep_the_connection_when_the_client_reuses_it() {
+        let mut app = app_over("<title>Wd</title>wd");
+        app.webdriver = Some(WebDriverListener::bind(0).expect("the bind succeeds"));
+        let addr = app
+            .webdriver
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        // The first request over the connection.
+        stream
+            .write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("the first write succeeds");
+        let (status, body) = webdriver_read_response(&mut app, &mut stream);
+        assert_eq!(status, 200);
+        assert!(body.get("value").is_some());
+        // The second request rides the same connection (keep-alive).
+        stream
+            .write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("the second write succeeds");
+        let (status, body) = webdriver_read_response(&mut app, &mut stream);
+        assert_eq!(status, 200);
+        assert!(body.get("value").is_some());
+    }
+
+    #[test]
+    fn should_buffer_a_partial_request_when_it_arrives_in_two_writes() {
+        let mut app = app_over("<title>Wd</title>wd");
+        app.webdriver = Some(WebDriverListener::bind(0).expect("the bind succeeds"));
+        let addr = app
+            .webdriver
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        stream
+            .write_all(b"GET /stat")
+            .expect("the first write succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        app.tick_webdriver();
+        stream
+            .write_all(b"us HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("the second write succeeds");
+        let (status, body) = webdriver_read_response(&mut app, &mut stream);
+        assert_eq!(status, 200);
+        assert!(body.get("value").is_some());
+    }
+
+    #[test]
+    fn should_close_the_session_when_the_client_drops() {
+        let mut app = app_over("<title>Wd</title>wd");
+        app.webdriver = Some(WebDriverListener::bind(0).expect("the bind succeeds"));
+        let addr = app
+            .webdriver
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        // The clean drop — the server's next read rides `Ok(0)`.
+        app.tick_webdriver();
+        drop(stream);
+        app.tick_webdriver();
+        // The second client rides a fresh connection.
+        let (status, body) = webdriver_round_trip(
+            &mut app,
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert!(body.get("value").is_some());
     }
 }
