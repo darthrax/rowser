@@ -5,17 +5,21 @@
 //! The shape follows the D172 realm-surface precedent (the module's own
 //! `media.rs` sibling) and the D56/D57/D58 hidden-state discipline: a
 //! track element carries a hidden track-state object (primitive fields —
-//! the `src`/`kind`/`srclang`/`label` strings + the `default` flag); the
-//! surface (the `src`/`kind`/`srclang`/`label`/`default` accessors) rides
+//! the `src`/`kind`/`srclang`/`label` strings + the `default` flag +
+//! the D190 ready-state/mode/TextTrack fields); the surface (the
+//! `src`/`kind`/`srclang`/`label`/`default`/`track` accessors) rides
 //! `<track>` only; the state-relevant attributes seed the element state
 //! at hydration (the page-load shape — the `default` attribute rides
 //! presence per the HTML boolean convention, the D172 recorded shape).
 //!
 //! The v0 surface is getter-only: attribute writes after hydration are
 //! inert (the D172 attribute re-seeding refinement extends — recorded).
-//! The `track` property (the `TextTrack` object), `readyState`, and the
-//! event vocabulary ride the captions' fetch/display legs (the D186
-//! recorded map — recorded).
+//! Leg 182 (D190) landed the `track` property: a stable `TextTrack`
+//! object whose `readyState`/`mode`/`label`/`kind`/`srclang` accessors
+//! read the hidden track state, plus the `note_ready_state` host-feed
+//! seam the captions fetch pass drives (LOADED after a successful parse,
+//! ERROR after a load/parse failure). The cue list, mode selection,
+//! and the event vocabulary ride later legs (the D186 recorded map).
 //!
 //! The discovery seam ([`track_intents`] / [`JsEngine::media_track_intents`])
 //! mirrors the D173 load-intent read side: every `<track>` in tree order
@@ -48,6 +52,13 @@ const FIELD_KIND: &str = "kind";
 const FIELD_SRCLANG: &str = "srclang";
 const FIELD_LABEL: &str = "label";
 const FIELD_DEFAULT: &str = "default";
+const FIELD_READY_STATE: &str = "ready_state";
+const FIELD_MODE: &str = "mode";
+const FIELD_TEXT_TRACK: &str = "text_track";
+
+/// The TextTrack ready-state vocabulary (the HTML spec's numeric tokens).
+const READY_STATE_NOT_LOADED: u8 = 0;
+const READY_STATE_ERROR: u8 = 3;
 
 /// The host-visible discovery record for one realm `<track>` element (the
 /// D187 discovery seam — the captions host-fetch leg's read side): plain
@@ -101,7 +112,70 @@ pub(crate) fn init_track_state(element: &JsObject, context: &mut Context) -> JsR
             Attribute::all(),
         )
         .property(JsString::from(FIELD_DEFAULT), false, Attribute::all())
+        .property(
+            JsString::from(FIELD_READY_STATE),
+            READY_STATE_NOT_LOADED,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_MODE),
+            JsString::from("disabled"),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_TEXT_TRACK),
+            JsValue::null(),
+            Attribute::all(),
+        )
         .build();
+
+    // The stable TextTrack object (the D190 realm-surface seat): its
+    // accessors read the track state through a hidden back-reference,
+    // so `track.track === track.track` holds and the host feed can move
+    // the ready state under the same object.
+    let ready_state_get = native_function(context, "readyState", text_track_ready_state_get_shim);
+    let mode_get = native_function(context, "mode", text_track_mode_get_shim);
+    let label_get = native_function(context, "label", text_track_label_get_shim);
+    let kind_get = native_function(context, "kind", text_track_kind_get_shim);
+    let srclang_get = native_function(context, "srclang", text_track_srclang_get_shim);
+    let text_track = ObjectInitializer::new(context)
+        .accessor(
+            JsString::from("readyState"),
+            Some(ready_state_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("mode"),
+            Some(mode_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("label"),
+            Some(label_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("kind"),
+            Some(kind_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("srclang"),
+            Some(srclang_get),
+            None,
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(TRACK_PROPERTY),
+            JsValue::from(state.clone()),
+            Attribute::all(),
+        )
+        .build();
+    state_set(&state, FIELD_TEXT_TRACK, JsValue::from(text_track), context)?;
     element
         .set(JsString::from(TRACK_PROPERTY), state, true, context)
         .map(|_| ())
@@ -116,6 +190,7 @@ pub(crate) struct TrackSurface {
     srclang_get: JsFunction,
     label_get: JsFunction,
     default_get: JsFunction,
+    track_get: JsFunction,
 }
 
 /// Builds the track surface's function handles (the `build_element`
@@ -128,6 +203,7 @@ pub(crate) fn build_track_surface(context: &mut Context) -> JsResult<TrackSurfac
         srclang_get: native_function(context, "srclang", srclang_get_shim),
         label_get: native_function(context, "label", label_get_shim),
         default_get: native_function(context, "default", default_get_shim),
+        track_get: native_function(context, "track", track_get_shim),
     })
 }
 
@@ -164,6 +240,12 @@ pub(crate) fn attach_track_surface(initializer: &mut ObjectInitializer<'_>, surf
         .accessor(
             JsString::from("default"),
             Some(surface.default_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("track"),
+            Some(surface.track_get),
             None,
             Attribute::all(),
         );
@@ -302,6 +384,163 @@ fn label_get_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> J
 fn default_get_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let (_, state) = require_track(this, "the track `default` accessor", context)?;
     Ok(JsValue::from(get_bool(&state, FIELD_DEFAULT, context)?))
+}
+
+/// `track` getter — the stable TextTrack object (the D190 realm-surface
+/// seat). Fail-closed on a malformed hidden field (the D56 class).
+fn track_get_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (_, state) = require_track(this, "the track `track` accessor", context)?;
+    let value = state_get(&state, FIELD_TEXT_TRACK, context)?;
+    let text_track = value
+        .as_object()
+        .ok_or_else(|| type_error("the track element's TextTrack object is malformed"))?;
+    Ok(JsValue::from(text_track))
+}
+
+/// Resolves a TextTrack receiver's hidden track state through its
+/// back-reference (fail-closed on a foreign or detached receiver — the
+/// D56/D76 class).
+fn require_text_track(this: &JsValue, who: &str, context: &mut Context) -> JsResult<JsObject> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} called without a TextTrack")))?;
+    let value = object.get(JsString::from(TRACK_PROPERTY), context)?;
+    value
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} requires a TextTrack")))
+}
+
+/// The TextTrack `readyState` getter (the numeric HTML token).
+fn text_track_ready_state_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_text_track(this, "the TextTrack `readyState` accessor", context)?;
+    let value = state_get(&state, FIELD_READY_STATE, context)?;
+    if !value.is_number() {
+        return Err(type_error("the track state's ready state is malformed"));
+    }
+    Ok(value)
+}
+
+/// The TextTrack `mode` getter (the v0 read-only surface).
+fn text_track_mode_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_text_track(this, "the TextTrack `mode` accessor", context)?;
+    let value = state_get(&state, FIELD_MODE, context)?;
+    match value.as_string() {
+        Some(text) => Ok(JsValue::from(JsString::from(text.to_std_string_lossy()))),
+        None => Err(type_error("the track state's mode is malformed")),
+    }
+}
+
+/// The TextTrack `label` getter (the track element's label reflects).
+fn text_track_label_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_text_track(this, "the TextTrack `label` accessor", context)?;
+    Ok(JsValue::from(JsString::from(
+        get_optional_string(&state, FIELD_LABEL, context)?.unwrap_or_default(),
+    )))
+}
+
+/// The TextTrack `kind` getter (the track element's kind reflects).
+fn text_track_kind_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_text_track(this, "the TextTrack `kind` accessor", context)?;
+    Ok(JsValue::from(JsString::from(
+        get_optional_string(&state, FIELD_KIND, context)?.unwrap_or_default(),
+    )))
+}
+
+/// The TextTrack `srclang` getter (the track element's srclang reflects).
+fn text_track_srclang_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_text_track(this, "the TextTrack `srclang` accessor", context)?;
+    Ok(JsValue::from(JsString::from(
+        get_optional_string(&state, FIELD_SRCLANG, context)?.unwrap_or_default(),
+    )))
+}
+
+/// The host-feed seam: writes the track's ready state (the captions
+/// fetch pass rides it — loaded after a successful parse, errored after
+/// a load/parse failure). The ready-state vocabulary is gated here
+/// (the D56 class); the mode stays the v0 disabled default.
+pub(crate) fn note_ready_state(
+    element: &JsObject,
+    ready_state: u8,
+    context: &mut Context,
+) -> JsResult<()> {
+    if ready_state > READY_STATE_ERROR {
+        return Err(type_error("the track ready state is out of range"));
+    }
+    let (_, state) = require_track(
+        &JsValue::from(element.clone()),
+        "note_track_ready_state",
+        context,
+    )?;
+    state_set(
+        &state,
+        FIELD_READY_STATE,
+        JsValue::from(ready_state as f64),
+        context,
+    )
+}
+
+/// Resolves the `which`-th track element in tree order (the host-feed
+/// enumeration — fail closed on an out-of-range index).
+pub(crate) fn track_element_at(context: &mut Context, which: usize) -> JsResult<JsObject> {
+    track_elements(context)?
+        .get(which)
+        .cloned()
+        .ok_or_else(|| type_error(format!("no track element at index {which}")))
+}
+
+/// Every realm `<track>` element in tree order (the host-feed
+/// enumeration — the `track_element_at` shape).
+pub(crate) fn track_elements(context: &mut Context) -> JsResult<Vec<JsObject>> {
+    let body = crate::hydration::realm_body(context, "enumerate track elements")?;
+    let mut found = Vec::new();
+    collect_track_elements(&body, context, &mut found)?;
+    Ok(found)
+}
+
+fn collect_track_elements(
+    node: &JsObject,
+    context: &mut Context,
+    found: &mut Vec<JsObject>,
+) -> JsResult<()> {
+    let state = node_state(node, context)?;
+    if state_kind(&state, context)? != KIND_ELEMENT {
+        return Ok(());
+    }
+    if node
+        .get(JsString::from(TRACK_PROPERTY), context)?
+        .as_object()
+        .is_some()
+    {
+        found.push(node.clone());
+    }
+    let kids = state_kids(&state, context)?;
+    let length = kids.length(context)?;
+    for position in 0..length {
+        if let Some(child) = kids.at(position as i64, context)?.as_object() {
+            collect_track_elements(&child, context, found)?;
+        }
+    }
+    Ok(())
 }
 
 // --- the host-feed discovery ----------------------------------------------
@@ -537,6 +776,48 @@ mod tests {
             "a `<track>` with no media ancestor reports honestly (the D26 \
              posture — the host leg ignores the record; it never rides a \
              fabricated pairing)"
+        );
+    }
+
+    #[test]
+    fn should_expose_a_stable_text_track_surface_with_its_initial_ready_state() {
+        let mut engine = hydrate(
+            "<video id=\"v\"><track id=\"t\" src=\"caps.vtt\" \
+             kind=\"subtitles\" srclang=\"en\" label=\"English\"></track></video>",
+        );
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var t = document.getElementById('t'); var track = t.track; \
+                 [typeof track, track === t.track, track.readyState, \
+                 track.mode, track.label, track.kind, track.srclang].join(',')"
+            ),
+            ScriptValue::String("object,true,0,disabled,English,subtitles,en".to_owned()),
+            "the `track` property rides a stable TextTrack object whose \
+             initial readyState is NOT_LOADED (0) and whose mode is the \
+             v0 disabled default"
+        );
+    }
+
+    #[test]
+    fn should_feed_the_track_ready_state_from_the_host() {
+        let mut engine = hydrate("<video id=\"v\"><track id=\"t\"></track></video>");
+        engine
+            .media_note_track_ready(0, 2)
+            .expect("the loaded ready state feeds");
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('t').track.readyState"),
+            ScriptValue::Number(2.0),
+            "the host feed writes the track's ready state through the \
+             TextTrack surface"
+        );
+        assert!(
+            engine.media_note_track_ready(0, 4).is_err(),
+            "an out-of-range ready state fails closed (the D56 class)"
+        );
+        assert!(
+            engine.media_note_track_ready(1, 2).is_err(),
+            "an out-of-range track index fails closed"
         );
     }
 

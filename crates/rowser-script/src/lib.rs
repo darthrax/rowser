@@ -76,7 +76,8 @@
 //! `HTMLTrackElement` surface (the `<track>` element surface — the D186
 //! WebVTT parser's first consumer: the hydration attribute seed + the
 //! getter-only surface + the media-pairing discovery seam — the Phase 5
-//! captions leg, D187). The engine type never leaks past
+//! captions leg, D187; the stable `TextTrack` object + the ready-state
+//! host feed landed at D190). The engine type never leaks past
 //! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).

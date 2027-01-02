@@ -871,6 +871,19 @@ impl WindowApp {
                 };
                 match outcome {
                     Ok(cues) => {
+                        // The D190 host feed: the successful parse moves
+                        // the TextTrack ready state to LOADED (2) before
+                        // the store pairing — the realm surface observes
+                        // the fetch outcome independently of the display
+                        // pairing's unresolvable-id band.
+                        let Some(script) = self.script.as_mut() else {
+                            break;
+                        };
+                        if let Err(err) = script.media_note_track_ready(track_which, 2) {
+                            eprintln!(
+                                "rowser-app: the media tick could not feed track {track_which}'s ready state ({err})"
+                            );
+                        }
                         // The D189 pairing: the record rides the media
                         // element's element-map id (the display leg's
                         // identity space — the D188 which-th token gave
@@ -878,18 +891,13 @@ impl WindowApp {
                         // uncommitted realm-created shape) skips the
                         // store honestly — the gate stays claimed (the
                         // D173 failed-record posture extends).
-                        let media_id = {
-                            let Some(script) = self.script.as_mut() else {
-                                break;
-                            };
-                            match script.media_element_ids() {
-                                Ok(ids) => ids.get(media_which).copied().flatten(),
-                                Err(err) => {
-                                    eprintln!(
-                                        "rowser-app: the captions tick could not read the media element ids ({err})"
-                                    );
-                                    None
-                                }
+                        let media_id = match script.media_element_ids() {
+                            Ok(ids) => ids.get(media_which).copied().flatten(),
+                            Err(err) => {
+                                eprintln!(
+                                    "rowser-app: the captions tick could not read the media element ids ({err})"
+                                );
+                                None
                             }
                         };
                         match media_id {
@@ -909,6 +917,17 @@ impl WindowApp {
                         }
                     }
                     Err(err) => {
+                        // The D190 host feed: the failure moves the
+                        // TextTrack ready state to ERROR (3). The gate
+                        // stays claimed — the identical source never
+                        // re-drives (the D173 failed-record posture).
+                        if let Some(script) = self.script.as_mut()
+                            && let Err(feed_err) = script.media_note_track_ready(track_which, 3)
+                        {
+                            eprintln!(
+                                "rowser-app: the media tick could not feed track {track_which}'s ready state ({feed_err})"
+                            );
+                        }
                         eprintln!(
                             "rowser-app: the media tick could not fetch the track source {src:?} ({err})"
                         );
@@ -18132,6 +18151,38 @@ mod tests {
         assert_eq!(record.cues[0].start, 0.0);
         assert_eq!(record.cues[0].end, 1.0);
         assert_eq!(record.cues[1].text, "Second cue");
+    }
+
+    #[test]
+    fn should_feed_the_track_ready_state_after_a_successful_fetch() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('t').track.readyState"),
+            ScriptValue::Number(2.0),
+            "the successful captions fetch feeds the TextTrack ready state \
+             LOADED (2) through the D190 host-feed seam"
+        );
+    }
+
+    #[test]
+    fn should_feed_the_track_ready_state_after_a_failed_fetch() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(b"just some text without any timing line\n")
+        ));
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('t').track.readyState"),
+            ScriptValue::Number(3.0),
+            "the failed captions fetch feeds the TextTrack ready state \
+             ERROR (3) — the report-and-continue posture (the D26 shape)"
+        );
     }
 
     #[test]

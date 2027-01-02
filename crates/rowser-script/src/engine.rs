@@ -330,6 +330,22 @@ impl JsEngine {
         crate::track::track_intents(&mut self.context).map_err(|error| classify(&error))
     }
 
+    /// Writes the `which`-th realm `<track>` element's TextTrack ready
+    /// state (the D190 host-feed seam — the captions fetch pass feeds
+    /// loaded/errored after its synchronous drive). The ready-state
+    /// vocabulary is gated by the track module (the D56 class). An
+    /// out-of-range index fails closed.
+    pub fn media_note_track_ready(
+        &mut self,
+        which: usize,
+        ready_state: u8,
+    ) -> Result<(), ScriptError> {
+        let element = crate::track::track_element_at(&mut self.context, which)
+            .map_err(|error| classify(&error))?;
+        crate::track::note_ready_state(&element, ready_state, &mut self.context)
+            .map_err(|error| classify(&error))
+    }
+
     /// The number of realm media elements in tree order (the D172
     /// host-feed enumeration — the decoder/output wiring leg loops it to
     /// feed every pending element).
