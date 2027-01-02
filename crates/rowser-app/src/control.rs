@@ -20,9 +20,10 @@
 //! no response (the JSON-RPC shape; v0 notifications carry no side
 //! effects).
 //!
-//! v0 recorded refinements: no MCP standard transports (stdio /
-//! Streamable HTTP — the localhost line protocol rides until they do);
-//! no protocol-version negotiation; the remaining charter nouns
+//! v0 recorded refinements: no MCP standard transports (Streamable HTTP
+//! rides a refinement — the localhost line protocol + the leg-174
+//! stdio transport ride until it does); no protocol-version negotiation;
+//! the remaining charter nouns
 //! (DOM/screenshot capture) ride later legs. The WebDriver endpoint
 //! (the charter's second mandated surface) rides its own module
 //! (`crate::webdriver`, leg 168 — D176).
