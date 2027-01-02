@@ -18,8 +18,17 @@
 //! object whose `readyState`/`mode`/`label`/`kind`/`srclang` accessors
 //! read the hidden track state, plus the `note_ready_state` host-feed
 //! seam the captions fetch pass drives (LOADED after a successful parse,
-//! ERROR after a load/parse failure). The cue list, mode selection,
-//! and the event vocabulary ride later legs (the D186 recorded map).
+//! ERROR after a load/parse failure). Leg 183 (D191) landed the cue
+//! feed: the `cues`/`activeCues` list surfaces (the stable array shape
+//! with the `item` method — the cue objects carry the timing/text/id
+//! surface over their own hidden state) + the `note_track_cues`
+//! host-feed seam the captions fetch pass drives after a successful
+//! parse. `activeCues` computes live at access time: the ancestor-chain
+//! walk (the D61 shape) resolves the nearest media ancestor's hidden
+//! `currentTime` and the half-open `[start, end)` window selection (the
+//! D189 display shape) filters the list — an orphan track reports the
+//! empty list honestly. The mode selection, the cue events, and the
+//! cue styling ride later legs (the D186 recorded map).
 //!
 //! The discovery seam ([`track_intents`] / [`JsEngine::media_track_intents`])
 //! mirrors the D173 load-intent read side: every `<track>` in tree order
@@ -33,12 +42,15 @@
 //! crate's API. The recorded v0 refinements live in D187.
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, object::ObjectInitializer,
-    object::builtins::JsFunction, property::Attribute,
+    Context, JsObject, JsResult, JsString, JsValue,
+    object::ObjectInitializer,
+    object::builtins::{JsArray, JsFunction},
+    property::Attribute,
 };
 
 use crate::dom::{
-    KIND_ELEMENT, native_function, node_state, state_attrs, state_kids, state_kind, type_error,
+    KIND_ELEMENT, ancestor_chain, native_function, node_state, state_attrs, state_kids, state_kind,
+    type_error,
 };
 
 /// The hidden property on a track element carrying its track state (the
@@ -55,6 +67,41 @@ const FIELD_DEFAULT: &str = "default";
 const FIELD_READY_STATE: &str = "ready_state";
 const FIELD_MODE: &str = "mode";
 const FIELD_TEXT_TRACK: &str = "text_track";
+const FIELD_CUES: &str = "cues";
+const FIELD_ACTIVE_CUES: &str = "active_cues";
+const FIELD_TRACK_ELEMENT: &str = "track_element";
+
+/// The hidden property on a cue object carrying its cue state (the
+/// D56 hidden-state discipline — the D187 `TRACK_PROPERTY` shape at the
+/// cue layer).
+const CUE_PROPERTY: &str = "__rowser_script_cue";
+
+// The hidden cue-state fields (primitives).
+const FIELD_CUE_START: &str = "start_time";
+const FIELD_CUE_END: &str = "end_time";
+const FIELD_CUE_TEXT: &str = "text";
+const FIELD_CUE_ID: &str = "cue_id";
+
+/// One cue the host feeds into a realm track's cue list (the D191
+/// host-feed seam's payload): plain primitives only — no media-crate
+/// type crosses the realm boundary (the D56 hidden-state discipline's
+/// corollary — the [`MediaTrackIntent`] shape). The gates ride the
+/// D186 parser's range posture (the feed never carries a malformed
+/// cue; a direct seam call fails closed on the same bands).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackCueFeed {
+    /// The cue start time in seconds (the D186 shape — non-negative,
+    /// finite).
+    pub start: f64,
+    /// The cue end time in seconds (the D186 shape — finite, `>= start`).
+    pub end: f64,
+    /// The cue text payload (the D186 shape — the lines after the
+    /// timing line, joined with `\n`).
+    pub text: String,
+    /// The optional identifier line (`None` — the identifier never
+    /// rode; the realm surface reads the empty string).
+    pub id: Option<String>,
+}
 
 /// The TextTrack ready-state vocabulary (the HTML spec's numeric tokens).
 const READY_STATE_NOT_LOADED: u8 = 0;
@@ -94,6 +141,11 @@ pub(crate) fn is_track_tag(tag: &str) -> bool {
 /// string field null — the attribute never rode; the `default` flag
 /// false). The hydration seed and the surface shims ride it.
 pub(crate) fn init_track_state(element: &JsObject, context: &mut Context) -> JsResult<()> {
+    // The cue lists (the D191 cue feed): the stable arrays carrying the
+    // `item` method — built before the initializer borrows the context
+    // (the build-before-borrow precedent).
+    let cues_list = build_cue_list(context)?;
+    let active_list = build_cue_list(context)?;
     let state = ObjectInitializer::new(context)
         .property(JsString::from(FIELD_SRC), JsValue::null(), Attribute::all())
         .property(
@@ -127,17 +179,35 @@ pub(crate) fn init_track_state(element: &JsObject, context: &mut Context) -> JsR
             JsValue::null(),
             Attribute::all(),
         )
+        .property(
+            JsString::from(FIELD_CUES),
+            JsValue::from(cues_list),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_ACTIVE_CUES),
+            JsValue::from(active_list),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_TRACK_ELEMENT),
+            JsValue::from(element.clone()),
+            Attribute::all(),
+        )
         .build();
 
     // The stable TextTrack object (the D190 realm-surface seat): its
     // accessors read the track state through a hidden back-reference,
     // so `track.track === track.track` holds and the host feed can move
-    // the ready state under the same object.
+    // the ready state under the same object. The D191 cue feed rides
+    // the same object (`cues`/`activeCues`).
     let ready_state_get = native_function(context, "readyState", text_track_ready_state_get_shim);
     let mode_get = native_function(context, "mode", text_track_mode_get_shim);
     let label_get = native_function(context, "label", text_track_label_get_shim);
     let kind_get = native_function(context, "kind", text_track_kind_get_shim);
     let srclang_get = native_function(context, "srclang", text_track_srclang_get_shim);
+    let cues_get = native_function(context, "cues", text_track_cues_get_shim);
+    let active_cues_get = native_function(context, "activeCues", text_track_active_cues_get_shim);
     let text_track = ObjectInitializer::new(context)
         .accessor(
             JsString::from("readyState"),
@@ -166,6 +236,18 @@ pub(crate) fn init_track_state(element: &JsObject, context: &mut Context) -> JsR
         .accessor(
             JsString::from("srclang"),
             Some(srclang_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("cues"),
+            Some(cues_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("activeCues"),
+            Some(active_cues_get),
             None,
             Attribute::all(),
         )
@@ -499,6 +581,315 @@ pub(crate) fn note_ready_state(
     )
 }
 
+// --- the D191 cue feed -----------------------------------------------------
+
+/// Builds one cue list (the D191 shape): the stable array carrying the
+/// `item(index)` method (the out-of-range/invalid index reads null —
+/// the spec's shape).
+fn build_cue_list(context: &mut Context) -> JsResult<JsArray> {
+    let list = JsArray::new(context)?;
+    let item = native_function(context, "item", list_item_shim);
+    list.set(JsString::from("item"), JsValue::from(item), true, context)
+        .map(|_| ())?;
+    Ok(list)
+}
+
+/// Resolves a cue list receiver as an array (fail-closed on a foreign
+/// or tampered receiver — the D56/D76 class).
+fn require_list(this: &JsValue, who: &str) -> JsResult<JsArray> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} called without a cue list")))?;
+    JsArray::from_object(object).map_err(|_| type_error(format!("{who} requires a cue list")))
+}
+
+/// Resolves one hidden track-state cue list (fail-closed on a tampered
+/// non-array — the D56 class).
+fn state_cue_list(state: &JsObject, field: &str, context: &mut Context) -> JsResult<JsArray> {
+    let value = state_get(state, field, context)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| type_error("the track state's cue list is malformed"))?;
+    JsArray::from_object(object).map_err(|_| type_error("the track state's cue list is malformed"))
+}
+
+/// Clears one cue list in place (the array's length truncation — the
+/// stable identity rides; the D191 rebuild shape).
+fn clear_list(list: &JsArray, context: &mut Context) -> JsResult<()> {
+    list.set(JsString::from("length"), JsValue::from(0.0), true, context)
+        .map(|_| ())
+}
+
+/// The `item(index)` method on the cue lists: the index gate reads the
+/// spec's out-of-range shape (null — no element); a missing/non-number/
+/// non-finite/negative index reads null too (the Web IDL coercion's
+/// fractional shape rides a recorded refinement).
+fn list_item_shim(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let array = require_list(this, "the cue list `item` method")?;
+    let number = match args.first() {
+        Some(value) if value.is_number() => value.to_number(context)?,
+        _ => return Ok(JsValue::null()),
+    };
+    if !number.is_finite() || number < 0.0 {
+        return Ok(JsValue::null());
+    }
+    let index = number as usize;
+    if index >= array.length(context)? as usize {
+        return Ok(JsValue::null());
+    }
+    array.at(index as i64, context)
+}
+
+/// The TextTrack `cues` getter (the D191 cue feed): the stable list
+/// array (fail-closed on a tampered non-array — the D56 class).
+fn text_track_cues_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_text_track(this, "the TextTrack `cues` accessor", context)?;
+    let value = state_get(&state, FIELD_CUES, context)?;
+    state_cue_list(&state, FIELD_CUES, context)?;
+    Ok(value)
+}
+
+/// The TextTrack `activeCues` getter (the D191 live shape): the stable
+/// list array recomputed in place at access time — the nearest media
+/// ancestor's position drives the half-open window selection (the D189
+/// display shape rides the same window rule), so the surface stays
+/// fresh without a per-tick host feed.
+fn text_track_active_cues_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_text_track(this, "the TextTrack `activeCues` accessor", context)?;
+    let value = state_get(&state, FIELD_ACTIVE_CUES, context)?;
+    state_cue_list(&state, FIELD_ACTIVE_CUES, context)?;
+    rebuild_active_cues(&state, context)?;
+    Ok(value)
+}
+
+/// Recomputes the active cue list in place (the D191 live shape): the
+/// ancestor-chain walk (the D61 shape — the cycle + depth gates ride) resolves
+/// the nearest media ancestor's hidden `currentTime`; the half-open
+/// `[start, end)` window selection (the D189 display shape — the start
+/// boundary inclusive, the end exclusive) filters the full list — the
+/// same cue objects ride (the identity the realm surface pairs
+/// against). An orphan track (no media ancestor) clears the list
+/// honestly. Fail-closed on a tampered hidden field (the D56 class).
+fn rebuild_active_cues(state: &JsObject, context: &mut Context) -> JsResult<()> {
+    let active = state_cue_list(state, FIELD_ACTIVE_CUES, context)?;
+    let position = match nearest_media_time(state, context)? {
+        Some(position) => position,
+        None => {
+            clear_list(&active, context)?;
+            return Ok(());
+        }
+    };
+    let cues = state_cue_list(state, FIELD_CUES, context)?;
+    clear_list(&active, context)?;
+    let length = cues.length(context)?;
+    for index in 0..length {
+        let item = cues.at(index as i64, context)?;
+        let cue = item
+            .as_object()
+            .ok_or_else(|| type_error("the track state's cue list member is malformed"))?;
+        let cue_state_value = cue.get(JsString::from(CUE_PROPERTY), context)?;
+        let cue_state = cue_state_value
+            .as_object()
+            .ok_or_else(|| type_error("the cue's hidden state is malformed"))?;
+        let start = get_cue_number(&cue_state, FIELD_CUE_START, context)?;
+        let end = get_cue_number(&cue_state, FIELD_CUE_END, context)?;
+        if start <= position && position < end {
+            active.push(item, context)?;
+        }
+    }
+    Ok(())
+}
+
+/// The nearest media ancestor's hidden `currentTime` (`None` — an
+/// orphan track: no media ancestor carries a position). Fail-closed on
+/// a malformed element reference or media state (the D56 class).
+fn nearest_media_time(state: &JsObject, context: &mut Context) -> JsResult<Option<f64>> {
+    let element_value = state_get(state, FIELD_TRACK_ELEMENT, context)?;
+    let element = element_value
+        .as_object()
+        .ok_or_else(|| type_error("the track state's track element reference is malformed"))?;
+    let chain = ancestor_chain(&element, context)?;
+    for node in chain.iter().skip(1) {
+        if crate::media::has_media_state(node, context)? {
+            return Ok(Some(crate::media::hidden_current_time(node, context)?));
+        }
+    }
+    Ok(None)
+}
+
+/// A cue-state number field (fail-closed on a tampered non-number —
+/// the D56 class).
+fn get_cue_number(state: &JsObject, field: &str, context: &mut Context) -> JsResult<f64> {
+    let value = state_get(state, field, context)?;
+    if !value.is_number() {
+        return Err(type_error("the cue state's number is malformed"));
+    }
+    value.to_number(context)
+}
+
+/// Builds one cue object (the D191 feed shape): the hidden cue state
+/// (the primitive fields) + the `startTime`/`endTime`/`text`/`id`
+/// getter surface riding it through the hidden back-reference (the
+/// D56 discipline — the `TextTrack` object's shape at the cue layer).
+fn build_cue_object(context: &mut Context, feed: &TrackCueFeed) -> JsResult<JsObject> {
+    let cue_state = ObjectInitializer::new(context)
+        .property(
+            JsString::from(FIELD_CUE_START),
+            JsValue::from(feed.start),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_CUE_END),
+            JsValue::from(feed.end),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_CUE_TEXT),
+            JsString::from(feed.text.as_str()),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_CUE_ID),
+            JsString::from(feed.id.as_deref().unwrap_or_default()),
+            Attribute::all(),
+        )
+        .build();
+    let start_get = native_function(context, "startTime", cue_start_get_shim);
+    let end_get = native_function(context, "endTime", cue_end_get_shim);
+    let text_get = native_function(context, "text", cue_text_get_shim);
+    let id_get = native_function(context, "id", cue_id_get_shim);
+    let cue = ObjectInitializer::new(context)
+        .accessor(
+            JsString::from("startTime"),
+            Some(start_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("endTime"),
+            Some(end_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(
+            JsString::from("text"),
+            Some(text_get),
+            None,
+            Attribute::all(),
+        )
+        .accessor(JsString::from("id"), Some(id_get), None, Attribute::all())
+        .property(
+            JsString::from(CUE_PROPERTY),
+            JsValue::from(cue_state),
+            Attribute::all(),
+        )
+        .build();
+    Ok(cue)
+}
+
+/// Resolves a cue object's hidden state through its back-reference
+/// (fail-closed on a foreign or detached receiver — the D56/D76
+/// class).
+fn require_cue_state(this: &JsValue, who: &str, context: &mut Context) -> JsResult<JsObject> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} called without a cue")))?;
+    let value = object.get(JsString::from(CUE_PROPERTY), context)?;
+    value
+        .as_object()
+        .ok_or_else(|| type_error(format!("{who} requires a cue")))
+}
+
+/// The cue `startTime` getter (the numeric seconds).
+fn cue_start_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_cue_state(this, "the cue `startTime` accessor", context)?;
+    let value = state_get(&state, FIELD_CUE_START, context)?;
+    if !value.is_number() {
+        return Err(type_error("the cue state's number is malformed"));
+    }
+    Ok(value)
+}
+
+/// The cue `endTime` getter (the numeric seconds).
+fn cue_end_get_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let state = require_cue_state(this, "the cue `endTime` accessor", context)?;
+    let value = state_get(&state, FIELD_CUE_END, context)?;
+    if !value.is_number() {
+        return Err(type_error("the cue state's number is malformed"));
+    }
+    Ok(value)
+}
+
+/// The cue `text` getter (the payload string).
+fn cue_text_get_shim(
+    this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = require_cue_state(this, "the cue `text` accessor", context)?;
+    let value = state_get(&state, FIELD_CUE_TEXT, context)?;
+    match value.as_string() {
+        Some(text) => Ok(JsValue::from(JsString::from(text.to_std_string_lossy()))),
+        None => Err(type_error("the cue state's text is malformed")),
+    }
+}
+
+/// The cue `id` getter (the identifier string — the empty string when
+/// the identifier never rode — the spec's IDL shape).
+fn cue_id_get_shim(this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let state = require_cue_state(this, "the cue `id` accessor", context)?;
+    let value = state_get(&state, FIELD_CUE_ID, context)?;
+    match value.as_string() {
+        Some(text) => Ok(JsValue::from(JsString::from(text.to_std_string_lossy()))),
+        None => Err(type_error("the cue state's identifier is malformed")),
+    }
+}
+
+/// The host-feed seam: writes the track's cue list (the captions fetch
+/// pass rides it after a successful parse — the D191 seat). The range
+/// gates ride the D186 parser's posture (non-finite times, a negative
+/// start, and an inverted range fail closed — the D56 class); the
+/// stable list identities ride (the rebuild is in place; the active
+/// list clears — the next access recomputes it).
+pub(crate) fn note_track_cues(
+    element: &JsObject,
+    cues: &[TrackCueFeed],
+    context: &mut Context,
+) -> JsResult<()> {
+    for feed in cues {
+        if !feed.start.is_finite() || !feed.end.is_finite() {
+            return Err(type_error("the cue feed carries a non-finite time"));
+        }
+        if feed.start < 0.0 {
+            return Err(type_error("the cue feed carries a negative start"));
+        }
+        if feed.end < feed.start {
+            return Err(type_error("the cue feed carries an inverted range"));
+        }
+    }
+    let (_, state) = require_track(&JsValue::from(element.clone()), "note_track_cues", context)?;
+    let list = state_cue_list(&state, FIELD_CUES, context)?;
+    clear_list(&list, context)?;
+    for feed in cues {
+        let cue = build_cue_object(context, feed)?;
+        list.push(cue, context)?;
+    }
+    let active = state_cue_list(&state, FIELD_ACTIVE_CUES, context)?;
+    clear_list(&active, context)
+}
+
 /// Resolves the `which`-th track element in tree order (the host-feed
 /// enumeration — fail closed on an out-of-range index).
 pub(crate) fn track_element_at(context: &mut Context, which: usize) -> JsResult<JsObject> {
@@ -624,7 +1015,7 @@ fn read_track_intent(
 
 #[cfg(test)]
 mod tests {
-    use super::MediaTrackIntent;
+    use super::{MediaTrackIntent, TrackCueFeed};
     use crate::{JsEngine, ScriptValue};
     use rowser_dom::parse;
 
@@ -818,6 +1209,223 @@ mod tests {
         assert!(
             engine.media_note_track_ready(1, 2).is_err(),
             "an out-of-range track index fails closed"
+        );
+    }
+
+    /// Two sample cues for the feed pins (the D186 fixture shape —
+    /// hand-built, FS-free).
+    fn sample_cue_feeds() -> Vec<TrackCueFeed> {
+        vec![
+            TrackCueFeed {
+                start: 0.0,
+                end: 1.0,
+                text: "Hello".to_owned(),
+                id: None,
+            },
+            TrackCueFeed {
+                start: 1.0,
+                end: 2.5,
+                text: "World".to_owned(),
+                id: Some("w".to_owned()),
+            },
+        ]
+    }
+
+    #[test]
+    fn should_expose_a_stable_empty_cue_list_surface_on_the_text_track() {
+        let mut engine = hydrate("<video id=\"v\"><track id=\"t\" src=\"c.vtt\"></track></video>");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var t = document.getElementById('t'); var c = t.track.cues; \
+                 [typeof c, c === t.track.cues, c.length, c.item(0) === null, typeof c.item, \
+                 typeof t.track.activeCues, t.track.activeCues === t.track.activeCues, \
+                 t.track.activeCues.length].join(',')"
+            ),
+            ScriptValue::String("object,true,0,true,function,object,true,0".to_owned()),
+            "the TextTrack carries the stable `cues`/`activeCues` list surfaces \
+             (the array shape with the `item` method) — empty until the host \
+             feeds, and `activeCues` reports no cue without a media position"
+        );
+    }
+
+    #[test]
+    fn should_feed_the_cue_list_into_the_realm_from_the_host() {
+        let mut engine = hydrate("<video id=\"v\"><track id=\"t\"></track></video>");
+        engine
+            .media_note_track_cues(0, &sample_cue_feeds())
+            .expect("the cue list feeds");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var c = document.getElementById('t').track.cues; \
+                 [c.length, c[0].startTime, c[0].endTime, c[0].text, c[0].id, \
+                 c.item(0) === c[0], c[1].id, c[1].text].join('|')"
+            ),
+            ScriptValue::String("2|0|1|Hello||true|w|World".to_owned()),
+            "the host feed rebuilds the stable list: the indexed access rides, \
+             the cue objects carry the timing/text/id surface (the unset id \
+             reads the empty string — the spec's IDL shape), and `item` rides \
+             the same objects as the indexed reads"
+        );
+    }
+
+    #[test]
+    fn should_report_the_active_cues_at_the_paired_media_position() {
+        let mut engine = hydrate("<video id=\"v\" src=\"v.wav\"><track id=\"t\"></track></video>");
+        // The seekable posture: the hydration src seed enters loading;
+        // the metadata feed sets the duration + the paused posture (the
+        // D172 host-feed shape) — the seek gate reads the position.
+        engine
+            .media_note_metadata(0, Some(3.0))
+            .expect("the metadata feeds");
+        engine
+            .media_note_track_cues(
+                0,
+                &[
+                    TrackCueFeed {
+                        start: 0.0,
+                        end: 1.0,
+                        text: "a".to_owned(),
+                        id: None,
+                    },
+                    TrackCueFeed {
+                        start: 1.0,
+                        end: 2.0,
+                        text: "b".to_owned(),
+                        id: None,
+                    },
+                    TrackCueFeed {
+                        start: 2.0,
+                        end: 3.0,
+                        text: "c".to_owned(),
+                        id: None,
+                    },
+                ],
+            )
+            .expect("the cue list feeds");
+        let active_at = |engine: &mut JsEngine, time: &str| {
+            eval(
+                engine,
+                &format!(
+                    "document.getElementById('v').currentTime = {time}; \
+                     var a = document.getElementById('t').track.activeCues; \
+                     [a.length, a.length > 0 ? a.item(0).text : '-', \
+                     a.length > 0 ? a.item(0) === document.getElementById('t').track.cues.item(1) : false].join('|')"
+                ),
+            )
+        };
+        assert_eq!(
+            active_at(&mut engine, "0.5"),
+            ScriptValue::String("1|a|false".to_owned()),
+            "the position inside the first cue window rides that cue"
+        );
+        assert_eq!(
+            active_at(&mut engine, "1.0"),
+            ScriptValue::String("1|b|true".to_owned()),
+            "the half-open window: the start boundary is inclusive (the D189 \
+             shape) and the active list carries the same cue objects as the \
+             full list"
+        );
+        assert_eq!(
+            active_at(&mut engine, "3.0"),
+            ScriptValue::String("0|-|false".to_owned()),
+            "the end boundary is exclusive — past the last window no cue rides"
+        );
+    }
+
+    #[test]
+    fn should_report_an_empty_active_cue_list_for_an_orphan_track() {
+        let mut engine = hydrate("<div id=\"d\"><track id=\"t\"></track></div>");
+        engine
+            .media_note_track_cues(0, &sample_cue_feeds())
+            .expect("the cue list feeds");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "document.getElementById('t').track.activeCues.length"
+            ),
+            ScriptValue::Number(0.0),
+            "an orphan track reports honestly: no media ancestor carries a \
+             position, so no cue is active (the D187 D26 posture — the host \
+             leg never rides a fabricated pairing)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_malformed_cue_feed() {
+        let mut engine = hydrate("<video id=\"v\"><track id=\"t\"></track></video>");
+        assert!(
+            engine
+                .media_note_track_cues(
+                    0,
+                    &[TrackCueFeed {
+                        start: f64::NAN,
+                        end: 1.0,
+                        text: String::new(),
+                        id: None,
+                    }]
+                )
+                .is_err(),
+            "a non-finite cue start fails closed (the D56 class)"
+        );
+        assert!(
+            engine
+                .media_note_track_cues(
+                    0,
+                    &[TrackCueFeed {
+                        start: -1.0,
+                        end: 1.0,
+                        text: String::new(),
+                        id: None,
+                    }]
+                )
+                .is_err(),
+            "a negative cue start fails closed"
+        );
+        assert!(
+            engine
+                .media_note_track_cues(
+                    0,
+                    &[TrackCueFeed {
+                        start: 2.0,
+                        end: 1.0,
+                        text: String::new(),
+                        id: None,
+                    }]
+                )
+                .is_err(),
+            "an inverted cue range fails closed (the D186 InvertedRange shape)"
+        );
+        assert!(
+            engine
+                .media_note_track_cues(1, &sample_cue_feeds())
+                .is_err(),
+            "an out-of-range track index fails closed"
+        );
+        engine
+            .media_note_track_cues(0, &sample_cue_feeds())
+            .expect("the cue list feeds");
+        eval(
+            &mut engine,
+            "document.getElementById('t').__rowser_script_track.cues.item(0).__rowser_script_cue.text = 42;",
+        );
+        assert!(
+            engine
+                .evaluate("document.getElementById('t').track.cues.item(0).text")
+                .is_err(),
+            "a tampered cue hidden field fails closed on the getter (the \
+             D56 class)"
+        );
+        eval(
+            &mut engine,
+            "document.getElementById('t').__rowser_script_track.cues = 42;",
+        );
+        assert!(
+            engine
+                .evaluate("document.getElementById('t').track.cues")
+                .is_err(),
+            "a tampered cue list field fails closed on the getter too"
         );
     }
 

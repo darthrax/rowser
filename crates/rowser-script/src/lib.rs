@@ -77,8 +77,10 @@
 //! WebVTT parser's first consumer: the hydration attribute seed + the
 //! getter-only surface + the media-pairing discovery seam — the Phase 5
 //! captions leg, D187; the stable `TextTrack` object + the ready-state
-//! host feed landed at D190). The engine type never leaks past
-//! this crate's public API.
+//! host feed landed at D190; the cue-list feed — the stable
+//! `cues`/`activeCues` surfaces + the live `activeCues` recompute +
+//! the `media_note_track_cues` host-feed seam — landed at D191). The
+//! engine type never leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
 
@@ -112,5 +114,5 @@ pub use media::{MediaDisplayState, MediaLoadIntent};
 pub use scripts::{ScriptSlot, collect_script_slots};
 pub use snapshot::RealmSnapshot;
 pub use storage::{StorageWrite, StorageWriteKind, StorageWriteOp};
-pub use track::MediaTrackIntent;
+pub use track::{MediaTrackIntent, TrackCueFeed};
 pub use websocket::{WsOpenRequest, WsSend, WsSendRequest};

@@ -346,6 +346,23 @@ impl JsEngine {
             .map_err(|error| classify(&error))
     }
 
+    /// Writes the `which`-th realm `<track>` element's cue list (the
+    /// D191 host-feed seam — the captions fetch pass feeds the parsed
+    /// cue list after a successful drive). The range gates ride the
+    /// D186 parser's posture (the D56 class); the stable list identities
+    /// ride (the rebuild is in place). An out-of-range index fails
+    /// closed.
+    pub fn media_note_track_cues(
+        &mut self,
+        which: usize,
+        cues: &[crate::track::TrackCueFeed],
+    ) -> Result<(), ScriptError> {
+        let element = crate::track::track_element_at(&mut self.context, which)
+            .map_err(|error| classify(&error))?;
+        crate::track::note_track_cues(&element, cues, &mut self.context)
+            .map_err(|error| classify(&error))
+    }
+
     /// The number of realm media elements in tree order (the D172
     /// host-feed enumeration — the decoder/output wiring leg loops it to
     /// feed every pending element).

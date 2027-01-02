@@ -871,14 +871,27 @@ impl WindowApp {
                 };
                 match outcome {
                     Ok(cues) => {
+                        // The D191 host feed: the cue list crosses into
+                        // the realm before the ready-state LOADED feed —
+                        // a script observing the loaded posture sees the
+                        // cues already riding (the feed is keyed by the
+                        // track's tree-order index, independent of the
+                        // display pairing's unresolvable-id band below).
+                        let Some(script) = self.script.as_mut() else {
+                            break;
+                        };
+                        if let Err(err) = script
+                            .media_note_track_cues(track_which, &media::track_cue_feeds(&cues))
+                        {
+                            eprintln!(
+                                "rowser-app: the media tick could not feed track {track_which}'s cue list ({err})"
+                            );
+                        }
                         // The D190 host feed: the successful parse moves
                         // the TextTrack ready state to LOADED (2) before
                         // the store pairing — the realm surface observes
                         // the fetch outcome independently of the display
                         // pairing's unresolvable-id band.
-                        let Some(script) = self.script.as_mut() else {
-                            break;
-                        };
                         if let Err(err) = script.media_note_track_ready(track_which, 2) {
                             eprintln!(
                                 "rowser-app: the media tick could not feed track {track_which}'s ready state ({err})"
@@ -18166,6 +18179,67 @@ mod tests {
             ScriptValue::Number(2.0),
             "the successful captions fetch feeds the TextTrack ready state \
              LOADED (2) through the D190 host-feed seam"
+        );
+    }
+
+    #[test]
+    fn should_feed_the_fetched_cue_list_into_the_realm_track() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('t').track.cues.length"),
+            ScriptValue::Number(2.0),
+            "the successful captions fetch feeds the parsed cue list into \
+             the realm's TextTrack surface (the D191 host-feed seam)"
+        );
+        assert_eq!(
+            eval_app(
+                &mut app,
+                "document.getElementById('t').track.cues.item(0).text"
+            ),
+            ScriptValue::String("Hello captions".to_owned()),
+            "the cue text crosses the realm boundary verbatim (the D186 \
+             parser's payload rides)"
+        );
+    }
+
+    #[test]
+    fn should_feed_the_cue_list_even_when_the_store_pairing_skips() {
+        // The D190 posture extends: the realm surface observes the fetch
+        // outcome independently of the D189 store pairing — the
+        // uncommitted realm-created media ancestor carries no
+        // element-map id, the store skips the record honestly, and the
+        // realm's cue list still rides (the feed is keyed by the track's
+        // tree-order index, not the display pairing).
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>\
+             <div id=\"d\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></div>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        eval_app(
+            &mut app,
+            "var built = document.createElement('video'); \
+             var t = document.getElementById('t'); \
+             built.appendChild(t); \
+             document.body.appendChild(built);",
+        );
+        app.tick_scripts_at(0);
+        assert!(
+            app.media_host.track_cue_records().is_empty(),
+            "the store pairing skips (the uncommitted realm-created shape — \
+             the D189 posture)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('t').track.cues.length"),
+            ScriptValue::Number(2.0),
+            "the realm's cue list rides regardless — the feed is keyed by \
+             the track's tree-order index, independent of the display \
+             pairing (the D190 ready-state posture extends)"
         );
     }
 

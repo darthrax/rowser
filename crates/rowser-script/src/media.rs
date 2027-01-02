@@ -116,6 +116,18 @@ pub(crate) fn has_media_state(element: &JsObject, context: &mut Context) -> JsRe
         .is_some())
 }
 
+/// The element's hidden `currentTime` (the D191 realm-feed companion —
+/// the track module's `activeCues` recompute reads it through the
+/// ancestor-chain pairing). Fail-closed on a missing or tampered media
+/// state (the D56 class).
+pub(crate) fn hidden_current_time(element: &JsObject, context: &mut Context) -> JsResult<f64> {
+    let value = element.get(JsString::from(MEDIA_PROPERTY), context)?;
+    let state = value
+        .as_object()
+        .ok_or_else(|| type_error("the media element carries no media state"))?;
+    get_number(&state, FIELD_CURRENT_TIME, context)
+}
+
 /// The media kind token for a tag (the D167 `MediaKind` shape — the host
 /// legs read it to pick the element kind).
 fn kind_of_tag(tag: &str) -> &'static str {

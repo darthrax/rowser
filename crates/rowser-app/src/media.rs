@@ -46,7 +46,7 @@ use rowser_media::pipeline::{MediaPipeline, MediaPipelineError};
 use rowser_media::source::{MediaSource, MediaSourceError};
 use rowser_media::webvtt::{WebVtt, WebVttCue, WebVttError};
 use rowser_net::{Client, Url};
-use rowser_script::{MediaLoadIntent, MediaTrackIntent};
+use rowser_script::{MediaLoadIntent, MediaTrackIntent, TrackCueFeed};
 use rowser_shell::{MediaLoadError, load_media_resource};
 
 /// Why one pending media load could not be driven (the tick's
@@ -291,13 +291,29 @@ pub fn drive_load(
     Ok(pipeline.element().duration())
 }
 
+/// Maps one fetched cue list onto the realm-feed payload (the D191
+/// host-feed seam's shape): the D186 parser's records cross the realm
+/// boundary as plain primitives (the D56 hidden-state discipline — no
+/// media-crate type crosses the seam).
+pub fn track_cue_feeds(cues: &[WebVttCue]) -> Vec<TrackCueFeed> {
+    cues.iter()
+        .map(|cue| TrackCueFeed {
+            start: cue.start,
+            end: cue.end,
+            text: cue.text.clone(),
+            id: cue.id.clone(),
+        })
+        .collect()
+}
+
 /// Drives one paired track's source through the captions layers: the
 /// D169 classification + the D170 resource load (the document-base
 /// resolution + the http(s)/file fetch — the client-less `data:`/`file:`
 /// bands ride) + the D186 WebVTT parse. The `Ok` result is the parsed
-/// cue list for the store ([`MediaHostState::note_track_cues`]); every
-/// failure rides [`TrackFetchError`] (the tick reports and the store
-/// stays empty for the track — the recorded no-retry posture). The
+/// cue list for the store ([`MediaHostState::note_track_cues`]) and the
+/// realm feed ([`track_cue_feeds`] → `JsEngine::media_note_track_cues`);
+/// every failure rides [`TrackFetchError`] (the tick reports and the
+/// store stays empty for the track — the recorded no-retry posture). The
 /// mediatype gate never rides the track pass (the parser is the honest
 /// format gate — a non-VTT resource fails closed as
 /// [`WebVttError`]; the `Content-Type`/extension gate rides a recorded
