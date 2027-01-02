@@ -549,6 +549,31 @@ pub(crate) fn advance_time(element: &JsObject, delta: f64, context: &mut Context
     drain_and_dispatch(&element, &state, context)
 }
 
+/// The D178 interaction seam: the controls' play/pause toggle — reads
+/// the posture and applies the D172 `play` (from paused/ended — the
+/// ended restart rides; the loading/unloaded postures ignore) or
+/// `pause` (only from playing) shape. The element's queued events drain
+/// after the transition (the D115 host-originated posture).
+pub(crate) fn toggle_play(element: &JsObject, context: &mut Context) -> JsResult<()> {
+    let (element, state) = require_media(&JsValue::from(element.clone()), "toggle_play", context)?;
+    if get_state(&state, context)? == STATE_PLAYING {
+        apply_pause(&state, context)?;
+    } else {
+        apply_play(&state, context)?;
+    }
+    drain_and_dispatch(&element, &state, context)
+}
+
+/// The D178 interaction seam: the controls' seek — the D172 `seek`
+/// shape rides verbatim (the clamp + the non-finite/unloaded gates +
+/// the ended-clear). The element's queued events drain after the
+/// transition (the D115 host-originated posture).
+pub(crate) fn seek(element: &JsObject, time: f64, context: &mut Context) -> JsResult<()> {
+    let (element, state) = require_media(&JsValue::from(element.clone()), "seek", context)?;
+    apply_seek(&state, time, context)?;
+    drain_and_dispatch(&element, &state, context)
+}
+
 // --- the event delivery ---------------------------------------------------
 
 /// Takes the element's queued events and dispatches each through the
@@ -1506,6 +1531,187 @@ mod tests {
             engine.media_display_states().is_err(),
             "a tampered hidden field fails closed on the display read too \
              (the D56 class)"
+        );
+    }
+
+    #[test]
+    fn should_toggle_playback_through_the_parser_id_interaction_seam() {
+        // The D178 interaction seam: the controls' button-zone toggle
+        // rides the D172 play/pause shapes (play from paused — the
+        // `play` event rides; pause only from playing — the `pause`
+        // event rides). The video is the source's first element (the
+        // D60 parser id 0 — the no-implicit-wrap contract).
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        engine
+            .media_note_metadata(0, Some(10.0))
+            .expect("the metadata feed rides");
+        eval(
+            &mut engine,
+            "window.__got = ''; var v = document.getElementById('v'); \
+             v.addEventListener('play', function () { window.__got += 'play'; }); \
+             v.addEventListener('pause', function () { window.__got += ',pause'; });",
+        );
+        assert!(
+            engine
+                .media_toggle_play(0)
+                .expect("the toggle rides the parser-id token"),
+            "the id names the realm surface"
+        );
+        assert_eq!(
+            eval(&mut engine, "window.__got"),
+            ScriptValue::String("play".to_owned()),
+            "the paused posture's toggle rides the D172 play shape"
+        );
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(false),
+            "the element plays after the first toggle"
+        );
+        assert!(engine.media_toggle_play(0).expect("the toggle rides"));
+        assert_eq!(
+            eval(&mut engine, "window.__got"),
+            ScriptValue::String("play,pause".to_owned()),
+            "the playing posture's toggle rides the D172 pause shape"
+        );
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(true),
+            "the element reads paused after the second toggle"
+        );
+    }
+
+    #[test]
+    fn should_restart_from_zero_when_the_toggle_plays_an_ended_element() {
+        // The D178 toggle rides the D172 ended-restart shape: the ended
+        // posture's play restarts at zero (the D167 shape rides the
+        // interaction seam).
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        engine
+            .media_note_metadata(0, Some(1.0))
+            .expect("the metadata feed rides");
+        engine
+            .media_advance_time(0, 1.0)
+            .expect("the clock feed rides the end");
+        assert!(engine.media_toggle_play(0).expect("the toggle rides"));
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('v').currentTime"),
+            ScriptValue::Number(0.0),
+            "the ended posture's toggle restarts at zero (the D167 shape)"
+        );
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(false),
+            "the element plays after the restart"
+        );
+    }
+
+    #[test]
+    fn should_seek_through_the_parser_id_interaction_seam() {
+        // The D178 interaction seam: the controls' track seek rides the
+        // D172 seek shape (the clamp + the `seeked` event; the
+        // non-finite gate ignores).
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        engine
+            .media_note_metadata(0, Some(10.0))
+            .expect("the metadata feed rides");
+        eval(
+            &mut engine,
+            "window.__got = ''; document.getElementById('v').addEventListener('seeked', \
+             function () { window.__got += 'seeked'; });",
+        );
+        assert!(
+            engine
+                .media_seek(0, 4.0)
+                .expect("the seek rides the parser-id token"),
+            "the id names the realm surface"
+        );
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('v').currentTime"),
+            ScriptValue::Number(4.0),
+            "the position rides the seek"
+        );
+        assert_eq!(
+            eval(&mut engine, "window.__got"),
+            ScriptValue::String("seeked".to_owned()),
+            "the seeked event delivers"
+        );
+        engine.media_seek(0, 20.0).expect("the clamp seek rides");
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('v').currentTime"),
+            ScriptValue::Number(10.0),
+            "a position past the duration clamps (the D172 shape)"
+        );
+        engine
+            .media_seek(0, f64::NAN)
+            .expect("the non-finite seek rides");
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('v').currentTime"),
+            ScriptValue::Number(10.0),
+            "a non-finite time is ignored (the D172 gate)"
+        );
+    }
+
+    #[test]
+    fn should_ignore_the_interaction_seams_in_the_unloaded_posture() {
+        // The D178 seams ride the D172 posture gates honestly: the
+        // unloaded element's toggle is a no-op (the play-while-unloaded
+        // intent is a recorded refinement) and its seek is ignored.
+        let mut engine = hydrate("<audio id=\"a\"></audio>");
+        eval(
+            &mut engine,
+            "window.__got = ''; document.getElementById('a').addEventListener('play', \
+             function () { window.__got += 'play'; });",
+        );
+        assert!(engine.media_toggle_play(0).expect("the toggle rides"));
+        assert!(engine.media_seek(0, 5.0).expect("the seek rides"));
+        assert_eq!(
+            eval(&mut engine, "window.__got"),
+            ScriptValue::String(String::new()),
+            "the unloaded posture fires no interaction event"
+        );
+        assert_eq!(
+            eval(&mut engine, "document.getElementById('a').paused"),
+            ScriptValue::Boolean(true),
+            "the element keeps reading paused"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_interaction_seam_names_an_unknown_parser_id() {
+        // The D60 token names no realm surface: the seam rides the
+        // `dispatch_click` false shape (the host reports + continues —
+        // the D26 posture).
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        assert!(
+            !engine
+                .media_toggle_play(99)
+                .expect("the unknown id rides the false shape"),
+            "the unknown id names no element"
+        );
+        assert!(
+            !engine
+                .media_seek(99, 1.0)
+                .expect("the unknown id rides the false shape"),
+            "the unknown id names no element"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_hidden_media_state_is_tampered_for_the_interaction_seams() {
+        // The D56 class rides the interaction seams: a tampered hidden
+        // posture field fails the toggle + the seek closed.
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        eval(
+            &mut engine,
+            "document.getElementById('v').__rowser_script_media.state = 42;",
+        );
+        assert!(
+            engine.media_toggle_play(0).is_err(),
+            "a tampered hidden posture fails the toggle closed"
+        );
+        assert!(
+            engine.media_seek(0, 1.0).is_err(),
+            "a tampered hidden posture fails the seek closed"
         );
     }
 }

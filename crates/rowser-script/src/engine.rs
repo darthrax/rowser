@@ -399,6 +399,48 @@ impl JsEngine {
         Ok(states)
     }
 
+    /// Toggles play/pause on the media element at the D60 parser id (the
+    /// D178 interaction seam — the controls' button zone rides it):
+    /// the D172 play/pause shapes ride verbatim (play from paused/ended
+    /// — the ended restart rides; pause only from playing); the
+    /// element's queued events drain after the transition (the D115
+    /// host-originated posture).
+    ///
+    /// An id that names no element in the D60 map fails closed `Ok(false)`
+    /// — the [`dispatch_click`](JsEngine::dispatch_click) shape (the
+    /// host reports + continues — the D26 posture). Fail-closed on a
+    /// tampered hidden field via the [`ScriptError`] taxonomy (the D56
+    /// class).
+    pub fn media_toggle_play(&mut self, id: usize) -> Result<bool, ScriptError> {
+        // The element borrow (from the map) and the context borrow are
+        // disjoint fields of the engine (the `media_display_states` shape).
+        let Some(element) = self.element_map.get(&id) else {
+            return Ok(false);
+        };
+        crate::media::toggle_play(element, &mut self.context).map_err(|error| classify(&error))?;
+        Ok(true)
+    }
+
+    /// Seeks the media element at the D60 parser id to `time` seconds (the
+    /// D178 interaction seam — the controls' track ride it): the D172
+    /// seek shape rides verbatim (the clamp + the non-finite/unloaded
+    /// gates + the ended-clear); the element's queued events drain after
+    /// the transition (the D115 host-originated posture).
+    ///
+    /// An id that names no element in the D60 map fails closed `Ok(false)`
+    /// — the [`dispatch_click`](JsEngine::dispatch_click) shape. Fail-closed
+    /// on a tampered hidden field via the [`ScriptError`] taxonomy (the
+    /// D56 class).
+    pub fn media_seek(&mut self, id: usize, time: f64) -> Result<bool, ScriptError> {
+        // The element borrow (from the map) and the context borrow are
+        // disjoint fields of the engine (the `media_display_states` shape).
+        let Some(element) = self.element_map.get(&id) else {
+            return Ok(false);
+        };
+        crate::media::seek(element, time, &mut self.context).map_err(|error| classify(&error))?;
+        Ok(true)
+    }
+
     /// The canonical signature of the realm's current body content (D83):
     /// the equality key the windowed tick's sync step compares against the
     /// baseline the presented layout represents. An unchanged realm keeps
