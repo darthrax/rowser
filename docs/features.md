@@ -84,7 +84,7 @@ These are **engine** features; our job is to enable the right prefs, test, and c
 
 | # | Feature | Priority | Acceptance criteria / notes |
 |---|---|---|---|
-| M1 | Progressive `<audio>` / `<video>` playback | P0 | GStreamer; **verified VP8 + Opus WebM** in Servo 0.9.0 nightly; controls, seeking, loop, mute/volume |
+| M1 | Progressive `<audio>` / `<video>` playback | P0 | GStreamer; **verified VP8 + Opus WebM** in Servo 0.9.0 nightly; controls, seeking, loop, mute/volume — **the media element rendering v0 landed at leg 169 (D177)**: the layout identity + the display defaults + the sizing (`<video>` block 300×150; `<audio>` 300×28 bar with controls, hidden without) + the controls-bar paint surface riding the realm display state (the play/pause glyph + the progress track/fill + the time text); the interaction (hit → play/pause/seek) + the repaint cadence ride later legs |
 | M2 | Captions / subtitles (`<track>`, WebVTT) | P0 | Servo renders captions (0.8.0+); test styling/languages |
 | M3 | Fullscreen video, media keys, MediaSession | P1 | OS integration for play/pause/next; now-playing metadata |
 | M4 | Codec set: VP8/VP9/AV1, Opus/Vorbis, FLAC/WAV, MP3 | P0/P1 | Royalty-free first; ship GStreamer plugin set; verify each codec |
