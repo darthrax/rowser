@@ -76,10 +76,12 @@ pub enum DownloadState {
 }
 
 impl DownloadState {
-    /// The SQLite TEXT representation of the state (the store's private
-    /// wire shape — lowercase, from-scratch; the D97 from-scratch
-    /// primitives precedent — no external serialization).
-    fn as_db_str(&self) -> &'static str {
+    /// The lowercase wire vocabulary of the state (the D142 store's TEXT
+    /// shape — from-scratch, the D97 from-scratch primitives precedent —
+    /// no external serialization). The public seam (leg 171 — D179): the
+    /// control plane's downloads JSON rides the same tokens the store
+    /// writes, so the vocabulary has a single source.
+    pub fn as_str(&self) -> &'static str {
         match self {
             DownloadState::Initiated => "initiated",
             DownloadState::Running => "running",
@@ -151,7 +153,7 @@ impl Storage {
                     id,
                     url,
                     filename,
-                    DownloadState::Initiated.as_db_str(),
+                    DownloadState::Initiated.as_str(),
                     created_at
                 ],
             )
@@ -280,7 +282,7 @@ impl Storage {
                 "UPDATE downloads \
                  SET state = ?2, bytes_received = ?3, total_bytes = ?4, completed_at = ?5 \
                  WHERE id = ?1",
-                params![id, state.as_db_str(), bytes, total, completed],
+                params![id, state.as_str(), bytes, total, completed],
             )
             .map_err(|error| query_error("updating the download", error))?;
         Ok(())
@@ -887,6 +889,18 @@ mod tests {
             1,
             "the bookmark store survives the download operations"
         );
+    }
+
+    #[test]
+    fn should_map_the_state_vocabulary_when_the_wire_token_rides() {
+        // The control plane's downloads JSON rides the store's own state
+        // vocabulary (leg 171 — D179): the lowercase tokens are the single
+        // source (the D142 wire shape promoted to the public seam).
+        assert_eq!(DownloadState::Initiated.as_str(), "initiated");
+        assert_eq!(DownloadState::Running.as_str(), "running");
+        assert_eq!(DownloadState::Completed.as_str(), "completed");
+        assert_eq!(DownloadState::Failed.as_str(), "failed");
+        assert_eq!(DownloadState::Canceled.as_str(), "canceled");
     }
 
     #[test]
