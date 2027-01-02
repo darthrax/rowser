@@ -39,7 +39,7 @@ use rowser_css::Stylesheet;
 use rowser_dom::Document;
 use rowser_text::{LineBox, PlacedGlyph, TextDirection, font_metrics, layout_lines};
 
-use crate::box_tree::{BoxChild, InlineSegment, LayoutBox, RunIdentity, build};
+use crate::box_tree::{BoxChild, InlineSegment, LayoutBox, MediaBox, RunIdentity, build};
 use crate::style::{BoxStyle, Display, Position};
 use crate::values::{BorderStyle, Length, Side};
 
@@ -166,6 +166,10 @@ pub struct LaidBox {
     pub border_box: RectF,
     /// The box's content, in source order.
     pub children: Vec<LaidChild>,
+    /// The media element identity (the D177 media rendering shape — the
+    /// [`crate::box_tree::MediaBox`] carry-through): `Some` for a
+    /// `<video>`/`<audio>` box, `None` for every other box.
+    pub media: Option<MediaBox>,
 }
 
 /// The result of [`layout`]: the root box plus the document's total height.
@@ -727,6 +731,7 @@ pub(crate) fn layout_box_at(
             height: border_box_height,
         },
         children,
+        media: b.media.clone(),
     };
     let margin_top = style.margin.resolve(Side::Top, containing.width);
     let margin_bottom = style.margin.resolve(Side::Bottom, containing.width);
@@ -1200,6 +1205,7 @@ fn layout_row_strip(
             height,
         },
         children,
+        media: row.media.clone(),
     };
     Ok((laid, height))
 }
@@ -2586,5 +2592,38 @@ mod tests {
         };
         assert_close(absolute.border_box.x, 5.0, "left against the ICB");
         assert_close(absolute.border_box.y, 3.0, "top against the ICB");
+    }
+
+    #[test]
+    fn should_carry_the_media_identity_and_default_size_into_the_laid_tree() {
+        // The D177 carry-through: the laid tree keeps the media identity
+        // and the default video geometry (the paint + hit consumers read
+        // both off the laid box).
+        let result = layout_html("<body><video src=\"t.wav\"></video></body>", 640.0).unwrap();
+        let video = match &result.root.children[0] {
+            LaidChild::Block(block) => block,
+            other => panic!("expected the video block child, found {other:?}"),
+        };
+        assert_eq!(
+            video.media,
+            Some(MediaBox {
+                index: 1,
+                tag: "video".to_owned(),
+                controls: false,
+            }),
+            "the laid box keeps the media identity"
+        );
+        assert_close(video.border_box.width, 300.0, "the default video width");
+        assert_close(video.border_box.height, 150.0, "the default video height");
+        assert_close(
+            video.border_box.x,
+            0.0,
+            "the body flows at the viewport edge",
+        );
+        assert_close(
+            video.border_box.y,
+            0.0,
+            "the body flows at the viewport edge",
+        );
     }
 }

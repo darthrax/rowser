@@ -32,6 +32,7 @@ use rowser_layout::{
     Position, RectF, Side, TextContext,
 };
 use rowser_render::{Color, DisplayList, GlyphBitmap, PaintOp, Rect};
+use rowser_script::MediaDisplayState;
 use rowser_text::{PlacedGlyph, font_metrics, rasterize_glyph};
 
 use crate::form::{ToggleKind, toggle_kind};
@@ -91,13 +92,17 @@ const CARET: Color = Color::new(0, 95, 204, 255);
 /// text-editable run — the caret bar at `caret`'s character index (leg
 /// 33; `None` paints no caret). `checked` maps the toggled controls' run
 /// paths to their checked state (leg 25); a run without an entry paints
-/// its identity's seed checkedness.
+/// its identity's seed checkedness. `media_states` carries the realm's
+/// media display states (the D177 read seam): a media box's paint rides
+/// its state's glyph/progress/text; a box without state rides the
+/// default (paused, zero position, unknown duration).
 pub(crate) fn display_list(
     result: &LayoutResult,
     text: &TextContext<'_>,
     focus: Option<&[usize]>,
     checked: &BTreeMap<RunPath, bool>,
     caret: Option<usize>,
+    media_states: &[MediaDisplayState],
 ) -> Result<DisplayList, PaintError> {
     let mut list = DisplayList::new();
     list.push(PaintOp::Clear {
@@ -111,6 +116,7 @@ pub(crate) fn display_list(
         focus,
         checked,
         caret,
+        media_states,
         &mut Vec::new(),
         true,
     )?;
@@ -128,6 +134,7 @@ pub(crate) fn display_list(
             entry.focus,
             checked,
             caret,
+            media_states,
             &mut entry.path,
             false,
         )?;
@@ -197,9 +204,22 @@ fn paint_box(
     focus: Option<&[usize]>,
     checked: &BTreeMap<RunPath, bool>,
     caret: Option<usize>,
+    media_states: &[MediaDisplayState],
     path: &mut Vec<usize>,
     skip_positioned: bool,
 ) -> Result<(), PaintError> {
+    // The media hook (leg 169, D177): a media box's chrome stands in for
+    // the generic box paint — the realm display state rides the controls
+    // bar; the fallback content does not paint in v0 (the recorded
+    // refinement).
+    if laid.media.is_some() {
+        let state = laid
+            .media
+            .as_ref()
+            .and_then(|media| media_states.iter().find(|s| s.id == media.index));
+        crate::media_paint::paint_media_box(list, laid, state);
+        return Ok(());
+    }
     let style = &laid.style;
     // Background over the border box (the initial `background-clip` is
     // `border-box`); transparent backgrounds paint nothing.
@@ -232,6 +252,7 @@ fn paint_box(
                     rest,
                     checked,
                     caret,
+                    media_states,
                     path,
                     skip_positioned,
                 )?;
@@ -723,7 +744,7 @@ fn border_px(style: &BoxStyle, side: Side) -> f32 {
 
 /// Pixel-snaps a layout rectangle and pushes a [`PaintOp::FillRect`] unless
 /// it snaps to nothing (D23: the paint model is integer px).
-fn push_snapped(list: &mut DisplayList, rect: RectF, color: Color) {
+pub(crate) fn push_snapped(list: &mut DisplayList, rect: RectF, color: Color) {
     if let Some(rect) = snapped(rect) {
         list.push(PaintOp::FillRect { rect, color });
     }
@@ -827,8 +848,173 @@ mod tests {
     /// Builds the display list for `html` without focus or toggles
     /// (panics on the impossible raster-seam failure).
     fn list_of(html: &str) -> DisplayList {
-        display_list(&layout(html), &TEXT, None, &BTreeMap::new(), None)
+        display_list(&layout(html), &TEXT, None, &BTreeMap::new(), None, &[])
             .expect("the fixture font must rasterize")
+    }
+
+    /// Builds the display list for `html` with the given media display
+    /// states riding (the D177 media rendering shape).
+    fn list_of_media(html: &str, states: &[MediaDisplayState]) -> DisplayList {
+        display_list(&layout(html), &TEXT, None, &BTreeMap::new(), None, states)
+            .expect("the fixture font must rasterize")
+    }
+
+    // --- The media element rendering (leg 169, D177) ------------------------
+    //
+    // The display-list glue rides the media boxes' realm display states
+    // through the media paint layer: the video area placeholder, the
+    // controls bar (the play/pause glyph + the progress track/fill + the
+    // time text). The geometry pins are the D177 design set (the bar
+    // rides the box's bottom 28 px; the button zone 4+20; the track
+    // 6 px centred; the time text at scale 2, right-aligned).
+
+    #[test]
+    fn should_paint_a_video_box_with_its_dark_area_and_controls_bar() {
+        let list = list_of_media(
+            "<video controls></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 0.0,
+                duration: Some(10.0),
+            }],
+        );
+        let black = Color::new(0, 0, 0, 255);
+        assert!(
+            fills_with(&list, black).contains(&Rect::new(0, 0, 300, 150)),
+            "the video area placeholder covers the border box"
+        );
+        let bar = Color::new(40, 40, 40, 255);
+        assert!(
+            fills_with(&list, bar).contains(&Rect::new(0, 122, 300, 28)),
+            "the controls bar rides the box's bottom 28 px"
+        );
+        let track = Color::new(100, 100, 100, 255);
+        assert!(
+            fills_with(&list, track).contains(&Rect::new(28, 133, 176, 6)),
+            "the progress track rides between the button zone and the time text"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_pause_glyph_when_playing() {
+        let list = list_of_media(
+            "<video controls></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: false,
+                current_time: 0.0,
+                duration: Some(10.0),
+            }],
+        );
+        let white = Color::new(255, 255, 255, 255);
+        let fills = fills_with(&list, white);
+        assert!(
+            fills.contains(&Rect::new(10, 130, 3, 12))
+                && fills.contains(&Rect::new(15, 130, 3, 12)),
+            "the pause glyph rides two vertical bars in the button zone"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_play_triangle_when_paused() {
+        let list = list_of_media(
+            "<video controls></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 0.0,
+                duration: Some(10.0),
+            }],
+        );
+        let white = Color::new(255, 255, 255, 255);
+        let strips: Vec<Rect> = fills_with(&list, white)
+            .into_iter()
+            .filter(|r| r.height == 1 && r.x == 9)
+            .collect();
+        assert_eq!(strips.len(), 11, "the scanline triangle rides 11 strips");
+        assert!(
+            strips.contains(&Rect::new(9, 136, 10, 1)),
+            "the triangle's middle row reaches full width"
+        );
+    }
+
+    #[test]
+    fn should_fill_the_progress_by_the_time_fraction() {
+        let list = list_of_media(
+            "<video controls></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 5.0,
+                duration: Some(10.0),
+            }],
+        );
+        let white = Color::new(255, 255, 255, 255);
+        assert!(
+            fills_with(&list, white).contains(&Rect::new(28, 133, 88, 6)),
+            "the half-position fills half the track"
+        );
+    }
+
+    #[test]
+    fn should_paint_an_audio_bar_over_its_whole_box() {
+        let list = list_of_media(
+            "<audio controls></audio>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 0.0,
+                duration: Some(1.0),
+            }],
+        );
+        let bar = Color::new(40, 40, 40, 255);
+        assert!(
+            fills_with(&list, bar).contains(&Rect::new(0, 0, 300, 28)),
+            "the audio bar is the whole box"
+        );
+        let black = Color::new(0, 0, 0, 255);
+        assert!(
+            fills_with(&list, black).is_empty(),
+            "the audio box has no video area"
+        );
+    }
+
+    #[test]
+    fn should_ride_the_default_state_when_no_display_state_rides() {
+        let list = list_of_media("<video controls></video>", &[]);
+        let black = Color::new(0, 0, 0, 255);
+        let bar = Color::new(40, 40, 40, 255);
+        assert!(
+            fills_with(&list, black).contains(&Rect::new(0, 0, 300, 150)),
+            "the video area rides without state"
+        );
+        assert!(
+            fills_with(&list, bar).contains(&Rect::new(0, 122, 300, 28)),
+            "the controls bar rides without state"
+        );
+        let white = Color::new(255, 255, 255, 255);
+        assert!(
+            fills_with(&list, white)
+                .iter()
+                .any(|r| r.height == 1 && r.x == 9),
+            "the default state rides the paused glyph"
+        );
+    }
+
+    #[test]
+    fn should_skip_the_generic_box_paint_for_a_media_box() {
+        // The media chrome stands in for the generic box paint: a CSS
+        // background on the video does not ride (the recorded refinement).
+        let list = list_of_media(
+            "<style>video { background: red }</style><video controls></video>",
+            &[],
+        );
+        let red = Color::new(255, 0, 0, 255);
+        assert!(
+            fills_with(&list, red).is_empty(),
+            "the media chrome stands in for the generic box paint"
+        );
     }
 
     #[test]
@@ -993,8 +1179,15 @@ mod tests {
              <div class=\"a\"><a href=\"basic.html\">AB</a></div>";
         let result = layout(html);
         // div.a (child 0) > inline (child 0) > segment 0 > run 0.
-        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 0]), &BTreeMap::new(), None)
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&[0, 0, 0, 0]),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert_eq!(
             ring_strips(&list).len(),
             4,
@@ -1185,8 +1378,15 @@ mod tests {
     #[test]
     fn should_paint_a_focus_ring_around_the_focused_run() {
         let result = layout(RING_HTML);
-        let list = display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new(), None)
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&ring_path()),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         // Fragment (20, 20, 17.6, 16.0) -> ring strips, snapped:
         // top (19, 19, 19, 1), right (37, 20, 1, 16),
         // bottom (19, 36, 19, 1), left (19, 20, 1, 16).
@@ -1206,18 +1406,25 @@ mod tests {
         // The default path is unchanged: no focus -> no ring strips (the
         // byte-compared gate references cover the pixel side).
         let result = layout(RING_HTML);
-        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), None)
+        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), None, &[])
             .expect("the fixture font must rasterize");
         assert!(ring_strips(&list).is_empty(), "no ring without focus");
         // An invalid focus path (no such child) must not panic or paint.
-        let invalid = display_list(&result, &TEXT, Some(&[0, 9, 0]), &BTreeMap::new(), None)
-            .expect("the fixture font must rasterize");
+        let invalid = display_list(
+            &result,
+            &TEXT,
+            Some(&[0, 9, 0]),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&invalid).is_empty(),
             "an invalid path paints no ring"
         );
         // A path ending at a block child (never a run) paints no ring.
-        let truncated = display_list(&result, &TEXT, Some(&[0]), &BTreeMap::new(), None)
+        let truncated = display_list(&result, &TEXT, Some(&[0]), &BTreeMap::new(), None, &[])
             .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&truncated).is_empty(),
@@ -1233,8 +1440,15 @@ mod tests {
             "<body><style>div { width: 40px }</style>\
              <div>AB <span>AB AB</span></div></body>",
         );
-        let list = display_list(&result, &TEXT, Some(&[0, 0, 0, 1]), &BTreeMap::new(), None)
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&[0, 0, 0, 1]),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert_eq!(
             ring_strips(&list).len(),
             8,
@@ -1253,6 +1467,7 @@ mod tests {
             Some(&[0, 0, 0, 0, 0]),
             &BTreeMap::new(),
             None,
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert_eq!(ring_strips(&list).len(), 4, "one fragment, four strips");
@@ -1262,9 +1477,16 @@ mod tests {
     fn should_rasterize_the_focus_ring_pixels() {
         let result = layout(RING_HTML);
         let mut fb = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, Some(&ring_path()), &BTreeMap::new(), None)
-            .expect("the fixture font must rasterize")
-            .rasterize(&mut fb);
+        display_list(
+            &result,
+            &TEXT,
+            Some(&ring_path()),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .expect("the fixture font must rasterize")
+        .rasterize(&mut fb);
         let ring = ring_color();
         // One pixel inside each strip (the strips sit outside the fragment).
         assert_eq!(fb.pixel(19, 19), Some(ring), "top strip");
@@ -1275,7 +1497,7 @@ mod tests {
         assert_eq!(fb.pixel(18, 19), Some(Color::WHITE));
         // Without focus the same pixel is blank.
         let mut blank = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, None, &BTreeMap::new(), None)
+        display_list(&result, &TEXT, None, &BTreeMap::new(), None, &[])
             .expect("the fixture font must rasterize")
             .rasterize(&mut blank);
         assert_eq!(blank.pixel(19, 19), Some(Color::WHITE));
@@ -1350,7 +1572,7 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0], true);
         let result = layout("<body><input type=\"checkbox\"></body>");
-        let list = display_list(&result, &TEXT, None, &toggles, None)
+        let list = display_list(&result, &TEXT, None, &toggles, None, &[])
             .expect("the fixture font must rasterize");
         assert!(
             box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
@@ -1359,7 +1581,7 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0], false);
         let result = layout("<body><input type=\"checkbox\" checked></body>");
-        let list = display_list(&result, &TEXT, None, &toggles, None)
+        let list = display_list(&result, &TEXT, None, &toggles, None, &[])
             .expect("the fixture font must rasterize");
         assert_eq!(
             box_strips(&list).len(),
@@ -1375,7 +1597,7 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0, 0], true);
         let result = layout("<body><div><input type=\"checkbox\"></div></body>");
-        let list = display_list(&result, &TEXT, None, &toggles, None)
+        let list = display_list(&result, &TEXT, None, &toggles, None, &[])
             .expect("the fixture font must rasterize");
         assert!(
             box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
@@ -1606,8 +1828,15 @@ mod tests {
         // Caret 0: the value's start — the bar sits at the group's left
         // edge (x 0), over the content area (y 0..16).
         let result = layout(CARET_HTML);
-        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(0))
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&CARET_PATH),
+            &BTreeMap::new(),
+            Some(0),
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert!(
             list.ops().contains(&PaintOp::FillRect {
                 rect: Rect::new(0, 0, 1, 16),
@@ -1619,8 +1848,15 @@ mod tests {
         // Caret 1: between A and B — the bar sits at the A advance point
         // (8.0 px), one px wide. (The ring's right strip snaps to x 17,
         // so the two never collide at this position.)
-        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(1))
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&CARET_PATH),
+            &BTreeMap::new(),
+            Some(1),
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert!(
             list.ops().contains(&PaintOp::FillRect {
                 rect: Rect::new(8, 0, 1, 16),
@@ -1637,8 +1873,15 @@ mod tests {
         // A (byte 2, not byte 1) — the bar sits at the A pen (8.8 floors
         // to 8). The caret index counts characters, like FormState.
         let result = layout("<body><input type=\"text\" value=\"äAB\"></body>");
-        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(1))
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&CARET_PATH),
+            &BTreeMap::new(),
+            Some(1),
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert!(
             list.ops().contains(&PaintOp::FillRect {
                 rect: Rect::new(8, 0, 1, 16),
@@ -1654,8 +1897,15 @@ mod tests {
         // D45's box: the caret sits inside the 1 px ring (the box
         // fragment's interior), spanning the ring's inner height.
         let result = layout("<body><input></body>");
-        let list = display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(0))
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&CARET_PATH),
+            &BTreeMap::new(),
+            Some(0),
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert!(
             list.ops().contains(&PaintOp::FillRect {
                 rect: Rect::new(1, 1, 1, 14),
@@ -1677,16 +1927,24 @@ mod tests {
             Some(&ring_path()),
             &BTreeMap::new(),
             Some(0),
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert_eq!(ring_strips(&list).len(), 4, "the ring only, no caret bar");
         // No focus: the caret is unrouted (the ring's routing gates it).
-        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), Some(0))
+        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), Some(0), &[])
             .expect("the fixture font must rasterize");
         assert!(ring_strips(&list).is_empty(), "no focus: no caret");
         // An invalid focus path paints nothing either.
-        let list = display_list(&result, &TEXT, Some(&[0, 9, 0]), &BTreeMap::new(), Some(0))
-            .expect("the fixture font must rasterize");
+        let list = display_list(
+            &result,
+            &TEXT,
+            Some(&[0, 9, 0]),
+            &BTreeMap::new(),
+            Some(0),
+            &[],
+        )
+        .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&list).is_empty(),
             "an invalid path paints nothing"
@@ -1699,9 +1957,16 @@ mod tests {
         // pixels are unambiguous — inside the ring at (1, 1, 1, 14).
         let result = layout("<body><input></body>");
         let mut fb = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, Some(&CARET_PATH), &BTreeMap::new(), Some(0))
-            .expect("the fixture font must rasterize")
-            .rasterize(&mut fb);
+        display_list(
+            &result,
+            &TEXT,
+            Some(&CARET_PATH),
+            &BTreeMap::new(),
+            Some(0),
+            &[],
+        )
+        .expect("the fixture font must rasterize")
+        .rasterize(&mut fb);
         let caret = caret_color();
         assert_eq!(fb.pixel(1, 8), Some(caret), "the caret bar inside the ring");
         // The box interior beside the bar stays the canvas.

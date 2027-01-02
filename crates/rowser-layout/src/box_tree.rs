@@ -46,6 +46,25 @@ pub struct LayoutBox {
     pub style: BoxStyle,
     /// The box's content, in source order.
     pub children: Vec<BoxChild>,
+    /// The media element identity (the D177 media rendering shape): `Some`
+    /// for a `<video>`/`<audio>` box, `None` for every other box.
+    pub media: Option<MediaBox>,
+}
+
+/// The media element identity of a layout box (the D177 media rendering
+/// shape): the D60 parser-assigned element id (the identity token the
+/// windowed UI pairs against — the same token the hit-run identities and
+/// the realm element map ride; stable under DOM mutations, unlike a
+/// tree-order counter) + the tag + the `controls` flag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaBox {
+    /// The D60 parser-assigned element id.
+    pub index: usize,
+    /// The element's tag (`"video"` or `"audio"`).
+    pub tag: String,
+    /// Whether the element carries the `controls` attribute (the controls
+    /// bar rides it).
+    pub controls: bool,
 }
 
 /// One content slot of a [`LayoutBox`]: a nested block box, or a group of
@@ -206,6 +225,7 @@ pub fn build(document: &Document, sheet: &Stylesheet) -> LayoutBox {
             LayoutBox {
                 style: root,
                 children,
+                media: None,
             }
         }
     }
@@ -250,7 +270,23 @@ fn build_element(
         &mut group,
     );
     group.flush_to(&mut children);
-    LayoutBox { style, children }
+    // The D177 media shape: a `<video>`/`<audio>` box carries its media
+    // identity (the D60 parser-id token + the tag + the controls flag);
+    // every other box rides `None`.
+    let media = if element.name == "video" || element.name == "audio" {
+        Some(MediaBox {
+            index: element.id,
+            tag: element.name.clone(),
+            controls: element.attribute("controls").is_some(),
+        })
+    } else {
+        None
+    };
+    LayoutBox {
+        style,
+        children,
+        media,
+    }
 }
 
 /// Walks `nodes` into `out` and the group's pending parts: block-level
@@ -658,6 +694,7 @@ fn group_runs(parts: Vec<PendingPart>) -> Vec<InlineRun> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::values::Length;
     use rowser_dom::parse;
     use rowser_render::Color;
 
@@ -1838,6 +1875,88 @@ mod tests {
             input_types(runs),
             vec![Some("submit"), Some("button")],
             "the button type rides; missing defaults to submit"
+        );
+    }
+
+    #[test]
+    fn should_give_a_video_element_a_block_box_with_its_media_identity() {
+        // The D177 media shape: `<video>` rides a block box at its default
+        // size, carrying the media identity (the D60 parser-id token +
+        // the tag + the controls flag).
+        let root = build_html("<body><video src=\"t.wav\"></video></body>");
+        let video = first_block(&root);
+        assert_eq!(
+            video.media,
+            Some(MediaBox {
+                index: 1,
+                tag: "video".to_owned(),
+                controls: false,
+            }),
+            "the video box carries its media identity (the parser id token)"
+        );
+        assert_eq!(
+            video.style.width,
+            Length::Px(300.0),
+            "the default video width"
+        );
+        assert_eq!(
+            video.style.height,
+            Length::Px(150.0),
+            "the default video height"
+        );
+    }
+
+    #[test]
+    fn should_hide_an_audio_element_without_controls_from_the_box_tree() {
+        // The HTML/UA shape: a controls-less `<audio>` lands no box.
+        let root = build_html("<body><audio src=\"t.wav\"></audio></body>");
+        assert!(
+            root.children.is_empty(),
+            "a controls-less `<audio>` lands no box (the display: none shape)"
+        );
+    }
+
+    #[test]
+    fn should_attach_the_controls_flag_to_an_audio_bar_identity() {
+        let root = build_html("<body><audio src=\"t.wav\" controls></audio></body>");
+        let audio = first_block(&root);
+        assert_eq!(
+            audio.media,
+            Some(MediaBox {
+                index: 1,
+                tag: "audio".to_owned(),
+                controls: true,
+            }),
+            "the audio bar identity carries the controls flag"
+        );
+        assert_eq!(
+            audio.style.height,
+            Length::Px(28.0),
+            "the bar-height default"
+        );
+    }
+
+    #[test]
+    fn should_nest_media_identities_by_document_order() {
+        // The identity token is the parser id — stable under nesting (the
+        // D60 shape; no tree-order counter to shift).
+        let root =
+            build_html("<body><div><video src=\"v\"></video></div><audio controls></audio></body>");
+        let div = first_block(&root);
+        let video = first_block(div);
+        assert_eq!(
+            video.media.as_ref().map(|media| media.index),
+            Some(2),
+            "the nested video keeps its parser id (2 — the div rides 1)"
+        );
+        let audio = match &root.children[1] {
+            BoxChild::Block(block) => block,
+            other => panic!("expected the audio block child, found {other:?}"),
+        };
+        assert_eq!(
+            audio.media.as_ref().map(|media| media.index),
+            Some(3),
+            "the sibling audio rides the next parser id (3)"
         );
     }
 }

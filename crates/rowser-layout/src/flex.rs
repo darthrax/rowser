@@ -210,6 +210,7 @@ fn collect_flex_items<'a>(children: &'a [BoxChild], container: &BoxStyle) -> Vec
                     ..BoxStyle::default()
                 },
                 children: vec![BoxChild::Inline(segments.clone())],
+                media: None,
             }))),
         })
         .collect()

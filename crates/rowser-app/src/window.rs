@@ -5050,10 +5050,11 @@ impl WindowApp {
     /// Rebuilds the display list with the current focus, caret, and
     /// checked state and re-presents it (leg 25: the focus ring, the
     /// control boxes, and the toggles all live in the display list;
-    /// leg 33: so does the caret glyph). Keeps the last frame on failure
-    /// (the D26 degrade policy — the build-time rasterization of the same
-    /// content already succeeded, so a failure signals an internal
-    /// inconsistency, D35).
+    /// leg 33: so does the caret glyph; leg 169, D177: the realm's media
+    /// display states ride the media boxes' controls bars). Keeps the
+    /// last frame on failure (the D26 degrade policy — the build-time
+    /// rasterization of the same content already succeeded, so a failure
+    /// signals an internal inconsistency, D35).
     fn repaint(&mut self) {
         let Some(page) = self.page.as_mut() else {
             return;
@@ -5068,11 +5069,27 @@ impl WindowApp {
             .focus
             .focused()
             .and_then(|path| self.form.caret_at(path));
+        // The media display states (leg 169, D177): the realm's read seam
+        // rides the repaint; a realm failure degrades to the default
+        // state (the D26 posture — the frame keeps painting).
+        let media_states = match self.script.as_mut() {
+            Some(script) => match script.media_display_states() {
+                Ok(states) => states,
+                Err(err) => {
+                    eprintln!(
+                        "rowser-app: the repaint could not read the media display states ({err})"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
         if let Err(err) = page.rebuild(
             self.focus.focused().map(Vec::as_slice),
             self.form.checked(),
             caret,
             &text,
+            &media_states,
         ) {
             eprintln!("rowser-app: repaint failed ({err}); keeping the last frame");
             return;
@@ -17364,6 +17381,50 @@ mod tests {
             eval_app(&mut app, "document.getElementById('v').paused"),
             ScriptValue::Boolean(true),
             "the element rides paused after the metadata (no autoplay)"
+        );
+    }
+
+    #[test]
+    fn should_render_a_controls_video_page_with_its_live_state() {
+        // The D177 end-to-end shape: the tick drives the data-url WAV
+        // load (the D173 feed — duration 1.0, paused, zero position); the
+        // repaint rides the realm's display state through the media paint
+        // layer into the framebuffer (the video area + the controls
+        // bar's glyph/track/text).
+        let mut app = app_over(&format!(
+            "<video controls src=\"{}\"></video>",
+            data_url_wav()
+        ));
+        app.tick_scripts_at(0);
+        app.repaint();
+        let black = Color::new(0, 0, 0, 255);
+        assert_eq!(
+            app.framebuffer.pixel(150, 60),
+            Some(black),
+            "the video area placeholder covers the box"
+        );
+        let bar = Color::new(40, 40, 40, 255);
+        assert_eq!(
+            app.framebuffer.pixel(150, 125),
+            Some(bar),
+            "the controls bar rides the box's bottom 28 px"
+        );
+        let track = Color::new(100, 100, 100, 255);
+        assert_eq!(
+            app.framebuffer.pixel(100, 135),
+            Some(track),
+            "the progress track rides between the button zone and the text"
+        );
+        let white = Color::new(255, 255, 255, 255);
+        assert_eq!(
+            app.framebuffer.pixel(10, 135),
+            Some(white),
+            "the paused state rides the play glyph's triangle"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(264, 131),
+            Some(white),
+            "the known duration rides the time text (the '0' of 0:01)"
         );
     }
 

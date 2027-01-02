@@ -19,6 +19,7 @@ use rowser_css::{Stylesheet, stylesheet_from_document};
 use rowser_dom::{Document, parse};
 use rowser_layout::{LayoutError, LayoutResult, TextContext, layout, layout_tree, set_run_text};
 use rowser_render::{DisplayList, Framebuffer};
+use rowser_script::MediaDisplayState;
 
 use crate::hit::RunPath;
 use crate::page::{PaintError, display_list};
@@ -105,9 +106,10 @@ impl Page {
         checked: &BTreeMap<RunPath, bool>,
         caret: Option<usize>,
         text: &TextContext<'_>,
+        media_states: &[MediaDisplayState],
     ) -> Result<(), ContentError> {
-        let list =
-            display_list(&self.result, text, focus, checked, caret).map_err(ContentError::Paint)?;
+        let list = display_list(&self.result, text, focus, checked, caret, media_states)
+            .map_err(ContentError::Paint)?;
         self.list = list;
         Ok(())
     }
@@ -129,7 +131,11 @@ impl Page {
     ) -> Result<(), ContentError> {
         let result =
             layout(&document, &self.sheet, width as f32, text).map_err(ContentError::Layout)?;
-        let list = display_list(&result, text, None, &BTreeMap::new(), None)
+        // The structural rebuild rides the default media state (the D177
+        // recorded refinement): the live realm state rides the repaint
+        // seam ([`Page::rebuild`]); the playback cadence (the next leg)
+        // keeps the live state fresh while playing.
+        let list = display_list(&result, text, None, &BTreeMap::new(), None, &[])
             .map_err(ContentError::Paint)?;
         self.content_height = result.height_px;
         self.result = result;
@@ -165,8 +171,10 @@ impl Page {
             }
         }
         let result = layout_tree(&tree, width as f32, text).map_err(ContentError::Layout)?;
+        // The structural rebuild rides the default media state (the D177
+        // recorded refinement — the live state rides [`Page::rebuild`]).
         let list =
-            display_list(&result, text, focus, checked, caret).map_err(ContentError::Paint)?;
+            display_list(&result, text, focus, checked, caret, &[]).map_err(ContentError::Paint)?;
         self.content_height = result.height_px;
         self.result = result;
         self.list = list;
@@ -180,8 +188,8 @@ pub(crate) fn build(html: &str, width: u32, text: &TextContext<'_>) -> Result<Pa
     let document = parse(html);
     let sheet = stylesheet_from_document(&document);
     let result = layout(&document, &sheet, width as f32, text).map_err(ContentError::Layout)?;
-    let list =
-        display_list(&result, text, None, &BTreeMap::new(), None).map_err(ContentError::Paint)?;
+    let list = display_list(&result, text, None, &BTreeMap::new(), None, &[])
+        .map_err(ContentError::Paint)?;
     let content_height = result.height_px;
     Ok(Page {
         document,
@@ -525,15 +533,21 @@ mod tests {
     fn should_rebuild_the_list_when_focus_changes() {
         let mut page = build(RING_HTML, 640, &fixture_text()).expect("the pipeline must not fail");
         let unfocused: Vec<_> = page.list.ops().to_vec();
-        page.rebuild(Some(&RING_PATH), &BTreeMap::new(), None, &fixture_text())
-            .expect("the rebuild must not fail");
+        page.rebuild(
+            Some(&RING_PATH),
+            &BTreeMap::new(),
+            None,
+            &fixture_text(),
+            &[],
+        )
+        .expect("the rebuild must not fail");
         assert_ne!(
             page.list.ops(),
             unfocused.as_slice(),
             "the focus ring changes the list"
         );
         // Rebuilding without focus restores the original list exactly.
-        page.rebuild(None, &BTreeMap::new(), None, &fixture_text())
+        page.rebuild(None, &BTreeMap::new(), None, &fixture_text(), &[])
             .expect("the rebuild must not fail");
         assert_eq!(page.list.ops(), unfocused.as_slice());
     }
@@ -695,12 +709,12 @@ mod tests {
         // Toggling it off drops the mark.
         let mut toggles = BTreeMap::new();
         toggles.insert(CHECKBOX_PATH.to_vec(), false);
-        page.rebuild(None, &toggles, None, &fixture_text())
+        page.rebuild(None, &toggles, None, &fixture_text(), &[])
             .expect("the rebuild must not fail");
         assert_eq!(fill_rects(&page), 4, "the unchecked box has no mark");
         assert_ne!(page.list.ops(), seed.as_slice());
         // Without the toggle the seed rules again — the list restores.
-        page.rebuild(None, &BTreeMap::new(), None, &fixture_text())
+        page.rebuild(None, &BTreeMap::new(), None, &fixture_text(), &[])
             .expect("the rebuild must not fail");
         assert_eq!(page.list.ops(), seed.as_slice());
     }
@@ -783,6 +797,7 @@ mod tests {
             &BTreeMap::new(),
             Some(1),
             &fixture_text(),
+            &[],
         )
         .expect("the rebuild must not fail");
         assert_ne!(
@@ -792,9 +807,15 @@ mod tests {
         );
         // Without the caret the focus ring only; without focus the built
         // list restores exactly (the default path is unchanged).
-        page.rebuild(Some(&INPUT_PATH), &BTreeMap::new(), None, &fixture_text())
-            .expect("the rebuild must not fail");
-        page.rebuild(None, &BTreeMap::new(), None, &fixture_text())
+        page.rebuild(
+            Some(&INPUT_PATH),
+            &BTreeMap::new(),
+            None,
+            &fixture_text(),
+            &[],
+        )
+        .expect("the rebuild must not fail");
+        page.rebuild(None, &BTreeMap::new(), None, &fixture_text(), &[])
             .expect("the rebuild must not fail");
         assert_eq!(page.list.ops(), no_caret.as_slice());
     }

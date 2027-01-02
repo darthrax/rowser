@@ -365,6 +365,40 @@ impl JsEngine {
             .ok_or_else(|| ScriptError::Engine(format!("no media element at index {which}")))
     }
 
+    /// The display states of every hydrated media element (the D177
+    /// display-read seam — the controls-rendering read side): one record
+    /// per `<audio>`/`<video>` element in the D60 element map, in parser-id
+    /// (document) order. The records carry the D60 parser-id token the
+    /// layout/hit identities pair against — stable across DOM mutations
+    /// (the D172 which-th enumeration the feed seams ride is a separate
+    /// shape). Fail-closed on a tampered hidden field (the D56 class).
+    pub fn media_display_states(
+        &mut self,
+    ) -> Result<Vec<crate::media::MediaDisplayState>, ScriptError> {
+        let mut ids: Vec<usize> = self.element_map.keys().copied().collect();
+        ids.sort_unstable();
+        let mut states = Vec::new();
+        for id in ids {
+            // The element borrow (from the map) and the context borrow are
+            // disjoint fields of the engine.
+            let Some(element) = self.element_map.get(&id) else {
+                continue;
+            };
+            if let Some((paused, current_time, duration)) =
+                crate::media::read_display_state(element, &mut self.context)
+                    .map_err(|error| classify(&error))?
+            {
+                states.push(crate::media::MediaDisplayState {
+                    id,
+                    paused,
+                    current_time,
+                    duration,
+                });
+            }
+        }
+        Ok(states)
+    }
+
     /// The canonical signature of the realm's current body content (D83):
     /// the equality key the windowed tick's sync step compares against the
     /// baseline the presented layout represents. An unchanged realm keeps

@@ -38,6 +38,7 @@ mod default_page;
 mod form;
 mod hit;
 mod media;
+mod media_paint;
 mod page;
 mod render_page;
 mod sample;

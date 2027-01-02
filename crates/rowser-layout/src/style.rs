@@ -380,6 +380,30 @@ pub fn compute_style(
         font_family: parent.font_family.clone(),
         ..BoxStyle::default()
     };
+    // The D177 media shape (the tag defaults + the attribute hints — the
+    // declaration loop below overrides in cascade order): `<video>`
+    // defaults to a block box at the HTML spec's default video
+    // presentation size; `<audio>` is hidden without `controls` (the
+    // HTML/UA shape) and rides the controls-bar box with it. The
+    // width/height attributes ride as presentational hints (integer px,
+    // non-negative) between the defaults and the author cascade.
+    match element.name.as_str() {
+        "video" => {
+            style.display = Display::Block;
+            style.width = media_hint(element, "width", MEDIA_VIDEO_WIDTH);
+            style.height = media_hint(element, "height", MEDIA_VIDEO_HEIGHT);
+        }
+        "audio" => {
+            if element.attribute("controls").is_some() {
+                style.display = Display::Block;
+                style.width = media_hint(element, "width", MEDIA_AUDIO_WIDTH);
+                style.height = media_hint(element, "height", MEDIA_BAR_HEIGHT);
+            } else {
+                style.display = Display::None;
+            }
+        }
+        _ => {}
+    }
     // The `style` attribute's declaration list (leg 80, D88); absent or
     // empty, the cascade is sheet-only.
     let inline = match element.attribute("style") {
@@ -390,6 +414,31 @@ pub fn compute_style(
         style.apply(&declaration.name, &declaration.value, parent);
     }
     style
+}
+
+/// The D177 media default sizes (the design values): the `<video>` box
+/// rides the HTML spec's default video presentation size (300x150); the
+/// `<audio controls>` box rides the controls-bar height (the band's 28 px
+/// aesthetic — the browser's taller audio-bar chrome is a recorded
+/// refinement).
+const MEDIA_VIDEO_WIDTH: f32 = 300.0;
+const MEDIA_VIDEO_HEIGHT: f32 = 150.0;
+const MEDIA_AUDIO_WIDTH: f32 = 300.0;
+const MEDIA_BAR_HEIGHT: f32 = 28.0;
+
+/// One media presentational hint: the `width`/`height` attribute rides as
+/// a non-negative integer px length; absent or unparsable, the default
+/// rides (the D177 posture — the fractional/`px`-suffixed attribute shapes
+/// ride a recorded refinement).
+fn media_hint(element: &Element, name: &str, default: f32) -> Length {
+    match element
+        .attribute(name)
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .filter(|value| *value >= 0)
+    {
+        Some(value) => Length::Px(value as f32),
+        None => Length::Px(default),
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +916,118 @@ mod tests {
         let ancestors: Vec<&Element> = Vec::new();
         let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
         assert_eq!(style.color, Color::new(0, 0, 255, 255));
+    }
+
+    /// Builds an element with the given attributes (the D177 media-default
+    /// pins need attribute carriers the `class`-only helper lacks).
+    fn element_with_attrs(name: &str, attrs: &[(&str, &str)]) -> Element {
+        Element {
+            name: name.to_owned(),
+            id: 0,
+            attributes: attrs
+                .iter()
+                .map(|(name, value)| rowser_dom::Attribute {
+                    name: (*name).to_owned(),
+                    value: (*value).to_owned(),
+                })
+                .collect(),
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn should_give_a_video_element_a_block_display_and_its_default_size() {
+        // The D177 media shape: `<video>` defaults to a block box at the
+        // HTML spec's default video presentation size (300x150).
+        let sheet = rowser_css::parse("");
+        let element = element_with_attrs("video", &[]);
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.display, Display::Block, "`<video>` rides a block box");
+        assert_eq!(style.width, Length::Px(300.0), "the default video width");
+        assert_eq!(style.height, Length::Px(150.0), "the default video height");
+    }
+
+    #[test]
+    fn should_hide_an_audio_element_without_controls() {
+        // The HTML/UA shape: `<audio>` without `controls` is not rendered.
+        let sheet = rowser_css::parse("");
+        let element = element_with_attrs("audio", &[]);
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(
+            style.display,
+            Display::None,
+            "a controls-less `<audio>` hides"
+        );
+    }
+
+    #[test]
+    fn should_give_an_audio_element_with_controls_its_bar_size() {
+        // `<audio controls>` renders as its controls-bar box (the v0 bar
+        // height — the design value rides the constant).
+        let sheet = rowser_css::parse("");
+        let element = element_with_attrs("audio", &[("controls", "")]);
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(
+            style.display,
+            Display::Block,
+            "`<audio controls>` rides a block box"
+        );
+        assert_eq!(style.width, Length::Px(300.0), "the audio bar width");
+        assert_eq!(style.height, Length::Px(28.0), "the audio bar height");
+    }
+
+    #[test]
+    fn should_ride_the_width_and_height_attributes_as_presentational_hints() {
+        // The HTML shape: the width/height attributes are presentational
+        // hints (integer px) between the defaults and the author cascade.
+        let sheet = rowser_css::parse("");
+        let element = element_with_attrs("video", &[("width", "640"), ("height", "360")]);
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(style.width, Length::Px(640.0), "the width attribute rides");
+        assert_eq!(
+            style.height,
+            Length::Px(360.0),
+            "the height attribute rides"
+        );
+        // A non-integer attribute value falls through to the default.
+        let element = element_with_attrs("video", &[("width", "abc")]);
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(
+            style.width,
+            Length::Px(300.0),
+            "an unparsable width rides the default"
+        );
+    }
+
+    #[test]
+    fn should_let_author_declarations_override_the_media_defaults() {
+        // The cascade shape: author declarations (the inline tier rides
+        // highest) outrank the media tag defaults + the attribute hints.
+        let sheet = rowser_css::parse("");
+        let element = element_with_style("video", "width: 100px; display: inline");
+        let ancestors: Vec<&Element> = Vec::new();
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(
+            style.width,
+            Length::Px(100.0),
+            "the declaration overrides the hint"
+        );
+        assert_eq!(
+            style.display,
+            Display::Inline,
+            "the declaration overrides the tag-default display"
+        );
+        // The attribute hint rides between the default and the declaration.
+        let element = element_with_attrs("video", &[("width", "640"), ("style", "width: 100px")]);
+        let style = compute_style(&element, &ancestors, &sheet, &BoxStyle::default());
+        assert_eq!(
+            style.width,
+            Length::Px(100.0),
+            "the declaration outranks the attribute"
+        );
     }
 }

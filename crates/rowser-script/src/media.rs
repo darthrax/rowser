@@ -26,6 +26,10 @@
 //! drain). The host-feed seams ([`note_metadata`] / [`advance_time`] —
 //! the D167 `note_metadata`/`advance_time` mirrors over the tree-order
 //! enumeration) are the bridge the decoder/output wiring leg drives.
+//! The display-read seam ([`MediaDisplayState`] / `JsEngine::
+//! media_display_states` — the D177 controls-rendering read side) rides
+//! the D60 parser-id token (the element-map shape — stable across DOM
+//! mutations) for the app-side controls rendering leg.
 //!
 //! Every failure stays fail-closed on the [`ScriptError`](crate::ScriptError)
 //! taxonomy — nothing panics, and no vendored-engine type crosses this
@@ -846,6 +850,45 @@ pub(crate) fn load_intents(context: &mut Context) -> JsResult<Vec<MediaLoadInten
     Ok(intents)
 }
 
+/// The host-visible display record for one realm media element (the D177
+/// display-read seam — the controls-rendering read side): the D60 parser
+/// id token (the layout/hit identity the windowed UI pairs against) + the
+/// posture/time/duration fields the controls render. The read is keyed by
+/// the parser id (the D60 element-map token — stable across DOM mutations,
+/// unlike the D172 which-th enumeration the feed seams ride).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaDisplayState {
+    /// The D60 parser-assigned element id (the identity token).
+    pub id: usize,
+    /// Whether the element reads as paused (true outside the playing
+    /// posture — the HTML `paused` shape).
+    pub paused: bool,
+    /// The current position in seconds.
+    pub current_time: f64,
+    /// The duration in seconds (`None` — unknown/streaming).
+    pub duration: Option<f64>,
+}
+
+/// Reads one element's display state: the hidden media state's posture/
+/// position/duration fields (`None` when the element carries no media
+/// state — the foreign-element skip). Fail-closed on a tampered hidden
+/// field (the D56 class — the `get_*` readers' taxonomy rides).
+pub(crate) fn read_display_state(
+    element: &JsObject,
+    context: &mut Context,
+) -> JsResult<Option<(bool, f64, Option<f64>)>> {
+    let value = element.get(JsString::from(MEDIA_PROPERTY), context)?;
+    let Some(state) = value.as_object() else {
+        return Ok(None);
+    };
+    let posture = get_state(&state, context)?;
+    Ok(Some((
+        posture != STATE_PLAYING,
+        get_number(&state, FIELD_CURRENT_TIME, context)?,
+        get_duration(&state, context)?,
+    )))
+}
+
 /// The realm's media elements in tree order (the document-order DFS over
 /// the realm body — the host-feed enumeration the decoder/output wiring
 /// leg loops). Fail-closed on a malformed body/tree (the D56 class).
@@ -1382,6 +1425,87 @@ mod tests {
             engine.media_load_intents().is_err(),
             "a tampered hidden field fails closed (the D56 class — the \
              host reads the record fail-closed)"
+        );
+    }
+
+    #[test]
+    fn should_read_the_display_state_of_every_hydrated_media_element() {
+        // The D177 display-read seam: every hydrated `<audio>`/`<video>`
+        // element rides a record (the D60 parser-id token + the posture/
+        // time/duration fields); a foreign element rides none.
+        let mut engine = hydrate(
+            "<div id=\"d\"></div><audio id=\"a\"></audio><video id=\"v\" src=\"t.wav\"></video>",
+        );
+        let states = engine
+            .media_display_states()
+            .expect("the display states read");
+        assert_eq!(states.len(), 2, "the audio + the video ride records");
+        assert!(
+            states[0].id < states[1].id,
+            "the records ride the D60 parser-id order (document order)"
+        );
+        assert!(
+            states[0].paused && states[1].paused,
+            "neither element plays yet (the audio is unloaded, the video \
+             is loading — `paused` reads true outside the playing posture)"
+        );
+        assert_eq!(
+            (states[0].current_time, states[0].duration),
+            (0.0, None),
+            "the unloaded element reads zero position + unknown duration"
+        );
+        assert_eq!(
+            (states[1].current_time, states[1].duration),
+            (0.0, None),
+            "the loading element reads zero position + unknown duration \
+             (the metadata has not fed yet)"
+        );
+    }
+
+    #[test]
+    fn should_observe_the_play_posture_and_duration_after_a_host_feed() {
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\" autoplay></video>");
+        engine
+            .media_note_metadata(0, Some(7.5))
+            .expect("the metadata feed rides");
+        let states = engine
+            .media_display_states()
+            .expect("the display states read");
+        assert_eq!(states.len(), 1);
+        assert!(
+            !states[0].paused,
+            "the autoplay starts playback at the feed (the D167/D172 \
+             shape) — the display read observes the playing posture"
+        );
+        assert_eq!(
+            states[0].duration,
+            Some(7.5),
+            "the fed duration rides the display read"
+        );
+        engine
+            .media_advance_time(0, 2.0)
+            .expect("the clock feed rides");
+        let states = engine
+            .media_display_states()
+            .expect("the display states read");
+        assert_eq!(
+            states[0].current_time, 2.0,
+            "the advanced position rides the display read (the controls' \
+             progress payload)"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_a_media_state_is_tampered_for_the_display_read() {
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        eval(
+            &mut engine,
+            "document.getElementById('v').__rowser_script_media.current_time = 'x';",
+        );
+        assert!(
+            engine.media_display_states().is_err(),
+            "a tampered hidden field fails closed on the display read too \
+             (the D56 class)"
         );
     }
 }
