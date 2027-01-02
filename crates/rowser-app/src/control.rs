@@ -22,10 +22,17 @@
 //!
 //! v0 recorded refinements: no MCP standard transports (stdio /
 //! Streamable HTTP — the localhost line protocol rides until they do);
-//! no protocol-version negotiation; the remaining charter nouns (input
-//! injection, DOM/screenshot capture, downloads, preferences) ride
-//! later legs. The WebDriver endpoint (the charter's second mandated
-//! surface) rides its own module (`crate::webdriver`, leg 168 — D176).
+//! no protocol-version negotiation; the remaining charter nouns
+//! (DOM/screenshot capture) ride later legs. The WebDriver endpoint
+//! (the charter's second mandated surface) rides its own module
+//! (`crate::webdriver`, leg 168 — D176).
+//!
+//! The control plane v1 (leg 171 — D179) extends the vocabulary with
+//! the remaining pure-glue D8 nouns: input injection (the `input` tool
+//! — text/key/click over the window's injection seams), downloads
+//! (the store seams), and preferences (the settings seams). The DOM
+//! and screenshot capture nouns ride later legs (they need the
+//! serializer / PNG-encoder / framebuffer-readback design layers).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -33,9 +40,12 @@ use std::time::Duration;
 
 use rowser_net::Url;
 use rowser_script::ScriptValue;
+use rowser_storage::Download;
+use winit::event::MouseButton;
+use winit::keyboard::{Key, NamedKey};
 
 use crate::control_json::Json;
-use crate::window::WindowApp;
+use crate::window::{DOWNLOAD_LISTING_LIMIT, SETTINGS_KEYS, WindowApp};
 
 /// The MCP protocol version the v0 surface answers with (the recorded
 /// negotiation refinement: the client's requested version rides
@@ -50,8 +60,10 @@ pub(crate) const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
 /// The v0 tool vocabulary (the names `tools/list` advertises and
-/// `tools/call` dispatches).
-const TOOLS: [&str; 7] = [
+/// `tools/call` dispatches). The v1 extension (leg 171 — D179) rides
+/// the remaining pure-glue D8 nouns: input injection + downloads +
+/// preferences.
+const TOOLS: [&str; 14] = [
     "navigate",
     "evaluate",
     "state",
@@ -59,6 +71,13 @@ const TOOLS: [&str; 7] = [
     "close_tab",
     "switch_tab",
     "list_tabs",
+    "input",
+    "list_downloads",
+    "delete_download",
+    "clear_downloads",
+    "list_preferences",
+    "set_preference",
+    "remove_preference",
 ];
 
 /// Whether `name` is a known v0 tool.
@@ -113,6 +132,61 @@ pub(crate) fn tool_definitions() -> Vec<Json> {
             "list_tabs",
             "Lists the tab labels and the active index.",
             object_schema(&[], &[]),
+        ),
+        tool(
+            "input",
+            "Injects input into the presented window: text (one character-event per character), a named key (the enter/escape/tab/backspace/delete/arrow/home/end/page token vocabulary), or a mouse click at window coordinates (the left/right/middle buttons).",
+            object_schema(
+                &[
+                    ("type", "string", "the input kind: text, key, or click"),
+                    ("text", "string", "the text to type (the text kind)"),
+                    ("key", "string", "the named-key token (the key kind)"),
+                    ("x", "integer", "the window x coordinate (the click kind)"),
+                    ("y", "integer", "the window y coordinate (the click kind)"),
+                    (
+                        "button",
+                        "string",
+                        "the mouse button: left (default), right, or middle (the click kind)",
+                    ),
+                ],
+                &["type"],
+            ),
+        ),
+        tool(
+            "list_downloads",
+            "Lists the recorded downloads (the download store's vocabulary).",
+            object_schema(&[], &[]),
+        ),
+        tool(
+            "delete_download",
+            "Deletes the download with the given id.",
+            object_schema(&[("id", "string", "the download's id")], &["id"]),
+        ),
+        tool(
+            "clear_downloads",
+            "Deletes every recorded download.",
+            object_schema(&[], &[]),
+        ),
+        tool(
+            "list_preferences",
+            "Lists the known preferences (the settings vocabulary) with their stored values (null when unset).",
+            object_schema(&[], &[]),
+        ),
+        tool(
+            "set_preference",
+            "Sets a known preference to a non-empty value (the trimmed value rides; an empty value fails closed — use remove_preference to clear).",
+            object_schema(
+                &[
+                    ("key", "string", "the preference key"),
+                    ("value", "string", "the non-empty preference value"),
+                ],
+                &["key", "value"],
+            ),
+        ),
+        tool(
+            "remove_preference",
+            "Removes a known preference (the absent key rides as a no-op — the store's idempotent shape).",
+            object_schema(&[("key", "string", "the preference key")], &["key"]),
         ),
     ]
 }
@@ -184,6 +258,24 @@ pub(crate) enum ControlCommand {
     SwitchTab { index: u64 },
     /// List the tab labels.
     ListTabs,
+    /// Inject text as one character-event per character.
+    InputText { text: String },
+    /// Inject one named key event.
+    InputKey { key: Key },
+    /// Inject one mouse press at window coordinates.
+    Click { x: u64, y: u64, button: MouseButton },
+    /// List the recorded downloads.
+    ListDownloads,
+    /// Delete the download with the given id.
+    DeleteDownload { id: String },
+    /// Delete every recorded download.
+    ClearDownloads,
+    /// List the known preferences.
+    ListPreferences,
+    /// Set a known preference.
+    SetPreference { key: String, value: String },
+    /// Remove a known preference.
+    RemovePreference { key: String },
 }
 
 /// Parses one tool call's arguments into a command (the per-tool gates
@@ -206,8 +298,188 @@ pub(crate) fn parse_command(name: &str, arguments: &Json) -> Result<ControlComma
             index: tab_index_arguments(name, arguments)?,
         }),
         "list_tabs" => Ok(ControlCommand::ListTabs),
+        "input" => parse_input_arguments(arguments),
+        "list_downloads" => Ok(ControlCommand::ListDownloads),
+        "delete_download" => Ok(ControlCommand::DeleteDownload {
+            id: download_id_arguments(arguments)?,
+        }),
+        "clear_downloads" => Ok(ControlCommand::ClearDownloads),
+        "list_preferences" => Ok(ControlCommand::ListPreferences),
+        "set_preference" => {
+            let (key, value) = preference_set_arguments(arguments)?;
+            Ok(ControlCommand::SetPreference { key, value })
+        }
+        "remove_preference" => Ok(ControlCommand::RemovePreference {
+            key: preference_key_arguments("remove_preference", arguments)?,
+        }),
         _ => Err(format!("the tool {name} is not known")),
     }
+}
+
+/// The input gate (leg 171 — D179): the shared body grammar the MCP
+/// `input` tool's arguments and the WebDriver `/input` body ride (one
+/// gate, both surfaces — the D49 thin-control-plane discipline).
+///
+/// The shape: `{"type":"text","text":...}` / `{"type":"key","key":...}` /
+/// `{"type":"click","x":...,"y":...,"button":...}` (the button defaults
+/// to left). Everything fails closed (the D56/D57 posture).
+pub(crate) fn parse_input_arguments(arguments: &Json) -> Result<ControlCommand, String> {
+    let kind = arguments
+        .get("type")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "the input command requires a string \"type\" argument".to_owned())?;
+    match kind {
+        "text" => {
+            let text = arguments
+                .get("text")
+                .and_then(Json::as_str)
+                .ok_or_else(|| {
+                    "the input text command requires a string \"text\" argument".to_owned()
+                })?;
+            if text.is_empty() {
+                return Err("the input text is empty".to_owned());
+            }
+            Ok(ControlCommand::InputText {
+                text: text.to_owned(),
+            })
+        }
+        "key" => {
+            let token = arguments.get("key").and_then(Json::as_str).ok_or_else(|| {
+                "the input key command requires a string \"key\" argument".to_owned()
+            })?;
+            let key = named_key_for_token(token).ok_or_else(|| {
+                format!(
+                    "the input key {token:?} is not known — the vocabulary: {}",
+                    named_key_vocabulary().join(", ")
+                )
+            })?;
+            Ok(ControlCommand::InputKey { key })
+        }
+        "click" => {
+            let x = arguments.get("x").and_then(Json::as_u64).ok_or_else(|| {
+                "the input click command requires a whole-number \"x\" argument".to_owned()
+            })?;
+            let y = arguments.get("y").and_then(Json::as_u64).ok_or_else(|| {
+                "the input click command requires a whole-number \"y\" argument".to_owned()
+            })?;
+            let button = match arguments.get("button") {
+                None => MouseButton::Left,
+                Some(value) => {
+                    let token = value.as_str().ok_or_else(|| {
+                        "the input click command requires a string \"button\" argument".to_owned()
+                    })?;
+                    match token.to_ascii_lowercase().as_str() {
+                        "left" => MouseButton::Left,
+                        "right" => MouseButton::Right,
+                        "middle" => MouseButton::Middle,
+                        _ => {
+                            return Err(format!(
+                                "the input button {token:?} is not known — the vocabulary: left, right, middle"
+                            ));
+                        }
+                    }
+                }
+            };
+            Ok(ControlCommand::Click { x, y, button })
+        }
+        _ => Err(format!(
+            "the input type {kind:?} is not known — the vocabulary: text, key, click"
+        )),
+    }
+}
+
+/// The named-key vocabulary tokens (the input key shape's gate —
+/// space rides the text shape, not this vocabulary).
+const NAMED_KEY_TOKENS: [&str; 13] = [
+    "enter",
+    "escape",
+    "tab",
+    "backspace",
+    "delete",
+    "arrowup",
+    "arrowdown",
+    "arrowleft",
+    "arrowright",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+];
+
+/// The vocabulary's join shape (the fail-closed message rides it).
+fn named_key_vocabulary() -> Vec<&'static str> {
+    NAMED_KEY_TOKENS.to_vec()
+}
+
+/// Maps one case-insensitive token onto the named key (the v0
+/// vocabulary; `None` on an unlisted token).
+fn named_key_for_token(token: &str) -> Option<Key> {
+    let named = match token.to_ascii_lowercase().as_str() {
+        "enter" => NamedKey::Enter,
+        "escape" => NamedKey::Escape,
+        "tab" => NamedKey::Tab,
+        "backspace" => NamedKey::Backspace,
+        "delete" => NamedKey::Delete,
+        "arrowup" => NamedKey::ArrowUp,
+        "arrowdown" => NamedKey::ArrowDown,
+        "arrowleft" => NamedKey::ArrowLeft,
+        "arrowright" => NamedKey::ArrowRight,
+        "home" => NamedKey::Home,
+        "end" => NamedKey::End,
+        "pageup" => NamedKey::PageUp,
+        "pagedown" => NamedKey::PageDown,
+        _ => return None,
+    };
+    Some(Key::Named(named))
+}
+
+/// The delete-download gate: a non-empty id string.
+fn download_id_arguments(arguments: &Json) -> Result<String, String> {
+    let id = arguments.get("id").and_then(Json::as_str).ok_or_else(|| {
+        "the delete_download command requires a string \"id\" argument".to_owned()
+    })?;
+    if id.is_empty() {
+        return Err("the delete_download id is empty".to_owned());
+    }
+    Ok(id.to_owned())
+}
+
+/// The preference-key gate: a known settings key (the C11 v0
+/// vocabulary — the settings page's key set).
+fn preference_key_arguments(name: &str, arguments: &Json) -> Result<String, String> {
+    let key = arguments
+        .get("key")
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("the {name} command requires a string \"key\" argument"))?;
+    if !SETTINGS_KEYS.iter().any(|(known, _)| *known == key) {
+        let known: Vec<&str> = SETTINGS_KEYS.iter().map(|(known, _)| *known).collect();
+        return Err(format!(
+            "the preference {key:?} is not known — the vocabulary: {}",
+            known.join(", ")
+        ));
+    }
+    Ok(key.to_owned())
+}
+
+/// The set-preference gate: a known key + a non-empty value (the
+/// trimmed value rides — the D160 form's normalization shape; an empty
+/// value fails closed toward `remove_preference`).
+fn preference_set_arguments(arguments: &Json) -> Result<(String, String), String> {
+    let key = preference_key_arguments("set_preference", arguments)?;
+    let value = arguments
+        .get("value")
+        .and_then(Json::as_str)
+        .ok_or_else(|| {
+            "the set_preference command requires a string \"value\" argument".to_owned()
+        })?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "the set_preference value is empty — use remove_preference to clear a preference"
+                .to_owned(),
+        );
+    }
+    Ok((key, trimmed.to_owned()))
 }
 
 /// The navigate gate: a non-empty, parseable URL string.
@@ -484,7 +756,136 @@ pub(crate) fn dispatch_command(
             ),
             ("active_tab".to_owned(), Json::Number(app.active_tab as f64)),
         ])),
+        ControlCommand::InputText { text } => {
+            app.inject_text(&text);
+            Ok(injected_ack())
+        }
+        ControlCommand::InputKey { key } => {
+            app.inject_key(&key);
+            Ok(injected_ack())
+        }
+        ControlCommand::Click { x, y, button } => {
+            app.inject_click(x, y, button);
+            Ok(injected_ack())
+        }
+        ControlCommand::ListDownloads => {
+            let store = control_store(app)?;
+            let downloads = store
+                .downloads(DOWNLOAD_LISTING_LIMIT)
+                .map_err(|err| err.to_string())?;
+            Ok(Json::Object(vec![(
+                "downloads".to_owned(),
+                Json::Array(downloads.iter().map(download_to_json).collect()),
+            )]))
+        }
+        ControlCommand::DeleteDownload { id } => {
+            let store = control_store(app)?;
+            // The unknown id fails closed (the harness contract: the
+            // shelf's row-delete rides a known id; the control plane
+            // reports an unlisted one honestly — the D26 posture).
+            if store
+                .download(&id)
+                .map_err(|err| err.to_string())?
+                .is_none()
+            {
+                return Err(format!("the download {id:?} is not known"));
+            }
+            store.remove_download(&id).map_err(|err| err.to_string())?;
+            Ok(Json::Object(vec![("removed".to_owned(), Json::String(id))]))
+        }
+        ControlCommand::ClearDownloads => {
+            let store = control_store(app)?;
+            store.clear_downloads().map_err(|err| err.to_string())?;
+            Ok(Json::Object(vec![("cleared".to_owned(), Json::Bool(true))]))
+        }
+        ControlCommand::ListPreferences => {
+            let store = control_store(app)?;
+            let mut entries = Vec::new();
+            for (key, _) in SETTINGS_KEYS {
+                let value = store.get_setting(key).map_err(|err| err.to_string())?;
+                entries.push((
+                    (*key).to_owned(),
+                    value.map(Json::String).unwrap_or(Json::Null),
+                ));
+            }
+            Ok(Json::Object(entries))
+        }
+        ControlCommand::SetPreference { key, value } => {
+            let store = control_store(app)?;
+            store
+                .set_setting(&key, &value)
+                .map_err(|err| err.to_string())?;
+            Ok(Json::Object(vec![
+                ("key".to_owned(), Json::String(key)),
+                ("value".to_owned(), Json::String(value)),
+            ]))
+        }
+        ControlCommand::RemovePreference { key } => {
+            let store = control_store(app)?;
+            // The store's remove is idempotent (the absent key rides as
+            // a no-op — the D147 clear shape's sibling).
+            store.remove_setting(&key).map_err(|err| err.to_string())?;
+            Ok(Json::Object(vec![(
+                "removed".to_owned(),
+                Json::String(key),
+            )]))
+        }
     }
+}
+
+/// The storage gate (the downloads + preferences commands' shared
+/// posture): a window without a profile store fails closed honestly
+/// (the D26 report-and-continue shape — the command reports, the
+/// window survives).
+fn control_store(app: &WindowApp) -> Result<&rowser_storage::Storage, String> {
+    app.storage
+        .as_ref()
+        .ok_or_else(|| "the window carries no storage surface".to_owned())
+}
+
+/// The input commands' uniform acknowledgment (the effect rides the
+/// window's observable state — the e2e pins carry the shape).
+fn injected_ack() -> Json {
+    Json::Object(vec![("injected".to_owned(), Json::Bool(true))])
+}
+
+/// Maps one recorded download onto the JSON surface (the store's own
+/// state vocabulary rides — [`Download`] the D142 data shape).
+fn download_to_json(download: &Download) -> Json {
+    Json::Object(vec![
+        ("id".to_owned(), Json::String(download.id.clone())),
+        ("url".to_owned(), Json::String(download.url.clone())),
+        (
+            "filename".to_owned(),
+            Json::String(download.filename.clone()),
+        ),
+        (
+            "state".to_owned(),
+            Json::String(download.state.as_str().to_owned()),
+        ),
+        (
+            "bytes_received".to_owned(),
+            Json::Number(download.bytes_received as f64),
+        ),
+        (
+            "total_bytes".to_owned(),
+            download
+                .total_bytes
+                .map(|total| Json::Number(total as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "created_at_ms".to_owned(),
+            Json::Number(download.created_at_ms as f64),
+        ),
+        (
+            "completed_at_ms".to_owned(),
+            download
+                .completed_at_ms
+                .map(|completed| Json::Number(completed as f64))
+                .unwrap_or(Json::Null),
+        ),
+    ])
 }
 
 /// The tab commands' post-state (the count + the active index).
@@ -689,6 +1090,8 @@ fn pump_session(session: &mut ControlSession, app: &mut WindowApp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::event::MouseButton;
+    use winit::keyboard::{Key, NamedKey};
 
     #[test]
     fn should_list_the_v0_tools_when_definitions_are_read() {
@@ -829,6 +1232,187 @@ mod tests {
     fn should_report_unknown_tools_when_parse_meets_an_unlisted_name() {
         let empty = Json::Object(Vec::new());
         assert!(parse_command("bogus", &empty).is_err());
+    }
+
+    #[test]
+    fn should_parse_input_commands_when_the_shapes_ride() {
+        // The text shape (leg 171 — D179).
+        let text = Json::parse(r#"{"type":"text","text":"hello"}"#).expect("parses");
+        assert_eq!(
+            parse_command("input", &text).expect("the gate passes"),
+            ControlCommand::InputText {
+                text: "hello".to_owned()
+            }
+        );
+        // The key shape rides the case-insensitive token vocabulary.
+        let key = Json::parse(r#"{"type":"key","key":"Enter"}"#).expect("parses");
+        assert_eq!(
+            parse_command("input", &key).expect("the gate passes"),
+            ControlCommand::InputKey {
+                key: Key::Named(NamedKey::Enter)
+            }
+        );
+        // The click shape: the button defaults to left; the token folds
+        // case-insensitively.
+        let click = Json::parse(r#"{"type":"click","x":10,"y":20}"#).expect("parses");
+        assert_eq!(
+            parse_command("input", &click).expect("the gate passes"),
+            ControlCommand::Click {
+                x: 10,
+                y: 20,
+                button: MouseButton::Left
+            }
+        );
+        let right =
+            Json::parse(r#"{"type":"click","x":1,"y":2,"button":"RIGHT"}"#).expect("parses");
+        assert_eq!(
+            parse_command("input", &right).expect("the gate passes"),
+            ControlCommand::Click {
+                x: 1,
+                y: 2,
+                button: MouseButton::Right
+            }
+        );
+    }
+
+    #[test]
+    fn should_map_every_named_key_token_when_the_vocabulary_rides() {
+        let vocabulary = [
+            ("enter", NamedKey::Enter),
+            ("escape", NamedKey::Escape),
+            ("tab", NamedKey::Tab),
+            ("backspace", NamedKey::Backspace),
+            ("delete", NamedKey::Delete),
+            ("arrowup", NamedKey::ArrowUp),
+            ("arrowdown", NamedKey::ArrowDown),
+            ("arrowleft", NamedKey::ArrowLeft),
+            ("arrowright", NamedKey::ArrowRight),
+            ("home", NamedKey::Home),
+            ("end", NamedKey::End),
+            ("pageup", NamedKey::PageUp),
+            ("pagedown", NamedKey::PageDown),
+        ];
+        for (token, expected) in vocabulary {
+            assert_eq!(
+                named_key_for_token(token),
+                Some(Key::Named(expected)),
+                "{token} rides"
+            );
+            // The case folds ride.
+            assert_eq!(
+                named_key_for_token(&token.to_uppercase()),
+                Some(Key::Named(expected)),
+                "{token} folds case-insensitively"
+            );
+        }
+        assert!(named_key_for_token("bogus").is_none());
+        assert!(named_key_for_token("").is_none());
+        // Space rides the text shape, not the key vocabulary.
+        assert!(named_key_for_token(" ").is_none());
+    }
+
+    #[test]
+    fn should_fail_closed_when_input_arguments_are_invalid() {
+        let cases = [
+            r#"{}"#,                              // no type
+            r#"{"type":"bogus"}"#,                // unknown kind
+            r#"{"type":3}"#,                      // non-string kind
+            r#"{"type":"text"}"#,                 // no text
+            r#"{"type":"text","text":3}"#,        // non-string text
+            r#"{"type":"text","text":""}"#,       // empty text
+            r#"{"type":"key"}"#,                  // no key
+            r#"{"type":"key","key":3}"#,          // non-string key
+            r#"{"type":"key","key":"bogus"}"#,    // unknown token
+            r#"{"type":"click"}"#,                // no coordinates
+            r#"{"type":"click","x":10}"#,         // no y
+            r#"{"type":"click","y":20}"#,         // no x
+            r#"{"type":"click","x":1.5,"y":2}"#,  // fractional x
+            r#"{"type":"click","x":-1,"y":2}"#,   // negative x
+            r#"{"type":"click","x":"10","y":2}"#, // non-number x
+            r#"{"type":"click","x":1,"y":2,"button":"bogus"}"#,
+            r#"{"type":"click","x":1,"y":2,"button":3}"#,
+        ];
+        for case in cases {
+            let arguments = Json::parse(case).expect("parses");
+            assert!(
+                parse_command("input", &arguments).is_err(),
+                "{case} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn should_parse_download_and_preference_commands_when_the_gates_pass() {
+        let empty = Json::Object(Vec::new());
+        assert_eq!(
+            parse_command("list_downloads", &empty).expect("the gate passes"),
+            ControlCommand::ListDownloads
+        );
+        assert_eq!(
+            parse_command("clear_downloads", &empty).expect("the gate passes"),
+            ControlCommand::ClearDownloads
+        );
+        assert_eq!(
+            parse_command("list_preferences", &empty).expect("the gate passes"),
+            ControlCommand::ListPreferences
+        );
+        let delete = Json::parse(r#"{"id":"01HZDOWNLOAD"}"#).expect("parses");
+        assert_eq!(
+            parse_command("delete_download", &delete).expect("the gate passes"),
+            ControlCommand::DeleteDownload {
+                id: "01HZDOWNLOAD".to_owned()
+            }
+        );
+        let set = Json::parse(r#"{"key":"theme","value":"dark"}"#).expect("parses");
+        assert_eq!(
+            parse_command("set_preference", &set).expect("the gate passes"),
+            ControlCommand::SetPreference {
+                key: "theme".to_owned(),
+                value: "dark".to_owned()
+            }
+        );
+        let remove = Json::parse(r#"{"key":"theme"}"#).expect("parses");
+        assert_eq!(
+            parse_command("remove_preference", &remove).expect("the gate passes"),
+            ControlCommand::RemovePreference {
+                key: "theme".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_download_and_preference_arguments_are_invalid() {
+        let delete_cases = [r#"{}"#, r#"{"id":3}"#, r#"{"id":""}"#];
+        for case in delete_cases {
+            let arguments = Json::parse(case).expect("parses");
+            assert!(
+                parse_command("delete_download", &arguments).is_err(),
+                "{case} must fail closed"
+            );
+        }
+        let set_cases = [
+            r#"{}"#,                            // no key
+            r#"{"key":"bogus","value":"x"}"#,   // unknown preference
+            r#"{"key":"theme"}"#,               // no value
+            r#"{"key":"theme","value":""}"#,    // empty value
+            r#"{"key":"theme","value":"   "}"#, // whitespace-only value
+            r#"{"key":"theme","value":3}"#,     // non-string value
+        ];
+        for case in set_cases {
+            let arguments = Json::parse(case).expect("parses");
+            assert!(
+                parse_command("set_preference", &arguments).is_err(),
+                "{case} must fail closed"
+            );
+        }
+        let remove_cases = [r#"{}"#, r#"{"key":"bogus"}"#];
+        for case in remove_cases {
+            let arguments = Json::parse(case).expect("parses");
+            assert!(
+                parse_command("remove_preference", &arguments).is_err(),
+                "{case} must fail closed"
+            );
+        }
     }
 
     #[test]

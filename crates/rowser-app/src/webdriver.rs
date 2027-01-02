@@ -19,7 +19,11 @@
 //! `DELETE /session/{id}`, `GET|POST /session/{id}/url`,
 //! `GET /session/{id}/title`, `POST /session/{id}/execute/sync`,
 //! `GET /session/{id}/window/handles`, `GET|POST|DELETE
-//! /session/{id}/window[/new]`. Window handles are the D162 tab-index
+//! /session/{id}/window[/new]`. The control plane v1 (leg 171 — D179)
+//! extends it with `POST /session/{id}/input` — the input-injection
+//! route whose body rides the shared input grammar the MCP `input`
+//! tool's arguments ride (one gate, both surfaces — the D49
+//! discipline). Window handles are the D162 tab-index
 //! strings (the model is index-based — the stable-handle shape rides a
 //! recorded refinement); sessions track the current handle and validate
 //! it per command (a dangling handle fails closed `no such window`).
@@ -34,9 +38,12 @@
 //! rides as given); no `arguments` binding on `execute/sync` (a
 //! non-empty args list fails closed); the session ids ride as an
 //! ephemeral monotonic counter; one connection at a time; no element
-//! commands, no input injection, no screenshot capture (the D8 nouns
-//! ride later legs); the navigation rides fire-and-forget (the D159
-//! entry converges on the tick).
+//! commands, no screenshot capture (the D8 nouns ride later legs —
+//! input injection landed at leg 171, D179); the navigation rides
+//! fire-and-forget (the D159 entry converges on the tick). The
+//! `/input` route is the endpoint's recorded non-W3C shape (the W3C
+//! Actions API rides a refinement); the downloads + preferences nouns
+//! ride the MCP surface until their WebDriver routes land.
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
@@ -45,7 +52,7 @@ use std::time::Duration;
 
 use rowser_net::Url;
 
-use crate::control::{ControlCommand, dispatch_command};
+use crate::control::{ControlCommand, dispatch_command, parse_input_arguments};
 use crate::control_json::Json;
 use crate::webdriver_http::{HttpParse, HttpRequest, HttpResponse, parse_request};
 use crate::window::WindowApp;
@@ -269,6 +276,10 @@ pub(crate) enum WdRoute {
     NewWindow(String),
     /// `DELETE /session/{id}/window`.
     CloseWindow(String),
+    /// `POST /session/{id}/input` (the control plane v1's input
+    /// injection route — leg 171, D179; the body rides the shared
+    /// input grammar the MCP `input` tool's arguments ride).
+    Input(String),
     /// The path shape knows the method; the given method differs.
     MethodNotAllowed,
     /// The path shape is unlisted.
@@ -316,6 +327,8 @@ pub(crate) fn classify(method: &str, target: &str) -> WdRoute {
                 (_, ["window"]) => WdRoute::MethodNotAllowed,
                 ("POST", ["window", "new"]) => WdRoute::NewWindow(id),
                 (_, ["window", "new"]) => WdRoute::MethodNotAllowed,
+                ("POST", ["input"]) => WdRoute::Input(id),
+                (_, ["input"]) => WdRoute::MethodNotAllowed,
                 _ => WdRoute::UnknownCommand,
             }
         }
@@ -405,7 +418,8 @@ pub(crate) fn handle_request(
                 | WdRoute::GetWindow(id)
                 | WdRoute::SwitchWindow(id)
                 | WdRoute::NewWindow(id)
-                | WdRoute::CloseWindow(id) => id.clone(),
+                | WdRoute::CloseWindow(id)
+                | WdRoute::Input(id) => id.clone(),
                 _ => unreachable!("the non-session routes matched above"),
             };
             if sessions.get(&id).is_none() {
@@ -525,6 +539,32 @@ fn dispatch_session_command(
             match dispatch_command(app, ControlCommand::Evaluate { script }) {
                 Ok(result) => value_response(result.get("result").cloned().unwrap_or(Json::Null)),
                 Err(err) => WdError::javascript_error(err).to_response(),
+            }
+        }
+        WdRoute::Input(_) => {
+            let body = match parse_body_json(request) {
+                Ok(body) => body,
+                Err(err) => return err.to_response(),
+            };
+            // The shared input grammar (leg 171 — D179): the MCP
+            // `input` tool's arguments and this body ride one gate.
+            let command = match parse_input_arguments(&body) {
+                Ok(command) => command,
+                Err(err) => return WdError::invalid_argument(err).to_response(),
+            };
+            // The implicit switch: the injection seams ride the active
+            // tab's presented state (the SetUrl/Execute posture).
+            if handle != app.active_tab {
+                let _ = dispatch_command(
+                    app,
+                    ControlCommand::SwitchTab {
+                        index: handle as u64,
+                    },
+                );
+            }
+            match dispatch_command(app, command) {
+                Ok(value) => value_response(value),
+                Err(err) => WdError::unknown_error(err).to_response(),
             }
         }
         WdRoute::WindowHandles(_) => value_response(Json::Array(

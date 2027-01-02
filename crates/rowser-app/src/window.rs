@@ -370,7 +370,7 @@ pub(crate) struct WindowApp {
     /// file/default/listing page binds no origin — `storage_origin`
     /// rides `None`). `None` only when the store failed to open (the
     /// D26 degrade — reported, the run survives without storage).
-    storage: Option<Storage>,
+    pub(crate) storage: Option<Storage>,
     /// The origin the current realm's storage surface is bound to (D79):
     /// the key local writes drain under and the session map is keyed by.
     /// `None` while the realm carries no storage binding.
@@ -3148,6 +3148,43 @@ impl WindowApp {
     fn focused_run_text(&self, path: &[usize]) -> Option<String> {
         let page = self.page.as_ref()?;
         hit::run_at(page.result(), path).map(|run| run.text.clone())
+    }
+
+    // The control plane's injection seams (leg 171 — D179 — the charter
+    // P1 D8 nouns: input injection). Each seam rides the winit event
+    // handler's pressed path exactly (the D49 thin-control-plane
+    // discipline — the automation path exercises the same code a user's
+    // interaction exercises): the click sets the cursor + rides the
+    // button's apply arm; the key rides `apply_key` verbatim; the text
+    // rides one character-event per character (the composed
+    // multi-character event rides a recorded refinement).
+
+    /// Injects one logical key event (the winit `KeyboardInput`
+    /// handler's pressed path verbatim).
+    pub(crate) fn inject_key(&mut self, key: &Key) {
+        self.apply_key(key);
+    }
+
+    /// Injects text as one character-event per character (the typing
+    /// shape — each event rides the same seam a key press rides).
+    pub(crate) fn inject_text(&mut self, text: &str) {
+        for character in text.chars() {
+            self.apply_key(&Key::Character(character.to_string().into()));
+        }
+    }
+
+    /// Injects one mouse press at the given window coordinates (the
+    /// winit `CursorMoved` + `MouseInput` pressed paths merged — the
+    /// cursor set + the button's apply arm; the button vocabulary is
+    /// the winit handler's left/middle/right mapping).
+    pub(crate) fn inject_click(&mut self, x: u64, y: u64, button: MouseButton) {
+        self.cursor = Some(PhysicalPosition::new(x as f64, y as f64));
+        match button {
+            MouseButton::Left => self.apply_click(),
+            MouseButton::Middle => self.apply_middle_click(),
+            MouseButton::Right => self.apply_right_click(),
+            _ => {}
+        }
     }
 
     /// Applies one left-click (leg 21, leg 25): maps the last cursor
@@ -6154,7 +6191,7 @@ fn bookmark_listing_html(storage: Option<&Storage>, query: Option<&str>) -> Stri
 /// most this many downloads; pagination rides a measured need — the
 /// D138/D140 caps' siblings). The store's limit cuts at the query level
 /// (D142).
-const DOWNLOAD_LISTING_LIMIT: usize = 200;
+pub(crate) const DOWNLOAD_LISTING_LIMIT: usize = 200;
 
 /// Builds the windowed download shelf's HTML from the store's current
 /// state (D143/D144): the query-aware read — [`Storage::search_downloads`]
@@ -6208,7 +6245,7 @@ fn download_listing_html(storage: Option<&Storage>, query: Option<&str>) -> Stri
 /// downloads directory — the download path); the privacy toggles and
 /// the experimental-features flag ride the recorded refinement list
 /// (the semantics undecided).
-const SETTINGS_KEYS: &[(&str, &str)] = &[
+pub(crate) const SETTINGS_KEYS: &[(&str, &str)] = &[
     ("search_engine", "Search engine"),
     ("homepage", "Homepage"),
     ("theme", "Theme"),
@@ -7335,12 +7372,12 @@ mod tests {
     use crate::control::{
         ControlCommand, ControlListener, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
         JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION, dispatch_command,
-        handle_mcp_message,
+        handle_mcp_message, parse_command,
     };
     use crate::control_json::Json;
     // The WebDriver endpoint pins (leg 168 — the charter P1 control
     // plane, D49/D176): the router vectors + the transport round-trips.
-    use crate::webdriver::{WdSessionStore, WebDriverListener, handle_request};
+    use crate::webdriver::{WdRoute, WdSessionStore, WebDriverListener, classify, handle_request};
     use crate::webdriver_http::{HttpParse, HttpRequest, parse_request as parse_http_request};
 
     #[test]
@@ -11918,6 +11955,46 @@ mod tests {
         // Backspace removes it again.
         app.apply_key(&Key::Named(NamedKey::Backspace));
         assert_eq!(app.framebuffer.pixel(C_INK.0, C_INK.1), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn should_inject_input_when_the_control_seams_press() {
+        // The control plane's injection seams (leg 171 — D179) ride the
+        // winit handler's pressed path exactly: the click sets the
+        // cursor + rides the button's apply arm; the text seam rides one
+        // character-event per character; the key seam rides
+        // `apply_key` verbatim.
+        let mut app = app_over(TYPING_HTML);
+        app.inject_click(5, 8, MouseButton::Left);
+        assert!(app.focus.focused().is_some(), "the injected click focuses");
+        app.inject_text("C");
+        assert_eq!(
+            app.framebuffer.pixel(C_INK.0, C_INK.1),
+            Some(Color::BLACK),
+            "the injected text's ink appears"
+        );
+        app.inject_key(&Key::Named(NamedKey::Backspace));
+        assert_eq!(
+            app.framebuffer.pixel(C_INK.0, C_INK.1),
+            Some(Color::WHITE),
+            "the injected named key removes it"
+        );
+    }
+
+    #[test]
+    fn should_inject_a_right_click_when_the_menu_button_seam_rides() {
+        // The right button's injection rides `apply_right_click` (the
+        // D164 menu seam) — the button mapping is the winit handler's.
+        let mut app = app_navigating(
+            "<body><a href=\"http://b.test/\">D</a></body>",
+            NavMock::new(&[]).0,
+            None,
+        );
+        app.inject_click(2, 8, MouseButton::Right);
+        assert!(
+            app.context_menu.is_some(),
+            "the injected right button opens the menu"
+        );
     }
 
     #[test]
@@ -18073,7 +18150,60 @@ mod tests {
             .and_then(|result| result.get("tools"))
             .and_then(Json::as_array)
             .expect("the tools ride");
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 14, "the v1 vocabulary rides");
+        // The v0 + v1 names ride (leg 171 — D179: the remaining
+        // pure-glue D8 nouns — input injection + downloads +
+        // preferences).
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Json::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "navigate",
+                "evaluate",
+                "state",
+                "new_tab",
+                "close_tab",
+                "switch_tab",
+                "list_tabs",
+                "input",
+                "list_downloads",
+                "delete_download",
+                "clear_downloads",
+                "list_preferences",
+                "set_preference",
+                "remove_preference",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_report_the_input_gate_when_a_bad_shape_rides_the_mcp_path() {
+        // The tools/call path rides the shared input gate (the D49
+        // discipline — one grammar, both surfaces): the malformed
+        // shape rides the `isError` content honestly.
+        let mut app = app_over("<title>Start</title>start");
+        let message = Json::parse(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"input","arguments":{"type":"bogus"}}}"#,
+        )
+        .expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let result = response.get("result").expect("the result rides");
+        assert_eq!(result.get("isError"), Some(&Json::Bool(true)));
+        let content = result
+            .get("content")
+            .and_then(Json::as_array)
+            .expect("content rides");
+        let text = content[0]
+            .get("text")
+            .and_then(Json::as_str)
+            .expect("text rides");
+        assert!(
+            text.contains("text, key, click"),
+            "the vocabulary rides: {text}"
+        );
     }
 
     #[test]
@@ -18298,6 +18428,304 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
         );
         assert!(state.get("result").is_some());
+    }
+
+    // The control plane v1 pins (leg 171 — D179 — the charter P1 D8
+    // nouns: input injection + downloads + preferences): the dispatch
+    // vectors ride the shared vocabulary over the window's seams; the
+    // WebDriver route pins ride the router's shape.
+
+    #[test]
+    fn should_type_and_click_when_the_input_commands_ride() {
+        // The end-to-end input vector: the parse gate rides the shared
+        // grammar, the dispatch rides the injection seams, and the
+        // window's observable state carries the effect (the D49
+        // discipline — the same path a user's interaction rides).
+        let mut app = app_over(TYPING_HTML);
+        let click = Json::parse(r#"{"type":"click","x":5,"y":8}"#).expect("parses");
+        let result = dispatch_command(
+            &mut app,
+            parse_command("input", &click).expect("the gate passes"),
+        )
+        .expect("the command lands");
+        assert_eq!(result.get("injected"), Some(&Json::Bool(true)));
+        assert!(app.focus.focused().is_some(), "the injected click focuses");
+        let text = Json::parse(r#"{"type":"text","text":"C"}"#).expect("parses");
+        dispatch_command(
+            &mut app,
+            parse_command("input", &text).expect("the gate passes"),
+        )
+        .expect("the command lands");
+        assert_eq!(
+            app.framebuffer.pixel(C_INK.0, C_INK.1),
+            Some(Color::BLACK),
+            "the injected text's ink appears"
+        );
+        let key = Json::parse(r#"{"type":"key","key":"backspace"}"#).expect("parses");
+        dispatch_command(
+            &mut app,
+            parse_command("input", &key).expect("the gate passes"),
+        )
+        .expect("the command lands");
+        assert_eq!(
+            app.framebuffer.pixel(C_INK.0, C_INK.1),
+            Some(Color::WHITE),
+            "the injected named key removes it"
+        );
+    }
+
+    #[test]
+    fn should_list_the_downloads_when_the_command_rides() {
+        let store = memory_store();
+        let first = store
+            .add_download("http://d.test/a", "a", 1_000)
+            .expect("the seed lands");
+        store
+            .add_download("http://d.test/b", "b", 2_000)
+            .expect("the seed lands");
+        let mut app = app_over_with("<body><p>x</p></body>", None, Some(store), BTreeMap::new());
+        let result =
+            dispatch_command(&mut app, ControlCommand::ListDownloads).expect("the command lands");
+        let downloads = result
+            .get("downloads")
+            .and_then(Json::as_array)
+            .expect("the listing rides");
+        assert_eq!(downloads.len(), 2, "both seeds ride");
+        // The newest-first order + the store's vocabulary ride.
+        let newest = &downloads[0];
+        assert_eq!(
+            newest.get("url"),
+            Some(&Json::String("http://d.test/b".to_owned()))
+        );
+        assert_eq!(newest.get("filename"), Some(&Json::String("b".to_owned())));
+        assert_eq!(
+            newest.get("state"),
+            Some(&Json::String("initiated".to_owned()))
+        );
+        assert_eq!(newest.get("bytes_received"), Some(&Json::Number(0.0)));
+        assert_eq!(newest.get("total_bytes"), Some(&Json::Null));
+        assert_eq!(newest.get("created_at_ms"), Some(&Json::Number(2_000.0)));
+        assert_eq!(newest.get("completed_at_ms"), Some(&Json::Null));
+        let oldest = &downloads[1];
+        assert_eq!(oldest.get("id"), Some(&Json::String(first)));
+    }
+
+    #[test]
+    fn should_delete_and_clear_downloads_when_the_commands_ride() {
+        let store = memory_store();
+        let id = store
+            .add_download("http://d.test/a", "a", 1_000)
+            .expect("the seed lands");
+        store
+            .add_download("http://d.test/b", "b", 2_000)
+            .expect("the seed lands");
+        let mut app = app_over_with("<body><p>x</p></body>", None, Some(store), BTreeMap::new());
+        // The unknown id fails closed (the harness contract).
+        assert!(
+            dispatch_command(
+                &mut app,
+                ControlCommand::DeleteDownload {
+                    id: "nope".to_owned()
+                }
+            )
+            .is_err(),
+            "the unknown id fails closed"
+        );
+        // The known id rides.
+        let result = dispatch_command(&mut app, ControlCommand::DeleteDownload { id: id.clone() })
+            .expect("the command lands");
+        assert_eq!(result.get("removed"), Some(&Json::String(id.clone())));
+        let listing =
+            dispatch_command(&mut app, ControlCommand::ListDownloads).expect("the command lands");
+        assert_eq!(
+            listing
+                .get("downloads")
+                .and_then(Json::as_array)
+                .expect("rides")
+                .len(),
+            1,
+            "the deletion landed"
+        );
+        // The clear empties the rest.
+        let result =
+            dispatch_command(&mut app, ControlCommand::ClearDownloads).expect("the command lands");
+        assert_eq!(result.get("cleared"), Some(&Json::Bool(true)));
+        let listing =
+            dispatch_command(&mut app, ControlCommand::ListDownloads).expect("the command lands");
+        assert_eq!(
+            listing
+                .get("downloads")
+                .and_then(Json::as_array)
+                .expect("rides")
+                .len(),
+            0,
+            "the clear landed"
+        );
+    }
+
+    #[test]
+    fn should_set_and_read_a_preference_when_the_commands_ride() {
+        let mut app = app_over_with(
+            "<body><p>x</p></body>",
+            None,
+            Some(memory_store()),
+            BTreeMap::new(),
+        );
+        let result = dispatch_command(
+            &mut app,
+            ControlCommand::SetPreference {
+                key: "theme".to_owned(),
+                value: "dark".to_owned(),
+            },
+        )
+        .expect("the command lands");
+        assert_eq!(result.get("key"), Some(&Json::String("theme".to_owned())));
+        let listing =
+            dispatch_command(&mut app, ControlCommand::ListPreferences).expect("the command lands");
+        assert_eq!(listing.get("theme"), Some(&Json::String("dark".to_owned())));
+        assert_eq!(
+            listing.get("homepage"),
+            Some(&Json::Null),
+            "unset rides null"
+        );
+        // The whole vocabulary rides.
+        for (key, _) in SETTINGS_KEYS {
+            assert!(listing.get(key).is_some(), "{key} rides");
+        }
+        // The remove rides (the idempotent shape — the absent key is a no-op).
+        dispatch_command(
+            &mut app,
+            ControlCommand::RemovePreference {
+                key: "theme".to_owned(),
+            },
+        )
+        .expect("the command lands");
+        let listing =
+            dispatch_command(&mut app, ControlCommand::ListPreferences).expect("the command lands");
+        assert_eq!(listing.get("theme"), Some(&Json::Null));
+        // The absent key's remove rides as a no-op.
+        dispatch_command(
+            &mut app,
+            ControlCommand::RemovePreference {
+                key: "theme".to_owned(),
+            },
+        )
+        .expect("the no-op rides");
+    }
+
+    #[test]
+    fn should_fail_closed_when_no_storage_surface_rides() {
+        let mut app = app_over("<body><p>x</p></body>");
+        assert!(
+            dispatch_command(&mut app, ControlCommand::ListDownloads).is_err(),
+            "the listing fails closed without a store"
+        );
+        assert!(
+            dispatch_command(&mut app, ControlCommand::ClearDownloads).is_err(),
+            "the clear fails closed without a store"
+        );
+        assert!(
+            dispatch_command(&mut app, ControlCommand::ListPreferences).is_err(),
+            "the listing fails closed without a store"
+        );
+        assert!(
+            dispatch_command(
+                &mut app,
+                ControlCommand::SetPreference {
+                    key: "theme".to_owned(),
+                    value: "dark".to_owned(),
+                }
+            )
+            .is_err(),
+            "the set fails closed without a store"
+        );
+    }
+
+    #[test]
+    fn should_classify_the_input_route_when_it_rides() {
+        assert_eq!(
+            classify("POST", "/session/abc/input"),
+            WdRoute::Input("abc".to_owned())
+        );
+        assert_eq!(
+            classify("GET", "/session/abc/input"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("PUT", "/session/abc/input"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("GET", "/session/abc/input/extra"),
+            WdRoute::UnknownCommand
+        );
+    }
+
+    #[test]
+    fn should_inject_input_when_the_webdriver_input_route_rides() {
+        let mut app = app_over(TYPING_HTML);
+        let mut sessions = WdSessionStore::new();
+        let session = sessions.create(app.active_tab);
+        let target = format!("/session/{session}/input");
+        // The click focuses the input (the injection seams ride the
+        // winit handler's path through the shared vocabulary).
+        let request = webdriver_request("POST", &target, Some(r#"{"type":"click","x":5,"y":8}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.body.get("value"),
+            Some(&Json::Object(vec![(
+                "injected".to_owned(),
+                Json::Bool(true)
+            )]))
+        );
+        assert!(app.focus.focused().is_some(), "the injected click focuses");
+        // The text types; the named key removes.
+        let request = webdriver_request("POST", &target, Some(r#"{"type":"text","text":"C"}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            app.framebuffer.pixel(C_INK.0, C_INK.1),
+            Some(Color::BLACK),
+            "the injected text's ink appears"
+        );
+        let request =
+            webdriver_request("POST", &target, Some(r#"{"type":"key","key":"backspace"}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            app.framebuffer.pixel(C_INK.0, C_INK.1),
+            Some(Color::WHITE),
+            "the injected named key removes it"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_webdriver_input_route_meets_bad_shapes() {
+        let mut app = app_over(TYPING_HTML);
+        let mut sessions = WdSessionStore::new();
+        // The dangling session fails closed.
+        let request = webdriver_request(
+            "POST",
+            "/session/nope/input",
+            Some(r#"{"type":"text","text":"x"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 404);
+        let session = sessions.create(app.active_tab);
+        let target = format!("/session/{session}/input");
+        // The unknown input kind fails closed.
+        let request = webdriver_request("POST", &target, Some(r#"{"type":"bogus"}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 400);
+        // The missing text fails closed.
+        let request = webdriver_request("POST", &target, Some(r#"{"type":"text"}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 400);
+        // The malformed body fails closed.
+        let request = webdriver_request("POST", &target, Some("not json"));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 400);
     }
 
     #[test]
