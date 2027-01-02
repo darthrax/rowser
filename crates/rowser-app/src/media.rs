@@ -28,14 +28,23 @@
 //! the WAV family only, so the `bench/video.html` `test.webm` shape
 //! reaches the dispatch as `video/webm` and fails closed
 //! `UnsupportedMediaType` until the WebM demux leg rides.
+//!
+//! The captions host fetch rides (leg 180 — the D188 slice): the tick's
+//! track pass reads the D187 discovery seam, drives every paired track's
+//! source through the D170 loader + the D186 WebVTT parser, and stores
+//! the cue list paired with the media element through the which-th token
+//! ([`MediaHostState::track_cue_records`] — the display leg's read
+//! seam). Orphan tracks ride the recorded ignore posture; the fetch-once
+//! gate ([`MediaHostState::should_drive_track`]) stops the re-fetch.
 
 use std::fmt;
 
 use rowser_media::element::MediaKind;
 use rowser_media::pipeline::{MediaPipeline, MediaPipelineError};
 use rowser_media::source::{MediaSource, MediaSourceError};
+use rowser_media::webvtt::{WebVtt, WebVttCue, WebVttError};
 use rowser_net::{Client, Url};
-use rowser_script::MediaLoadIntent;
+use rowser_script::{MediaLoadIntent, MediaTrackIntent};
 use rowser_shell::{MediaLoadError, load_media_resource};
 
 /// Why one pending media load could not be driven (the tick's
@@ -75,6 +84,55 @@ struct DriveRecord {
     settled: bool,
 }
 
+/// Why one pending track fetch could not be driven (the tick's
+/// report-and-continue posture rides the shape — the D26 class; the
+/// [`MediaDriveError`] sibling for the track pass).
+#[derive(Debug)]
+pub enum TrackFetchError {
+    /// The source classification failed (the D169 taxonomy rides).
+    Source(MediaSourceError),
+    /// The resource could not be loaded (the D170 taxonomy rides).
+    Load(MediaLoadError),
+    /// The resource could not be parsed as WebVTT (the D186 taxonomy
+    /// rides).
+    Parse(WebVttError),
+}
+
+impl fmt::Display for TrackFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(err) => {
+                write!(f, "the track source could not be classified: {err}")
+            }
+            Self::Load(err) => write!(f, "the track resource could not be loaded: {err}"),
+            Self::Parse(err) => write!(f, "the track resource could not be parsed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for TrackFetchError {}
+
+/// One paired track's fetched caption record (the leg-180 cue store's
+/// entry): the media element's which-th index (the D187 pairing token) +
+/// the source as fetched (the gate's identity token) + the parsed cue
+/// list (the D186 parser's output — the display leg consumes it).
+// The cue store's read seam rides the captions' display leg (the
+// recorded map — the control_json read-vocabulary precedent — the
+// bin-crate dead-code class); the fetch leg writes, the display leg
+// reads.
+#[allow(dead_code)] // the read seam rides the captions' display leg
+#[derive(Debug)]
+pub struct TrackCueRecord {
+    /// The nearest media ancestor's which-th index (the D187 pairing —
+    /// the D172 enumeration's order the feed seams ride).
+    pub media_which: usize,
+    /// The track source as fetched (the fetch-once gate's identity).
+    pub src: String,
+    /// The parsed cue list (the D186 parser's output — the display leg's
+    /// payload).
+    pub cues: Vec<WebVttCue>,
+}
+
 /// The per-realm media host state (the D100 window-level-state precedent:
 /// the record + the clock base die with the realm swap — the reset rides
 /// the three realm-restart sites; the per-tab survival rides a recorded
@@ -84,6 +142,17 @@ pub struct MediaHostState {
     /// The drive records keyed by the tree-order index (sparse — the
     /// `None` slots fill on demand).
     records: Vec<Option<DriveRecord>>,
+    /// The track fetch gate keyed by the track's tree-order index (the
+    /// leg-180 fetch-once gate — the `records` sibling's shape, but the
+    /// identical source never re-drives: the track surface is
+    /// getter-only, so a source change rides a realm restart or a DOM
+    /// mutation that shifts the indices — either way the gate's identity
+    /// rides the src).
+    track_gate: Vec<Option<String>>,
+    /// The fetched cue records keyed by the track's tree-order index
+    /// (sparse — the `None` slots fill on a successful fetch; a failed
+    /// fetch leaves the slot empty — the gate stays claimed).
+    track_cues: Vec<Option<TrackCueRecord>>,
     /// The last tick's realm-clock value (the clock delta's base).
     clock_ms: u64,
     /// Whether the last tick observed a playing element (the D178
@@ -153,6 +222,41 @@ impl MediaHostState {
             record.settled = true;
         }
     }
+
+    /// Whether the track's source should be fetched now (the leg-180
+    /// fetch-once gate): a fresh or changed source claims the gate; the
+    /// identical source never re-drives — a failed fetch does not retry
+    /// within the realm's lifetime (the D173 failed-record posture's
+    /// sibling; the track surface is getter-only, so a source change
+    /// rides a realm restart or a DOM mutation that shifts the indices).
+    pub fn should_drive_track(&mut self, track_which: usize, src: &str) -> bool {
+        self.track_gate.resize_with(track_which + 1, || None);
+        let claim = match &self.track_gate[track_which] {
+            None => true,
+            Some(previous) if previous == src => false,
+            Some(_) => true,
+        };
+        if claim {
+            self.track_gate[track_which] = Some(src.to_owned());
+        }
+        claim
+    }
+
+    /// Stores one track's fetched cue record (the drive + the parse both
+    /// succeeded — the gate stays claimed; the identical source does not
+    /// re-fetch).
+    pub fn note_track_cues(&mut self, track_which: usize, record: TrackCueRecord) {
+        self.track_cues.resize_with(track_which + 1, || None);
+        self.track_cues[track_which] = Some(record);
+    }
+
+    /// The fetched cue records (the display leg's read seam — indexed by
+    /// the track's tree-order position; the `None` slots are unfetched or
+    /// failed tracks).
+    #[allow(dead_code)] // the read seam rides the captions' display leg
+    pub fn track_cue_records(&self) -> &[Option<TrackCueRecord>] {
+        &self.track_cues
+    }
 }
 
 /// Drives one pending load intent through the Phase 5 layers: the D169
@@ -182,4 +286,29 @@ pub fn drive_load(
         .load(src, &resource.bytes, resource.media_type.as_deref())
         .map_err(MediaDriveError::Pipeline)?;
     Ok(pipeline.element().duration())
+}
+
+/// Drives one paired track's source through the captions layers: the
+/// D169 classification + the D170 resource load (the document-base
+/// resolution + the http(s)/file fetch — the client-less `data:`/`file:`
+/// bands ride) + the D186 WebVTT parse. The `Ok` result is the parsed
+/// cue list for the store ([`MediaHostState::note_track_cues`]); every
+/// failure rides [`TrackFetchError`] (the tick reports and the store
+/// stays empty for the track — the recorded no-retry posture). The
+/// mediatype gate never rides the track pass (the parser is the honest
+/// format gate — a non-VTT resource fails closed as
+/// [`WebVttError`]; the `Content-Type`/extension gate rides a recorded
+/// refinement).
+pub fn drive_track_fetch(
+    intent: &MediaTrackIntent,
+    base: Option<&Url>,
+    client: Option<&mut Client>,
+    now_ms: u64,
+) -> Result<Vec<WebVttCue>, TrackFetchError> {
+    let src = intent.src.as_deref().unwrap_or_default();
+    let source = MediaSource::parse(src).map_err(TrackFetchError::Source)?;
+    let resource =
+        load_media_resource(&source, base, client, now_ms).map_err(TrackFetchError::Load)?;
+    let vtt = WebVtt::parse(&resource.bytes).map_err(TrackFetchError::Parse)?;
+    Ok(vtt.cues().to_vec())
 }

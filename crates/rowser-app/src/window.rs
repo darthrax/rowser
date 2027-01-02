@@ -686,7 +686,10 @@ impl WindowApp {
     /// tick's delta); the load pass drives the pending loads through the
     /// D169/D170/D171 layers and feeds the decoder duration back through
     /// the D172 metadata seam (autoplay starts playback at the feed —
-    /// the D167 shape).
+    /// the D167 shape); the captions fetch pass (leg 180, D188) drives
+    /// every paired track's source through the D170 loader + the D186
+    /// parser and stores the cue list paired through the D187 which-th
+    /// token.
     ///
     /// Report-and-continue (the D26 posture): a failing step reports and
     /// the window survives; a stale tree-order index fail-closes the
@@ -826,6 +829,58 @@ impl WindowApp {
                 }
                 Err(err) => {
                     eprintln!("rowser-app: the media tick could not drive {src:?} ({err})");
+                }
+            }
+        }
+        // The captions fetch pass (leg 180 — the D188 slice): the D187
+        // discovery seam's consumer — every paired track with a present
+        // source drives through the D170 loader + the D186 parser; the
+        // cue store pairs the cues with the media element through the
+        // which-th token. Orphan tracks (no media ancestor) ride the
+        // recorded ignore posture — the host leg never rides a
+        // fabricated pairing. The fetch-once gate stops the re-fetch
+        // (the identical source never re-drives).
+        let track_intents =
+            self.script
+                .as_mut()
+                .and_then(|script| match script.media_track_intents() {
+                    Ok(intents) => Some(intents),
+                    Err(err) => {
+                        eprintln!(
+                            "rowser-app: the media tick could not read the track intents ({err})"
+                        );
+                        None
+                    }
+                });
+        if let Some(track_intents) = track_intents {
+            for (track_which, intent) in track_intents.iter().enumerate() {
+                let Some(media_which) = intent.media_which else {
+                    continue;
+                };
+                let Some(src) = intent.src.as_deref().filter(|src| !src.trim().is_empty()) else {
+                    continue;
+                };
+                if !self.media_host.should_drive_track(track_which, src) {
+                    continue;
+                }
+                let outcome = {
+                    let client = self.navigation.as_mut().map(Navigation::client_mut);
+                    media::drive_track_fetch(intent, self.base_url.as_ref(), client, wall_now_ms())
+                };
+                match outcome {
+                    Ok(cues) => self.media_host.note_track_cues(
+                        track_which,
+                        media::TrackCueRecord {
+                            media_which,
+                            src: src.to_owned(),
+                            cues,
+                        },
+                    ),
+                    Err(err) => {
+                        eprintln!(
+                            "rowser-app: the media tick could not fetch the track source {src:?} ({err})"
+                        );
+                    }
                 }
             }
         }
@@ -17948,6 +18003,185 @@ mod tests {
             ScriptValue::Number(1.0),
             "the settled record's identical source rides the re-drive (the \
              D167 re-set reloads — the browser shape)"
+        );
+    }
+
+    // --- The captions host fetch (leg 180 — the D188 slice) --------------
+    //
+    // The track fetch pass rides the tick's media host wiring: every
+    // paired track with a present source drives through the D170 loader
+    // + the D186 parser, and the cue store pairs the cues with the media
+    // element through the D187 which-th token. Orphan tracks ride the
+    // recorded ignore posture; the fetch-once gate stops the re-fetch.
+
+    /// A minimal WebVTT fixture (the D186 fixture shape — hand-built,
+    /// FS-free): two cues with known timings + text.
+    fn sample_vtt() -> String {
+        "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello captions\n\n\
+         00:00:01.500 --> 00:00:02.000\nSecond cue\n"
+            .to_owned()
+    }
+
+    #[test]
+    fn should_fetch_and_pair_track_cues_through_the_tick() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        app.tick_scripts_at(0);
+        let records = app.media_host.track_cue_records();
+        assert_eq!(
+            records.len(),
+            1,
+            "the track's tree-order index claims the store slot"
+        );
+        let record = records[0].as_ref().expect("the paired track fetched");
+        assert_eq!(
+            record.media_which, 0,
+            "the cue record pairs with the media element's which-th index \
+             (the D187 token — the D172 enumeration's order)"
+        );
+        assert_eq!(record.cues.len(), 2);
+        assert_eq!(record.cues[0].text, "Hello captions");
+        assert_eq!(record.cues[0].start, 0.0);
+        assert_eq!(record.cues[0].end, 1.0);
+        assert_eq!(record.cues[1].text, "Second cue");
+    }
+
+    #[test]
+    fn should_key_multiple_tracks_by_their_tree_order_indices() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"><track id=\"t1\" src=\"data:text/vtt;base64,{}\"></track>\
+             <track id=\"t2\" src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nFirst track\n"),
+            base64_of(b"WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nSecond track\n")
+        ));
+        app.tick_scripts_at(0);
+        let records = app.media_host.track_cue_records();
+        assert_eq!(records.len(), 2, "each track claims its own slot");
+        let first = records[0].as_ref().expect("track 0 fetched");
+        let second = records[1].as_ref().expect("track 1 fetched");
+        assert_eq!(first.media_which, 0);
+        assert_eq!(second.media_which, 0);
+        assert_eq!(first.cues[0].text, "First track");
+        assert_eq!(second.cues[0].text, "Second track");
+    }
+
+    #[test]
+    fn should_ignore_orphan_tracks_without_a_media_ancestor() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>\
+             <div id=\"d\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></div>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        app.tick_scripts_at(0);
+        assert!(
+            app.media_host.track_cue_records().is_empty(),
+            "an orphan track rides the recorded ignore posture (the D187 \
+             shape — the host leg never rides a fabricated pairing)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').duration"),
+            ScriptValue::Number(1.0),
+            "the media load is unaffected by the orphan track"
+        );
+    }
+
+    #[test]
+    fn should_not_refetch_the_same_track_source_across_ticks() {
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://media.test/caps.vtt",
+            http_response(sample_vtt().as_str()),
+        )]);
+        let mut app = app_navigating(
+            &format!(
+                "<video id=\"v\" src=\"{}\"><track src=\"http://media.test/caps.vtt\"></track></video>",
+                data_url_wav()
+            ),
+            mock,
+            None,
+        );
+        app.tick_scripts_at(0);
+        app.tick_scripts_at(0);
+        assert_eq!(
+            captured
+                .lock()
+                .expect("the recorder mutex is not poisoned")
+                .len(),
+            1,
+            "the fetch-once gate stops the re-fetch (the identical source \
+             never re-drives — the D173 gate's sibling shape)"
+        );
+        assert_eq!(
+            app.media_host.track_cue_records()[0]
+                .as_ref()
+                .expect("the track fetched")
+                .cues
+                .len(),
+            2,
+            "the cues ride the store after the first fetch"
+        );
+    }
+
+    #[test]
+    fn should_resolve_relative_track_sources_against_document_base() {
+        let (mock, captured) = NavMock::new_raw(&[(
+            "http://media.test/pages/caps.vtt",
+            http_response(sample_vtt().as_str()),
+        )]);
+        let mut app = app_navigating(
+            &format!(
+                "<video id=\"v\" src=\"{}\"><track src=\"caps.vtt\"></track></video>",
+                data_url_wav()
+            ),
+            mock,
+            Some(Url::parse("http://media.test/pages/index.html").expect("base parses")),
+        );
+        app.tick_scripts_at(0);
+        let urls: Vec<String> = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .iter()
+            .map(|entry| entry.0.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            vec!["http://media.test/pages/caps.vtt".to_owned()],
+            "the relative track source resolves against the document base \
+             (the D170 loader's resolution rides the fetch)"
+        );
+        assert_eq!(
+            app.media_host.track_cue_records()[0]
+                .as_ref()
+                .expect("the track fetched")
+                .cues
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn should_report_and_skip_an_unparseable_track_source() {
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"><track src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(b"just some text without any timing line\n")
+        ));
+        app.tick_scripts_at(0);
+        assert!(
+            app.media_host.track_cue_records().is_empty(),
+            "the parse failure leaves the store empty for the track (the \
+             report-and-continue posture — the D26 shape; the gate stays \
+             claimed so the identical source never re-drives)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').duration"),
+            ScriptValue::Number(1.0),
+            "the media load settles unaffected (the track failure never \
+             touches the element's drive)"
         );
     }
 

@@ -45,6 +45,20 @@ pub enum WebVttError {
     InvertedRange,
 }
 
+impl std::fmt::Display for WebVttError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the WebVTT resource is empty"),
+            Self::InvalidUtf8 => f.write_str("the WebVTT resource is not valid UTF-8"),
+            Self::MissingTiming => f.write_str("the WebVTT cue carries no timing line"),
+            Self::InvalidTimestamp => f.write_str("the WebVTT timing line is malformed"),
+            Self::InvertedRange => f.write_str("the WebVTT cue's end precedes its start"),
+        }
+    }
+}
+
+impl std::error::Error for WebVttError {}
+
 /// A parsed WebVTT cue: the timing (seconds) + the raw text payload +
 /// the optional identifier line.
 ///
