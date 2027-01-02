@@ -807,7 +807,10 @@ impl WebDriverListener {
                     );
                     return;
                 }
-                println!("rowser-app: webdriver session accepted from {addr}");
+                // The lifecycle report rides stderr (the diagnostics
+                // band — the leg-174 stdio transport reserves stdout
+                // for the JSON-RPC protocol when the surfaces coexist).
+                eprintln!("rowser-app: webdriver session accepted from {addr}");
                 self.connection = Some(WdConnection {
                     stream,
                     read_buf: Vec::new(),

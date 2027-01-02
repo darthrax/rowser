@@ -1036,7 +1036,11 @@ impl ControlListener {
                     );
                     return;
                 }
-                println!("rowser-app: control surface session accepted from {addr}");
+                // The lifecycle reports ride stderr (the diagnostics
+                // band — every other window report rides it; the
+                // leg-174 stdio transport reserves stdout for the
+                // JSON-RPC protocol when the surfaces coexist).
+                eprintln!("rowser-app: control surface session accepted from {addr}");
                 self.session = Some(ControlSession {
                     stream,
                     read_buf: Vec::new(),

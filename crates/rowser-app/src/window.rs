@@ -6671,7 +6671,11 @@ pub(crate) fn run(
     let control = match control_port {
         Some(port) => {
             let listener = control::ControlListener::bind(port).map_err(WindowError::Control)?;
-            println!(
+            // The lifecycle report rides stderr (the diagnostics band —
+            // every other window report rides it; the leg-174 stdio
+            // transport reserves stdout for the JSON-RPC protocol when
+            // the surfaces coexist).
+            eprintln!(
                 "rowser-app: control surface listening on {}",
                 listener.local_addr()
             );
@@ -6688,7 +6692,10 @@ pub(crate) fn run(
         Some(port) => {
             let listener =
                 webdriver::WebDriverListener::bind(port).map_err(WindowError::WebDriver)?;
-            println!(
+            // The lifecycle report rides stderr (the diagnostics band —
+            // the leg-174 stdio transport reserves stdout for the
+            // JSON-RPC protocol when the surfaces coexist).
+            eprintln!(
                 "rowser-app: WebDriver endpoint listening on {}",
                 listener.local_addr()
             );
