@@ -27,6 +27,7 @@
 //! See docs/from-scratch-plan.md §2 (crate table) and §4 (Phase 2).
 
 mod parser;
+mod serialize;
 mod tokenizer;
 mod tree;
 

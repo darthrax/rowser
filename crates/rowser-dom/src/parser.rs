@@ -181,8 +181,10 @@ fn finalize_top(stack: &mut Vec<Frame>) {
     }
 }
 
-/// HTML void elements: appended without being pushed on the stack.
-const VOID_ELEMENTS: [&str; 14] = [
+/// HTML void elements: appended without being pushed on the stack. The
+/// serializer rides the same set (the single source — the open/close
+/// shapes of a void element cannot drift between the two walks).
+pub(crate) const VOID_ELEMENTS: [&str; 14] = [
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
