@@ -125,6 +125,7 @@ pub use ws_connection::{
     WsOutgoing,
 };
 pub use ws_handshake::{
-    WsHandshakeError, build_handshake_request, validate_handshake_response, ws_accept_key,
+    WsHandshakeError, base64_encode, build_handshake_request, validate_handshake_response,
+    ws_accept_key,
 };
 pub use ws_transport::{LiveWebSocket, WsTransportError};

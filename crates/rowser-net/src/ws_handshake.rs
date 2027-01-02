@@ -290,10 +290,12 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Standard base64 (RFC 4648 §4) with `=` padding — from-scratch. Crate-
-/// visible: the live-connection transport's client-key generation rides the
-/// one alphabet (D99).
-pub(crate) fn base64_encode(data: &[u8]) -> String {
+/// Standard base64 (RFC 4648 §4) with `=` padding — from-scratch.
+/// Workspace-visible: the live-connection transport's client-key
+/// generation rides the one alphabet (D99), and the control plane's
+/// screenshot capture rides it as the wire shape (leg 173 — D181 —
+/// the single-source shape; a second encoder never rides).
+pub fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = u32::from(chunk[0]);
