@@ -12,7 +12,8 @@
 //! leg 133, D140) — or the internal download shelf built from the D142
 //! download store (`--downloads`, leg 136, D143) — or the internal
 //! settings page built from the D160 settings store (`--settings`,
-//! leg 152, D160) — through the
+//! leg 152, D160) — or the agent control surface binds on `--control
+//! <port>` (leg 167, D49 — the charter P1 MCP control plane) — through the
 //! wgpu backend when a usable GPU exists and falls back to the empty window
 //! otherwise (docs/decisions.md D4/D26); `--exit-after <ms>` bounds the run
 //! for headless/CI use, a headless screenshot of the placeholder page
@@ -28,6 +29,8 @@ use rowser_net::Url;
 mod band_font;
 mod chrome;
 mod content;
+mod control;
+mod control_json;
 mod crash;
 mod default_page;
 mod form;
@@ -86,6 +89,11 @@ enum Mode {
         /// with the positional page, `--url`, `--history`, `--bookmarks`,
         /// and `--downloads` (one document source per run).
         settings: bool,
+        /// Bind the agent control surface on the localhost port (leg
+        /// 167, D49 — the charter P1 MCP control plane): the
+        /// newline-delimited JSON-RPC listener the tick pumps. `None`
+        /// is the default posture (the surface is opt-in).
+        control: Option<u16>,
         exit_after: Option<Duration>,
         /// Initial scroll offset in px (leg 18, D37), clamped to the page's
         /// scrollable range; 0 = top.
@@ -185,6 +193,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
     let mut bookmarks = false;
     let mut downloads = false;
     let mut settings = false;
+    let mut control: Option<u16> = None;
     let mut exit_after: Option<Duration> = None;
     let mut scroll: Option<f32> = None;
     let mut index = 0;
@@ -253,6 +262,17 @@ fn window_mode(args: &[String]) -> Option<Mode> {
                 settings = true;
                 index += 1;
             }
+            "--control" => {
+                if control.is_some() {
+                    return None;
+                }
+                let value = args.get(index + 1)?;
+                // Argument-level validation: the value must be a whole
+                // port number (the D65 model; port zero rides the
+                // kernel's ephemeral allocation — the D67 shape).
+                control = Some(value.parse().ok()?);
+                index += 2;
+            }
             value if !value.is_empty() && !value.starts_with('-') => {
                 if html.is_some() || url.is_some() || history || bookmarks || downloads || settings
                 {
@@ -271,6 +291,7 @@ fn window_mode(args: &[String]) -> Option<Mode> {
         bookmarks,
         downloads,
         settings,
+        control,
         exit_after,
         scroll: scroll.unwrap_or(0.0),
     })
@@ -294,6 +315,7 @@ fn main() -> ExitCode {
             bookmarks,
             downloads,
             settings,
+            control,
             exit_after,
             scroll,
         } => match window::run(
@@ -305,6 +327,7 @@ fn main() -> ExitCode {
             bookmarks,
             downloads,
             settings,
+            control,
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -376,6 +399,41 @@ mod tests {
     }
 
     #[test]
+    fn should_accept_the_control_port_flag() {
+        // Leg 167 (D49): the control-surface flag rides the window mode
+        // (the port parses whole; zero rides the ephemeral shape).
+        assert_eq!(
+            parse(&["--control".to_string(), "8080".to_string()]),
+            Mode::Window {
+                html: None,
+                url: None,
+                exit_after: None,
+                scroll: 0.0,
+                history: false,
+                bookmarks: false,
+                downloads: false,
+                settings: false,
+                control: Some(8080),
+            }
+        );
+    }
+
+    #[test]
+    fn should_reject_a_duplicate_control_flag() {
+        // The duplicate-flag gate (the D65 posture — one surface per
+        // concern).
+        assert_eq!(
+            parse(&[
+                "--control".to_string(),
+                "8080".to_string(),
+                "--control".to_string(),
+                "9090".to_string(),
+            ]),
+            Mode::Usage
+        );
+    }
+
+    #[test]
     fn should_start_window_mode_when_no_arguments() {
         assert_eq!(
             parse(&[]),
@@ -388,6 +446,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -405,6 +464,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -422,6 +482,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -443,6 +504,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -464,6 +526,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -539,6 +602,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -562,6 +626,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -629,6 +694,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -700,6 +766,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -720,6 +787,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -778,6 +846,7 @@ mod tests {
                 bookmarks: true,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -848,6 +917,7 @@ mod tests {
                 bookmarks: true,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -871,6 +941,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -892,6 +963,7 @@ mod tests {
                 bookmarks: false,
                 downloads: true,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -970,6 +1042,7 @@ mod tests {
                 bookmarks: false,
                 downloads: true,
                 settings: false,
+                control: None,
             }
         );
     }
@@ -991,6 +1064,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: true,
+                control: None,
             }
         );
     }
@@ -1065,6 +1139,7 @@ mod tests {
                 bookmarks: false,
                 downloads: false,
                 settings: true,
+                control: None,
             }
         );
     }

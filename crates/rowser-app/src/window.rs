@@ -146,6 +146,7 @@ use rowser_ui::settings::{SET_FORM_ACTION, SET_VALUE_FIELD, SettingEntry};
 
 use crate::chrome;
 use crate::content::{self, ContentError, Page};
+use crate::control;
 use crate::crash::contain_tab_work;
 use crate::default_page;
 use crate::form::{FormKey, FormState, ToggleKind};
@@ -191,6 +192,12 @@ pub(crate) enum WindowError {
     /// profile file never rides a WPT run, so a degraded fallback has
     /// nowhere honest to go).
     Storage(StorageError),
+    /// Binding the control surface failed (leg 167 — the D49 control
+    /// plane): the localhost listener could not bind (the port in use,
+    /// or the address unavailable). Resolved before the event loop
+    /// starts, so it is fatal without consuming the window (the D36
+    /// discipline).
+    Control(std::io::Error),
 }
 
 impl fmt::Display for WindowError {
@@ -206,6 +213,7 @@ impl fmt::Display for WindowError {
             Self::Navigation(err) => write!(f, "failed to fetch the document: {err}"),
             Self::Gpu(err) => write!(f, "windowed rendering failed: {err}"),
             Self::Storage(err) => write!(f, "failed to open the WPT run's storage: {err}"),
+            Self::Control(err) => write!(f, "failed to bind the control surface: {err}"),
         }
     }
 }
@@ -229,7 +237,7 @@ struct WsSession {
 /// shape; the recorded refinement).
 const WS_PUMP_INTERVAL: Duration = Duration::from_millis(50);
 
-struct WindowApp {
+pub(crate) struct WindowApp {
     /// Instant at which the loop exits itself; `None` runs until the window
     /// closes.
     deadline: Option<Instant>,
@@ -257,7 +265,7 @@ struct WindowApp {
     /// hit run's element identity onto a hydrated realm element through it.
     /// `None` mirrors the placeholder's page-less state — the windowed
     /// entry always builds one (D50).
-    script: Option<JsEngine>,
+    pub(crate) script: Option<JsEngine>,
     /// The realm's wall-clock origin (leg 66, D74): the instant the
     /// presented page's script surface was built — the realm's virtual
     /// clock (D56, host-driven) counts milliseconds from here, and the
@@ -279,12 +287,12 @@ struct WindowApp {
     /// file/default pages with no URL to navigate from; production
     /// injection rides the URL-entry leg together with the trust-anchors
     /// decision (D67's recorded roots-source question).
-    navigation: Option<Navigation>,
+    pub(crate) navigation: Option<Navigation>,
     /// The presented document's base URL (leg 60, D68): the base clicked
     /// link hrefs resolve against; `None` until the page loads from a URL
     /// (the v0 file/default-page entries have none — a relative href
     /// fail-closes without one).
-    base_url: Option<Url>,
+    pub(crate) base_url: Option<Url>,
     /// Whether the window presents the internal history listing page (leg
     /// 131, D138 — features.md C4's listing half): the page builds from
     /// the D136 visit store and the form submissions intercept — the
@@ -449,11 +457,18 @@ struct WindowApp {
     /// switch, the page-load scripts never re-run). The strip never
     /// empties: the entry seeds one tab + the close/new actions keep the
     /// invariant (closing the last tab opens a fresh one).
-    tabs: Vec<tabs::Tab>,
+    pub(crate) tabs: Vec<tabs::Tab>,
     /// The active tab's index (leg 154, D162): the tab the window
     /// presents. The nav controls' action + the session stack's pushes
     /// ride [`Self::tabs`]'s active entry directly.
-    active_tab: usize,
+    pub(crate) active_tab: usize,
+    /// The agent control surface (leg 167 — the charter P1 control
+    /// plane, D49): the localhost line listener the tick pumps. `None`
+    /// is the default posture (the surface is opt-in via `--control`).
+    /// App-lifetime state — the listener outlives the realm swap (the
+    /// commands drive the window state, not the realm — the D49 thin
+    /// control plane's discipline).
+    control: Option<control::ControlListener>,
     /// The omnibox's focus state (leg 150, D158 — features.md C2's input
     /// slice): `true` while the band's address-bar input carries the
     /// keyboard. The click on the band's omnibox rect focuses it (the
@@ -633,6 +648,22 @@ impl WindowApp {
     /// the window survives; a stale tree-order index fail-closes the
     /// feed (the D172 recorded index-shape refinement — the enumeration
     /// re-walks per feed call).
+    /// Pumps the agent control surface over the tick (leg 167 — the
+    /// charter P1 control plane, D49): the listener reads the pending
+    /// session's messages, dispatches the MCP commands over the window
+    /// state, and queues the responses. Report-and-continue (the D26
+    /// posture — the listener owns its failure bands).
+    fn tick_control(&mut self) {
+        // The take/restore shape: the listener's pump borrows the
+        // window state (the commands drive it), so the listener rides
+        // out of the struct for the pump (no reentrancy — pump never
+        // re-enters the tick).
+        if let Some(mut listener) = self.control.take() {
+            listener.pump(self);
+            self.control = Some(listener);
+        }
+    }
+
     fn tick_media(&mut self, elapsed_ms: u64) {
         // The discovery pass (the D172 seam's read side).
         let intents = {
@@ -1397,10 +1428,24 @@ impl WindowApp {
         // interval — the v0 shape has no socket readiness notification
         // (the D99 transport is caller-driven; the recorded refinement).
         let ws_wake = (!self.ws_sessions.is_empty()).then(|| Instant::now() + WS_PUMP_INTERVAL);
-        [timer_wake, fetch_wake, nav_wake, ws_wake, self.deadline]
-            .into_iter()
-            .flatten()
-            .min()
+        // Leg 167 (D49): the control surface re-arms the loop at the
+        // pump interval — the v0 shape has no socket readiness
+        // notification (the D100 WS_PUMP_INTERVAL sibling).
+        let control_wake = self
+            .control
+            .is_some()
+            .then(|| Instant::now() + control::CONTROL_POLL_INTERVAL);
+        [
+            timer_wake,
+            fetch_wake,
+            nav_wake,
+            ws_wake,
+            control_wake,
+            self.deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Rasterizes the built page at the current scroll offset below the
@@ -1488,7 +1533,7 @@ impl WindowApp {
     /// title → the base URL → the listing marker → "New Tab" — the
     /// bundle stays empty while the tab presents); the frozen tabs ride
     /// their bundles' [`Tab::label`].
-    fn tab_labels(&self) -> Vec<String> {
+    pub(crate) fn tab_labels(&self) -> Vec<String> {
         self.tabs
             .iter()
             .enumerate()
@@ -1507,7 +1552,7 @@ impl WindowApp {
     /// listing's name → "New Tab" (the default posture). The title
     /// rides the parse-time shape (the D137 visit-title sibling — a
     /// script-mutated title never rides).
-    fn live_tab_label(&self) -> String {
+    pub(crate) fn live_tab_label(&self) -> String {
         if let Some(title) = self
             .page
             .as_ref()
@@ -4206,7 +4251,7 @@ impl WindowApp {
     /// active tab itself is a silent no-op (the D94 out-of-range
     /// posture). The outgoing realm drains before the freeze (the
     /// D79/D84 posture).
-    fn switch_tab(&mut self, index: usize) {
+    pub(crate) fn switch_tab(&mut self, index: usize) {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
         }
@@ -4271,7 +4316,7 @@ impl WindowApp {
     /// realm drains before the freeze (the D79/D84 posture); the new tab
     /// rides the default-page posture (the new-tab page riding the
     /// configured homepage is a recorded refinement).
-    fn new_tab(&mut self) {
+    pub(crate) fn new_tab(&mut self) {
         let Some(tab) = self.build_default_tab() else {
             return;
         };
@@ -4290,7 +4335,7 @@ impl WindowApp {
     /// shape); a non-active close keeps the window's presented state
     /// (the strip re-renders at the next paint). The closed tab's state
     /// dies with it (restore-closed rides a recorded refinement).
-    fn close_tab(&mut self, index: usize) {
+    pub(crate) fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             eprintln!(
                 "rowser-app: the close of tab {index} is out of range ({} tabs); \
@@ -4678,7 +4723,7 @@ impl WindowApp {
     /// requires the scheme). A failed fetch presents the error page
     /// (the D151 shape) + unfocuses; a success unfocuses (the buffer
     /// drops — the unfocused paint reads the new base URL).
-    fn navigate_omnibox_entry(&mut self, entry: &str) {
+    pub(crate) fn navigate_omnibox_entry(&mut self, entry: &str) {
         if entry.is_empty() {
             return;
         }
@@ -5119,6 +5164,8 @@ impl ApplicationHandler for WindowApp {
         // drain microtasks (report-and-continue: the window survives a
         // failing tick).
         self.tick_scripts();
+        // Leg 167 (D49): the control surface pumps its pending session.
+        self.tick_control();
         // The run's exit deadline bounds the lifecycle (bounded runs):
         // past it, the loop exits.
         if self
@@ -6408,7 +6455,24 @@ pub(crate) fn run(
     bookmarks: bool,
     downloads: bool,
     settings: bool,
+    control_port: Option<u16>,
 ) -> Result<(), WindowError> {
+    // The control surface binds before the event loop starts (the D36
+    // discipline — a bad port never consumes a window): the localhost
+    // line listener the tick pumps (the D49 thin control plane's wire
+    // end, leg 167). `None` is the default posture (the surface is
+    // opt-in via `--control`).
+    let control = match control_port {
+        Some(port) => {
+            let listener = control::ControlListener::bind(port).map_err(WindowError::Control)?;
+            println!(
+                "rowser-app: control surface listening on {}",
+                listener.local_addr()
+            );
+            Some(listener)
+        }
+        None => None,
+    };
     // Resolve the document before the event loop starts (D36/D50/D69): a
     // missing, unreadable, unfetchable, or invalid page fails fast with a
     // clear error instead of opening a window that cannot show it. The URL
@@ -6755,6 +6819,7 @@ pub(crate) fn run(
         realm_signature: Some(realm_signature),
         navigation,
         base_url,
+        control,
         csp,
         csp_report_only,
         storage,
@@ -6981,6 +7046,7 @@ pub(crate) fn run_wpt(
         realm_signature: Some(realm_signature),
         navigation: Some(navigation),
         base_url: Some(resolved.final_url),
+        control: None,
         csp: resolved.csp,
         csp_report_only: resolved.csp_report_only,
         storage,
@@ -7079,6 +7145,15 @@ mod tests {
     use rowser_render::Color;
     use rowser_storage::DownloadState;
 
+    // The agent control surface pins (leg 167 — the charter P1 control
+    // plane, D49).
+    use crate::control::{
+        ControlCommand, ControlListener, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+        JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION, dispatch_command,
+        handle_mcp_message,
+    };
+    use crate::control_json::Json;
+
     #[test]
     fn should_fail_fast_when_the_html_file_cannot_be_read() {
         // The page is resolved before the event loop starts (D36), so a
@@ -7092,6 +7167,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .expect_err("a missing HTML file must fail the run");
         assert!(matches!(err, WindowError::Read(_)), "got {err:?}");
@@ -7196,6 +7272,7 @@ mod tests {
             realm_signature: Some(realm_signature),
             navigation,
             base_url,
+            control: None,
             csp: None,
             csp_report_only: None,
             storage,
@@ -12517,8 +12594,18 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let err = run(None, None, Some(&url), 0.0, false, false, false, false)
-            .expect_err("an unreachable URL must fail the run");
+        let err = run(
+            None,
+            None,
+            Some(&url),
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            None,
+        )
+        .expect_err("an unreachable URL must fail the run");
         assert!(matches!(err, WindowError::Navigation(_)), "got {err:?}");
     }
 
@@ -13700,6 +13787,7 @@ mod tests {
             realm_signature: Some(realm_signature),
             navigation,
             base_url: None,
+            control: None,
             history_page: true,
             bookmarks_page: false,
             downloads_page: false,
@@ -14086,6 +14174,7 @@ mod tests {
             realm_signature: Some(realm_signature),
             navigation,
             base_url: None,
+            control: None,
             history_page: false,
             bookmarks_page: true,
             downloads_page: false,
@@ -14871,6 +14960,7 @@ mod tests {
             realm_signature: Some(realm_signature),
             navigation,
             base_url: None,
+            control: None,
             history_page: false,
             bookmarks_page: false,
             downloads_page: true,
@@ -16373,6 +16463,7 @@ mod tests {
             realm_signature: Some(realm_signature),
             navigation,
             base_url: None,
+            control: None,
             history_page: false,
             bookmarks_page: false,
             downloads_page: false,
@@ -17391,5 +17482,532 @@ mod tests {
             "the settled record's identical source rides the re-drive (the \
              D167 re-set reloads — the browser shape)"
         );
+    }
+
+    // ----------------------------------------------------------------
+    // The agent control surface pins (leg 167 — the charter P1 control
+    // plane, D49): the dispatch execution over the window state + the
+    // MCP router vectors. The pure pins (tool vocabulary, argument
+    // gates, envelopes) ride `control.rs`'s own test module.
+    // ----------------------------------------------------------------
+
+    #[test]
+    fn should_navigate_when_the_control_plane_drives_navigate() {
+        let (mock, captured) =
+            NavMock::new(&[("https://control.example/page", "<title>Ctl</title>page")]);
+        let mut app = app_navigating("<title>Start</title>start", mock, None);
+        let result = dispatch_command(
+            &mut app,
+            ControlCommand::Navigate {
+                url: "https://control.example/page".to_owned(),
+            },
+        )
+        .expect("the navigate dispatch succeeds");
+        assert_eq!(
+            result.get("url"),
+            Some(&Json::String("https://control.example/page".to_owned()))
+        );
+        assert_eq!(
+            app.base_url.as_ref().map(Url::to_string),
+            Some("https://control.example/page".to_owned())
+        );
+        let saw_fetch = captured
+            .lock()
+            .expect("the recorder mutex is not poisoned")
+            .iter()
+            .any(|(url, ..)| url == "https://control.example/page");
+        assert!(saw_fetch, "the mock must see the navigation fetch");
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_window_has_no_navigation_surface() {
+        let mut app = app_over("<title>Start</title>start");
+        app.navigation = None;
+        let err = dispatch_command(
+            &mut app,
+            ControlCommand::Navigate {
+                url: "https://control.example/".to_owned(),
+            },
+        )
+        .expect_err("the navigate gate fails closed");
+        assert!(err.contains("no navigation surface"), "got {err:?}");
+    }
+
+    #[test]
+    fn should_evaluate_when_the_control_plane_drives_evaluate() {
+        let mut app = app_over("<title>Eval</title>eval");
+        let result = dispatch_command(
+            &mut app,
+            ControlCommand::Evaluate {
+                script: "1+1".to_owned(),
+            },
+        )
+        .expect("the evaluate dispatch succeeds");
+        assert_eq!(result.get("result"), Some(&Json::Number(2.0)));
+    }
+
+    #[test]
+    fn should_fail_closed_when_evaluate_has_no_realm() {
+        let mut app = app_over("<title>Eval</title>eval");
+        app.script = None;
+        let err = dispatch_command(
+            &mut app,
+            ControlCommand::Evaluate {
+                script: "1+1".to_owned(),
+            },
+        )
+        .expect_err("the realm gate fails closed");
+        assert!(err.contains("no script surface"), "got {err:?}");
+    }
+
+    #[test]
+    fn should_read_the_state_when_the_control_plane_drives_state() {
+        let (mock, _captured) = NavMock::new(&[]);
+        let base = Url::parse("https://control.example/page").expect("the base parses");
+        let mut app = app_navigating("<title>Ctl</title>body", mock, Some(base));
+        let result =
+            dispatch_command(&mut app, ControlCommand::State).expect("the state dispatch succeeds");
+        assert_eq!(
+            result.get("url"),
+            Some(&Json::String("https://control.example/page".to_owned()))
+        );
+        assert_eq!(result.get("title"), Some(&Json::String("Ctl".to_owned())));
+        assert_eq!(result.get("tabs"), Some(&Json::Number(1.0)));
+        assert_eq!(result.get("active_tab"), Some(&Json::Number(0.0)));
+    }
+
+    #[test]
+    fn should_open_a_tab_when_the_control_plane_drives_new_tab() {
+        let mut app = app_over("<title>Start</title>start");
+        let result = dispatch_command(&mut app, ControlCommand::NewTab)
+            .expect("the new-tab dispatch succeeds");
+        assert_eq!(result.get("tabs"), Some(&Json::Number(2.0)));
+        assert_eq!(result.get("active_tab"), Some(&Json::Number(1.0)));
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+    }
+
+    #[test]
+    fn should_fail_closed_when_close_tab_index_is_out_of_range() {
+        let mut app = app_over("<title>Start</title>start");
+        let err = dispatch_command(&mut app, ControlCommand::CloseTab { index: 5 })
+            .expect_err("the range gate fails closed");
+        assert!(err.contains("out of range"), "got {err:?}");
+        assert_eq!(app.tabs.len(), 1, "the strip stays put");
+    }
+
+    #[test]
+    fn should_close_a_tab_when_the_control_plane_drives_close_tab() {
+        let mut app = app_over("<title>Start</title>start");
+        app.new_tab();
+        assert_eq!(app.tabs.len(), 2);
+        let result = dispatch_command(&mut app, ControlCommand::CloseTab { index: 1 })
+            .expect("the close dispatch succeeds");
+        assert_eq!(result.get("tabs"), Some(&Json::Number(1.0)));
+        assert_eq!(result.get("active_tab"), Some(&Json::Number(0.0)));
+    }
+
+    #[test]
+    fn should_switch_a_tab_when_the_control_plane_drives_switch_tab() {
+        let mut app = app_over("<title>Start</title>start");
+        app.new_tab();
+        assert_eq!(app.active_tab, 1);
+        let result = dispatch_command(&mut app, ControlCommand::SwitchTab { index: 0 })
+            .expect("the switch dispatch succeeds");
+        assert_eq!(result.get("tabs"), Some(&Json::Number(2.0)));
+        assert_eq!(result.get("active_tab"), Some(&Json::Number(0.0)));
+        assert_eq!(app.active_tab, 0);
+    }
+
+    #[test]
+    fn should_list_tabs_when_the_control_plane_drives_list_tabs() {
+        let mut app = app_over("<title>Start</title>start");
+        let result = dispatch_command(&mut app, ControlCommand::ListTabs)
+            .expect("the list dispatch succeeds");
+        let labels = result
+            .get("tabs")
+            .and_then(Json::as_array)
+            .expect("labels ride");
+        assert_eq!(labels.len(), 1);
+        assert_eq!(result.get("active_tab"), Some(&Json::Number(0.0)));
+    }
+
+    #[test]
+    fn should_initialize_when_the_mcp_message_ride() {
+        let mut app = app_over("<title>Start</title>start");
+        let message =
+            Json::parse(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        assert_eq!(
+            response.get("jsonrpc"),
+            Some(&Json::String("2.0".to_owned()))
+        );
+        assert_eq!(response.get("id"), Some(&Json::Number(1.0)));
+        let result = response.get("result").expect("the result rides");
+        assert_eq!(
+            result.get("protocolVersion"),
+            Some(&Json::String(MCP_PROTOCOL_VERSION.to_owned()))
+        );
+        assert!(result.get("capabilities").is_some());
+        assert!(result.get("serverInfo").is_some());
+    }
+
+    #[test]
+    fn should_ping_when_the_mcp_message_ride() {
+        let mut app = app_over("<title>Start</title>start");
+        let message = Json::parse(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#).expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        assert_eq!(response.get("id"), Some(&Json::String("p".to_owned())));
+        assert_eq!(response.get("result"), Some(&Json::Object(Vec::new())));
+    }
+
+    #[test]
+    fn should_list_tools_when_the_mcp_message_ride() {
+        let mut app = app_over("<title>Start</title>start");
+        let message =
+            Json::parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let tools = response
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .and_then(Json::as_array)
+            .expect("the tools ride");
+        assert_eq!(tools.len(), 7);
+    }
+
+    #[test]
+    fn should_call_a_tool_when_the_mcp_message_ride() {
+        let (mock, _captured) = NavMock::new(&[]);
+        let base = Url::parse("https://control.example/page").expect("the base parses");
+        let mut app = app_navigating("<title>Ctl</title>body", mock, Some(base));
+        let message = Json::parse(
+            r#"{"jsonrpc":"2.0","id":"s1","method":"tools/call","params":{"name":"state"}}"#,
+        )
+        .expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let result = response.get("result").expect("the result rides");
+        assert_eq!(result.get("isError"), Some(&Json::Bool(false)));
+        let content = result
+            .get("content")
+            .and_then(Json::as_array)
+            .expect("content rides");
+        let text = content[0]
+            .get("text")
+            .and_then(Json::as_str)
+            .expect("text rides");
+        let state: Json = Json::parse(text).expect("the text is the serialized state");
+        assert_eq!(
+            state.get("url"),
+            Some(&Json::String("https://control.example/page".to_owned()))
+        );
+        assert_eq!(state.get("tabs"), Some(&Json::Number(1.0)));
+    }
+
+    #[test]
+    fn should_answer_an_error_when_the_tool_is_unknown() {
+        let mut app = app_over("<title>Start</title>start");
+        let message = Json::parse(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bogus"}}"#,
+        )
+        .expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let error = response.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_INVALID_PARAMS as f64))
+        );
+    }
+
+    #[test]
+    fn should_stay_silent_when_the_message_is_a_notification() {
+        let mut app = app_over("<title>Start</title>start");
+        let message = Json::parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .expect("parses");
+        assert!(handle_mcp_message(&mut app, &message).is_none());
+    }
+
+    #[test]
+    fn should_answer_invalid_request_when_the_shape_is_bad() {
+        let mut app = app_over("<title>Start</title>start");
+        // No method.
+        let message = Json::parse(r#"{"jsonrpc":"2.0","id":4}"#).expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let error = response.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_INVALID_REQUEST as f64))
+        );
+        // Bad version.
+        let message = Json::parse(r#"{"jsonrpc":"1.0","id":5,"method":"ping"}"#).expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let error = response.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_INVALID_REQUEST as f64))
+        );
+        // No id on an invalid shape: the id rides Null.
+        let message = Json::parse(r#"{"jsonrpc":"2.0"}"#).expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        assert_eq!(response.get("id"), Some(&Json::Null));
+    }
+
+    #[test]
+    fn should_answer_method_not_found_when_the_method_is_unknown() {
+        let mut app = app_over("<title>Start</title>start");
+        let message =
+            Json::parse(r#"{"jsonrpc":"2.0","id":6,"method":"bogus/method"}"#).expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let error = response.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_METHOD_NOT_FOUND as f64))
+        );
+    }
+
+    #[test]
+    fn should_answer_an_error_result_when_the_tool_arguments_are_bad() {
+        let mut app = app_over("<title>Start</title>start");
+        let message = Json::parse(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"navigate","arguments":{}}}"#,
+        )
+        .expect("parses");
+        let response = handle_mcp_message(&mut app, &message).expect("a response rides");
+        let result = response.get("result").expect("the result rides");
+        assert_eq!(result.get("isError"), Some(&Json::Bool(true)));
+        let content = result
+            .get("content")
+            .and_then(Json::as_array)
+            .expect("content rides");
+        let text = content[0]
+            .get("text")
+            .and_then(Json::as_str)
+            .expect("text rides");
+        assert!(text.contains("url"), "the gate message rides: {text:?}");
+    }
+
+    /// The control-transport test client: connects to the window's
+    /// listener, writes one request, and pumps the loop until the
+    /// response line lands (the v0 transport has no readiness
+    /// notification — the bounded pump-and-read shape, the D100
+    /// sibling).
+    fn control_round_trip(app: &mut WindowApp, request: &str) -> Json {
+        let addr = app
+            .control
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        stream
+            .write_all(request.as_bytes())
+            .expect("the write succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        let mut line = String::new();
+        for _ in 0..50 {
+            app.tick_control();
+            let mut buf = [0u8; 512];
+            match stream.read(&mut buf) {
+                Ok(0) => panic!("the session ended before the response"),
+                Ok(n) => {
+                    line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if line.ends_with('\n') {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => panic!("the control read failed: {err}"),
+            }
+        }
+        Json::parse(line.trim_end()).expect("the response is JSON")
+    }
+
+    #[test]
+    fn should_accept_and_answer_when_a_client_writes_a_line() {
+        let mut app = app_over("<title>Ctl</title>ctl");
+        app.control = Some(ControlListener::bind(0).expect("the bind succeeds"));
+        let response = control_round_trip(
+            &mut app,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+        );
+        assert_eq!(
+            response.get("jsonrpc"),
+            Some(&Json::String("2.0".to_owned()))
+        );
+        assert_eq!(response.get("id"), Some(&Json::Number(1.0)));
+        assert!(response.get("result").is_some());
+    }
+
+    #[test]
+    fn should_buffer_a_partial_message_when_it_arrives_in_two_writes() {
+        let mut app = app_over("<title>Ctl</title>ctl");
+        app.control = Some(ControlListener::bind(0).expect("the bind succeeds"));
+        let addr = app
+            .control
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        // The first half rides the buffer — no frame yet.
+        stream
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"met")
+            .expect("the first write succeeds");
+        stream
+            .set_nonblocking(true)
+            .expect("the non-blocking set succeeds");
+        app.tick_control();
+        // The rest completes the frame; the answer rides.
+        stream
+            .write_all(b"hod\":\"ping\"}\n")
+            .expect("the second write succeeds");
+        let mut line = String::new();
+        for _ in 0..50 {
+            app.tick_control();
+            let mut buf = [0u8; 512];
+            match stream.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if line.ends_with('\n') {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => panic!("the control read failed: {err}"),
+            }
+        }
+        let response = Json::parse(line.trim_end()).expect("the response is JSON");
+        assert_eq!(response.get("id"), Some(&Json::Number(1.0)));
+        assert!(response.get("result").is_some());
+    }
+
+    #[test]
+    fn should_answer_a_parse_error_when_the_line_is_not_json() {
+        let mut app = app_over("<title>Ctl</title>ctl");
+        app.control = Some(ControlListener::bind(0).expect("the bind succeeds"));
+        let response = control_round_trip(&mut app, "not json\n");
+        let error = response.get("error").expect("the error rides");
+        assert_eq!(
+            error.get("code"),
+            Some(&Json::Number(JSONRPC_PARSE_ERROR as f64))
+        );
+        // The window survives the malformed line: the next session rides.
+        let state = control_round_trip(
+            &mut app,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+        );
+        assert!(state.get("result").is_some());
+    }
+
+    #[test]
+    fn should_accept_a_fresh_session_when_the_first_client_disconnects() {
+        let mut app = app_over("<title>Ctl</title>ctl");
+        app.control = Some(ControlListener::bind(0).expect("the bind succeeds"));
+        let addr = app
+            .control
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        // The first session: connect, ping, then drop the stream (the
+        // EOF band closes the session on the next pump).
+        {
+            let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+            stream
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+                .expect("the write succeeds");
+            app.tick_control();
+        }
+        // The second client rides a fresh session.
+        let response = control_round_trip(
+            &mut app,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+        );
+        assert_eq!(response.get("id"), Some(&Json::Number(2.0)));
+        assert!(response.get("result").is_some());
+    }
+
+    #[test]
+    fn should_close_the_session_when_the_buffer_exceeds_the_cap() {
+        let mut app = app_over("<title>Ctl</title>ctl");
+        app.control = Some(ControlListener::bind(0).expect("the bind succeeds"));
+        let addr = app
+            .control
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+        // The oversized session: write past the cap in chunks (no
+        // newline — the frame never completes). The server closes the
+        // session at the cap; the client observes the close (the write
+        // fails once the peer is gone).
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut closed = false;
+        for _ in 0..40 {
+            match stream.write_all(&chunk) {
+                Ok(()) => {}
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+            app.tick_control();
+        }
+        assert!(closed, "the cap close rides");
+        // The window survives the cap close: a fresh session rides.
+        let response = control_round_trip(
+            &mut app,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n",
+        );
+        assert_eq!(response.get("id"), Some(&Json::Number(3.0)));
+    }
+
+    #[test]
+    fn should_close_the_session_when_the_client_ends_cleanly_after_reading() {
+        let mut app = app_over("<title>Ctl</title>ctl");
+        app.control = Some(ControlListener::bind(0).expect("the bind succeeds"));
+        let addr = app
+            .control
+            .as_ref()
+            .expect("the listener rides")
+            .local_addr();
+        // The first client: connect, ping, read the answer (draining the
+        // buffer — an unread buffer rides the RST band on drop instead),
+        // then drop: the clean-FIN band (the server's read rides
+        // `Ok(0)`, the session closes after the final flush).
+        {
+            let mut stream = StdTcpStream::connect(addr).expect("the connect succeeds");
+            stream
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+                .expect("the write succeeds");
+            app.tick_control();
+            stream
+                .set_nonblocking(true)
+                .expect("the non-blocking set succeeds");
+            let mut line = String::new();
+            for _ in 0..50 {
+                app.tick_control();
+                let mut buf = [0u8; 512];
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if line.ends_with('\n') {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => panic!("the control read failed: {err}"),
+                }
+            }
+            let first = Json::parse(line.trim_end()).expect("the answer is JSON");
+            assert_eq!(first.get("id"), Some(&Json::Number(1.0)));
+        } // the clean drop — the server's next read rides `Ok(0)`.
+        // The second client rides a fresh session.
+        let response = control_round_trip(
+            &mut app,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+        );
+        assert_eq!(response.get("id"), Some(&Json::Number(2.0)));
+        assert!(response.get("result").is_some());
     }
 }
