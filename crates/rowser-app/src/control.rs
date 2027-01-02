@@ -32,14 +32,17 @@
 //! — text/key/click over the window's injection seams), downloads
 //! (the store seams), and preferences (the settings seams). The DOM
 //! capture noun landed at leg 172 (D180 — the `dom` tool over the
-//! `rowser-dom` serializer); the screenshot capture noun rides later
-//! legs (it needs the PNG-encoder / framebuffer-readback design layers).
+//! `rowser-dom` serializer); the screenshot capture noun landed at leg
+//! 173 (D181 — the `screenshot` tool over the presented framebuffer —
+//! the windowed pipeline rasterizes into the CPU-side buffer, so the
+//! capture rides `encode_png` with no GPU readback).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use rowser_net::Url;
+use rowser_net::base64_encode;
 use rowser_script::ScriptValue;
 use rowser_storage::Download;
 use winit::event::MouseButton;
@@ -64,12 +67,14 @@ pub(crate) const JSONRPC_INVALID_PARAMS: i64 = -32602;
 /// `tools/call` dispatches). The v1 extension (leg 171 — D179) rides
 /// the remaining pure-glue D8 nouns: input injection + downloads +
 /// preferences. The v2 extension (leg 172 — D180) adds the DOM capture
-/// noun (`dom`).
-const TOOLS: [&str; 15] = [
+/// noun (`dom`). The v3 extension (leg 173 — D181) adds the screenshot
+/// capture noun (`screenshot`).
+const TOOLS: [&str; 16] = [
     "navigate",
     "evaluate",
     "state",
     "dom",
+    "screenshot",
     "new_tab",
     "close_tab",
     "switch_tab",
@@ -113,6 +118,11 @@ pub(crate) fn tool_definitions() -> Vec<Json> {
         tool(
             "dom",
             "Reads the presented page's DOM as an HTML string (the app's presented document tree — realm-fresh across script mutations, the D83 snapshot shape).",
+            object_schema(&[], &[]),
+        ),
+        tool(
+            "screenshot",
+            "Captures the presented window frame as a base64-encoded PNG (the app's presented framebuffer — the last rasterized frame; the width and height ride alongside).",
             object_schema(&[], &[]),
         ),
         tool(
@@ -260,6 +270,8 @@ pub(crate) enum ControlCommand {
     State,
     /// Capture the presented document as an HTML string.
     Dom,
+    /// Capture the presented window frame as a base64-encoded PNG.
+    Screenshot,
     /// Open a fresh tab.
     NewTab,
     /// Close the tab at the index.
@@ -301,6 +313,7 @@ pub(crate) fn parse_command(name: &str, arguments: &Json) -> Result<ControlComma
         }),
         "state" => Ok(ControlCommand::State),
         "dom" => Ok(ControlCommand::Dom),
+        "screenshot" => Ok(ControlCommand::Screenshot),
         "new_tab" => Ok(ControlCommand::NewTab),
         "close_tab" => Ok(ControlCommand::CloseTab {
             index: tab_index_arguments(name, arguments)?,
@@ -745,6 +758,28 @@ pub(crate) fn dispatch_command(
                 "html".to_owned(),
                 Json::String(page.document().to_html()),
             )]))
+        }
+        ControlCommand::Screenshot => {
+            // The screenshot capture noun (leg 173 — D181): the app's
+            // presented framebuffer rides as the capture source — the
+            // windowed pipeline rasterizes into the CPU-side buffer (the
+            // wgpu renderer uploads it), so the capture rides the PNG
+            // encoder with no GPU readback; the D49 thin-plane shape
+            // (the capture reads what the window presents, not a parallel
+            // raster).
+            let png = rowser_render::encode_png(&app.framebuffer)
+                .map_err(|err| format!("the PNG encoder failed: {err}"))?;
+            Ok(Json::Object(vec![
+                ("png".to_owned(), Json::String(base64_encode(&png))),
+                (
+                    "width".to_owned(),
+                    Json::Number(f64::from(app.framebuffer.width())),
+                ),
+                (
+                    "height".to_owned(),
+                    Json::Number(f64::from(app.framebuffer.height())),
+                ),
+            ]))
         }
         ControlCommand::NewTab => {
             app.new_tab();
@@ -1202,6 +1237,13 @@ mod tests {
         assert_eq!(
             parse_command("dom", &empty).expect("the gate passes"),
             ControlCommand::Dom
+        );
+        // The screenshot capture tool (leg 173 — D181) rides the absent
+        // shape: the capture reads the presented framebuffer, no
+        // arguments gate.
+        assert_eq!(
+            parse_command("screenshot", &empty).expect("the gate passes"),
+            ControlCommand::Screenshot
         );
     }
 

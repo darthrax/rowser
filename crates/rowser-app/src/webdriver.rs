@@ -23,10 +23,14 @@
 //! extends it with `POST /session/{id}/input` — the input-injection
 //! route whose body rides the shared input grammar the MCP `input`
 //! tool's arguments ride (one gate, both surfaces — the D49
-//! discipline). Window handles are the D162 tab-index
-//! strings (the model is index-based — the stable-handle shape rides a
-//! recorded refinement); sessions track the current handle and validate
-//! it per command (a dangling handle fails closed `no such window`).
+//! discipline). The v3 extension (leg 173 — D181) adds the W3C
+//! screenshot command `GET /session/{id}/screenshot` — the value
+//! rides the base64 PNG over the shared capture seam the MCP
+//! `screenshot` tool rides (one capture body, both surfaces). Window
+//! handles are the D162 tab-index strings (the model is index-based —
+//! the stable-handle shape rides a recorded refinement); sessions
+//! track the current handle and validate it per command (a dangling
+//! handle fails closed `no such window`).
 //!
 //! The error taxonomy follows the WebDriver shape: the `value.error`
 //! code + the `message` + the empty `stacktrace`, with the v0 status
@@ -38,12 +42,13 @@
 //! rides as given); no `arguments` binding on `execute/sync` (a
 //! non-empty args list fails closed); the session ids ride as an
 //! ephemeral monotonic counter; one connection at a time; no element
-//! commands, no screenshot capture (the D8 nouns ride later legs —
-//! input injection landed at leg 171, D179); the navigation rides
-//! fire-and-forget (the D159 entry converges on the tick). The
-//! `/input` route is the endpoint's recorded non-W3C shape (the W3C
-//! Actions API rides a refinement); the downloads + preferences nouns
-//! ride the MCP surface until their WebDriver routes land.
+//! commands (the D8 nouns ride later legs — input injection landed at
+//! leg 171, D179; screenshot capture landed at leg 173, D181); the
+//! navigation rides fire-and-forget (the D159 entry converges on the
+//! tick). The `/input` route is the endpoint's recorded non-W3C shape
+//! (the W3C Actions API rides a refinement); the downloads +
+//! preferences nouns ride the MCP surface until their WebDriver
+//! routes land.
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
@@ -280,6 +285,10 @@ pub(crate) enum WdRoute {
     /// injection route — leg 171, D179; the body rides the shared
     /// input grammar the MCP `input` tool's arguments ride).
     Input(String),
+    /// `GET /session/{id}/screenshot` (the W3C screenshot command —
+    /// leg 173, D181; the value rides the base64 PNG directly, over
+    /// the shared capture seam the MCP `screenshot` tool rides).
+    Screenshot(String),
     /// The path shape knows the method; the given method differs.
     MethodNotAllowed,
     /// The path shape is unlisted.
@@ -329,6 +338,8 @@ pub(crate) fn classify(method: &str, target: &str) -> WdRoute {
                 (_, ["window", "new"]) => WdRoute::MethodNotAllowed,
                 ("POST", ["input"]) => WdRoute::Input(id),
                 (_, ["input"]) => WdRoute::MethodNotAllowed,
+                ("GET", ["screenshot"]) => WdRoute::Screenshot(id),
+                (_, ["screenshot"]) => WdRoute::MethodNotAllowed,
                 _ => WdRoute::UnknownCommand,
             }
         }
@@ -419,7 +430,8 @@ pub(crate) fn handle_request(
                 | WdRoute::SwitchWindow(id)
                 | WdRoute::NewWindow(id)
                 | WdRoute::CloseWindow(id)
-                | WdRoute::Input(id) => id.clone(),
+                | WdRoute::Input(id)
+                | WdRoute::Screenshot(id) => id.clone(),
                 _ => unreachable!("the non-session routes matched above"),
             };
             if sessions.get(&id).is_none() {
@@ -564,6 +576,28 @@ fn dispatch_session_command(
             }
             match dispatch_command(app, command) {
                 Ok(value) => value_response(value),
+                Err(err) => WdError::unknown_error(err).to_response(),
+            }
+        }
+        WdRoute::Screenshot(_) => {
+            // The implicit switch: the capture seams ride the active
+            // tab's presented framebuffer (the SetUrl/Execute/Input
+            // posture — the D162 freeze/thaw makes the presented frame
+            // the active tab's).
+            if handle != app.active_tab {
+                let _ = dispatch_command(
+                    app,
+                    ControlCommand::SwitchTab {
+                        index: handle as u64,
+                    },
+                );
+            }
+            // The W3C shape: the value rides the base64 PNG directly —
+            // the shared capture seam (the MCP `screenshot` tool's
+            // dispatch arm) is the single capture body (one body, both
+            // surfaces — the D49 discipline).
+            match dispatch_command(app, ControlCommand::Screenshot) {
+                Ok(result) => value_response(result.get("png").cloned().unwrap_or(Json::Null)),
                 Err(err) => WdError::unknown_error(err).to_response(),
             }
         }

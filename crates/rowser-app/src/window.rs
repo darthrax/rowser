@@ -536,8 +536,9 @@ pub(crate) struct WindowApp {
     crash_probe: Option<String>,
     /// The page to present: the real content raster at the current scroll
     /// offset (leg 17, D36; leg 18, D37), stretched to the surface (D26 v0
-    /// semantics).
-    framebuffer: Framebuffer,
+    /// semantics). Crate-visible for the capture seams (the D180 `page`
+    /// promotion precedent — leg 173's screenshot capture rides it).
+    pub(crate) framebuffer: Framebuffer,
 }
 
 impl WindowApp {
@@ -18103,6 +18104,65 @@ mod tests {
         assert!(html.contains("<p></p>"), "the mutation must ride: {html}");
     }
 
+    // The screenshot capture pins (leg 173 — D181): the `screenshot`
+    // tool rides the app's presented framebuffer (the CPU-side pixel
+    // buffer the windowed pipeline rasterizes into — the wgpu renderer
+    // uploads it; no GPU readback rides).
+
+    #[test]
+    fn should_capture_the_screenshot_when_the_control_plane_drives_screenshot() {
+        let mut app = app_over("<title>Shot</title>hello");
+        let result =
+            dispatch_command(&mut app, ControlCommand::Screenshot).expect("the capture succeeds");
+        // The PNG signature's base64 shape rides (the `iVBORw0KGgo…`
+        // prefix — the encoder is deterministic, so the shape is fixed).
+        let png = result
+            .get("png")
+            .and_then(Json::as_str)
+            .expect("the png rides");
+        assert!(
+            png.starts_with("iVBORw0KGgo"),
+            "the PNG shape rides: {:.20}…",
+            png
+        );
+        assert_eq!(
+            result.get("width"),
+            Some(&Json::Number(f64::from(SAMPLE_WIDTH)))
+        );
+        assert_eq!(
+            result.get("height"),
+            Some(&Json::Number(f64::from(SAMPLE_HEIGHT)))
+        );
+        // The encoder is deterministic: an identical framebuffer
+        // encodes to identical bytes.
+        let again =
+            dispatch_command(&mut app, ControlCommand::Screenshot).expect("the capture succeeds");
+        assert_eq!(
+            again.get("png"),
+            result.get("png"),
+            "the capture is deterministic"
+        );
+    }
+
+    #[test]
+    fn should_capture_the_live_framebuffer_when_the_window_repaints() {
+        let mut app = app_over("<title>Shot</title>hello");
+        let before =
+            dispatch_command(&mut app, ControlCommand::Screenshot).expect("the capture succeeds");
+        // A repaint changes the presented pixels: the capture rides the
+        // live buffer, not a stale copy. The sample page's raster rides
+        // the white background, so the repaint rides a distinct color
+        // (the D179 ink-pin shape).
+        app.framebuffer.clear(Color::BLACK);
+        let after =
+            dispatch_command(&mut app, ControlCommand::Screenshot).expect("the capture succeeds");
+        assert_ne!(
+            after.get("png"),
+            before.get("png"),
+            "the live frame rides the capture"
+        );
+    }
+
     #[test]
     fn should_open_a_tab_when_the_control_plane_drives_new_tab() {
         let mut app = app_over("<title>Start</title>start");
@@ -18199,10 +18259,11 @@ mod tests {
             .and_then(|result| result.get("tools"))
             .and_then(Json::as_array)
             .expect("the tools ride");
-        assert_eq!(tools.len(), 15, "the v2 vocabulary rides");
-        // The v0 + v1 + v2 names ride (leg 171 — D179: the remaining
+        assert_eq!(tools.len(), 16, "the v3 vocabulary rides");
+        // The v0 + v1 + v2 + v3 names ride (leg 171 — D179: the remaining
         // pure-glue D8 nouns — input injection + downloads +
-        // preferences; leg 172 — D180: the DOM capture noun).
+        // preferences; leg 172 — D180: the DOM capture noun; leg 173 —
+        // D181: the screenshot capture noun).
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Json::as_str))
@@ -18214,6 +18275,7 @@ mod tests {
                 "evaluate",
                 "state",
                 "dom",
+                "screenshot",
                 "new_tab",
                 "close_tab",
                 "switch_tab",
@@ -18709,6 +18771,52 @@ mod tests {
             classify("GET", "/session/abc/input/extra"),
             WdRoute::UnknownCommand
         );
+    }
+
+    #[test]
+    fn should_classify_the_screenshot_route_when_it_rides() {
+        assert_eq!(
+            classify("GET", "/session/abc/screenshot"),
+            WdRoute::Screenshot("abc".to_owned())
+        );
+        assert_eq!(
+            classify("POST", "/session/abc/screenshot"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("PUT", "/session/abc/screenshot"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("GET", "/session/abc/screenshot/extra"),
+            WdRoute::UnknownCommand
+        );
+    }
+
+    #[test]
+    fn should_capture_the_screenshot_when_the_webdriver_route_rides() {
+        let mut app = app_over("<title>Shot</title>hello");
+        let mut sessions = WdSessionStore::new();
+        let session = sessions.create(app.active_tab);
+        let target = format!("/session/{session}/screenshot");
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        // The W3C shape: the value rides the base64 PNG directly.
+        let value = outcome
+            .body
+            .get("value")
+            .and_then(Json::as_str)
+            .expect("the value rides");
+        assert!(
+            value.starts_with("iVBORw0KGgo"),
+            "the PNG shape rides: {:.20}…",
+            value
+        );
+        // The dangling session fails closed.
+        let request = webdriver_request("GET", "/session/nope/screenshot", None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 404);
     }
 
     #[test]
