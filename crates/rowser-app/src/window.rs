@@ -122,8 +122,9 @@ use rowser_net::{
 };
 use rowser_render::{Framebuffer, GpuBackend, GpuError, GpuRenderer};
 use rowser_script::{
-    FetchOutcome, JsEngine, PendingFetch, RealmSnapshot, ScriptError, ScriptSlot, ScriptValue,
-    StorageWriteKind, StorageWriteOp, WsOpenRequest, WsSend, WsSendRequest, collect_script_slots,
+    FetchOutcome, JsEngine, MediaDisplayState, PendingFetch, RealmSnapshot, ScriptError,
+    ScriptSlot, ScriptValue, StorageWriteKind, StorageWriteOp, WsOpenRequest, WsSend,
+    WsSendRequest, collect_script_slots,
 };
 use rowser_shell::{NavError, Navigation, NavigationResult, initiate_download, retry_download};
 use rowser_storage::{DownloadState, Storage, StorageError};
@@ -836,10 +837,11 @@ impl WindowApp {
         // discovery seam's consumer — every paired track with a present
         // source drives through the D170 loader + the D186 parser; the
         // cue store pairs the cues with the media element through the
-        // which-th token. Orphan tracks (no media ancestor) ride the
-        // recorded ignore posture — the host leg never rides a
-        // fabricated pairing. The fetch-once gate stops the re-fetch
-        // (the identical source never re-drives).
+        // element-map id (the D189 token — reshaped from the D188
+        // which-th token at the display seat). Orphan tracks (no media
+        // ancestor) ride the recorded ignore posture — the host leg
+        // never rides a fabricated pairing. The fetch-once gate stops
+        // the re-fetch (the identical source never re-drives).
         let track_intents =
             self.script
                 .as_mut()
@@ -868,14 +870,44 @@ impl WindowApp {
                     media::drive_track_fetch(intent, self.base_url.as_ref(), client, wall_now_ms())
                 };
                 match outcome {
-                    Ok(cues) => self.media_host.note_track_cues(
-                        track_which,
-                        media::TrackCueRecord {
-                            media_which,
-                            src: src.to_owned(),
-                            cues,
-                        },
-                    ),
+                    Ok(cues) => {
+                        // The D189 pairing: the record rides the media
+                        // element's element-map id (the display leg's
+                        // identity space — the D188 which-th token gave
+                        // way at the store). An unresolvable id (the
+                        // uncommitted realm-created shape) skips the
+                        // store honestly — the gate stays claimed (the
+                        // D173 failed-record posture extends).
+                        let media_id = {
+                            let Some(script) = self.script.as_mut() else {
+                                break;
+                            };
+                            match script.media_element_ids() {
+                                Ok(ids) => ids.get(media_which).copied().flatten(),
+                                Err(err) => {
+                                    eprintln!(
+                                        "rowser-app: the captions tick could not read the media element ids ({err})"
+                                    );
+                                    None
+                                }
+                            }
+                        };
+                        match media_id {
+                            Some(media_id) => self.media_host.note_track_cues(
+                                track_which,
+                                media::TrackCueRecord {
+                                    media_id,
+                                    src: src.to_owned(),
+                                    cues,
+                                },
+                            ),
+                            None => {
+                                eprintln!(
+                                    "rowser-app: the track's media ancestor carries no element-map id ({src:?}) — the cues stay unpaired (the gate stays claimed)"
+                                );
+                            }
+                        }
+                    }
                     Err(err) => {
                         eprintln!(
                             "rowser-app: the media tick could not fetch the track source {src:?} ({err})"
@@ -5355,12 +5387,17 @@ impl WindowApp {
             },
             None => Vec::new(),
         };
+        // The captions pairing (leg 181 — the D189 display seat): the
+        // cue store's records pair with the display states through the
+        // element-map id; the active caption texts ride the rebuild.
+        let captions = Self::media_captions(&self.media_host, &media_states);
         if let Err(err) = page.rebuild(
             self.focus.focused().map(Vec::as_slice),
             self.form.checked(),
             caret,
             &text,
             &media_states,
+            &captions,
         ) {
             eprintln!("rowser-app: repaint failed ({err}); keeping the last frame");
             return;
@@ -5378,6 +5415,42 @@ impl WindowApp {
             renderer.upload(&self.framebuffer);
         }
         self.render_frame();
+    }
+
+    /// The active caption texts per media element id (leg 181 — the
+    /// D189 display seat): the cue store's records pair with the realm
+    /// display states through the media element's element-map id (the
+    /// D189 pairing token); the first record (tree order) with an active
+    /// cue at the element's position rides per id (the v0 selection
+    /// shape — the default/srclang/kind selection rides a recorded
+    /// refinement). A record whose id carries no display state skips
+    /// (the honest shape — the element left the presented tree between
+    /// the fetch and the repaint).
+    fn media_captions(
+        host: &media::MediaHostState,
+        media_states: &[MediaDisplayState],
+    ) -> Vec<(usize, String)> {
+        let mut captions: Vec<(usize, String)> = Vec::new();
+        for record in host.track_cue_records().iter().flatten() {
+            if captions
+                .iter()
+                .any(|(caption_id, _)| *caption_id == record.media_id)
+            {
+                continue;
+            }
+            let Some(state) = media_states
+                .iter()
+                .find(|state| state.id == record.media_id)
+            else {
+                continue;
+            };
+            if let Some(text) =
+                crate::media_paint::active_caption_text(&record.cues, state.current_time)
+            {
+                captions.push((record.media_id, text.to_owned()));
+            }
+        }
+        captions
     }
 }
 
@@ -18011,8 +18084,10 @@ mod tests {
     // The track fetch pass rides the tick's media host wiring: every
     // paired track with a present source drives through the D170 loader
     // + the D186 parser, and the cue store pairs the cues with the media
-    // element through the D187 which-th token. Orphan tracks ride the
-    // recorded ignore posture; the fetch-once gate stops the re-fetch.
+    // element through the element-map identity token (the D189 reshape —
+    // the D188 which-th token gave way to the display leg's identity
+    // space). Orphan tracks ride the recorded ignore posture; the
+    // fetch-once gate stops the re-fetch.
 
     /// A minimal WebVTT fixture (the D186 fixture shape — hand-built,
     /// FS-free): two cues with known timings + text.
@@ -18030,6 +18105,16 @@ mod tests {
             base64_of(sample_vtt().as_bytes())
         ));
         app.tick_scripts_at(0);
+        // The D189 pairing token: the media element's element-map id
+        // (the identity space the display leg pairs against — the realm
+        // rides the same map the display read rides).
+        let video_id = {
+            let script = app.script.as_mut().expect("the realm rides");
+            script
+                .media_display_states()
+                .expect("the display states read")[0]
+                .id
+        };
         let records = app.media_host.track_cue_records();
         assert_eq!(
             records.len(),
@@ -18038,9 +18123,9 @@ mod tests {
         );
         let record = records[0].as_ref().expect("the paired track fetched");
         assert_eq!(
-            record.media_which, 0,
-            "the cue record pairs with the media element's which-th index \
-             (the D187 token — the D172 enumeration's order)"
+            record.media_id, video_id,
+            "the cue record pairs with the media element's element-map id \
+             (the D189 token — the display leg's identity space)"
         );
         assert_eq!(record.cues.len(), 2);
         assert_eq!(record.cues[0].text, "Hello captions");
@@ -18059,12 +18144,23 @@ mod tests {
             base64_of(b"WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nSecond track\n")
         ));
         app.tick_scripts_at(0);
+        let video_id = {
+            let script = app.script.as_mut().expect("the realm rides");
+            script
+                .media_display_states()
+                .expect("the display states read")[0]
+                .id
+        };
         let records = app.media_host.track_cue_records();
         assert_eq!(records.len(), 2, "each track claims its own slot");
         let first = records[0].as_ref().expect("track 0 fetched");
         let second = records[1].as_ref().expect("track 1 fetched");
-        assert_eq!(first.media_which, 0);
-        assert_eq!(second.media_which, 0);
+        assert_eq!(first.media_id, video_id);
+        assert_eq!(
+            second.media_id, video_id,
+            "both tracks pair with the same media element (the slots ride \
+             the track order — the pairing token the element id)"
+        );
         assert_eq!(first.cues[0].text, "First track");
         assert_eq!(second.cues[0].text, "Second track");
     }
@@ -18182,6 +18278,156 @@ mod tests {
             ScriptValue::Number(1.0),
             "the media load settles unaffected (the track failure never \
              touches the element's drive)"
+        );
+    }
+
+    // --- The captions cue display (leg 181 — the D189 slice) --------------
+    //
+    // The display seat rides the repaint: the cue store's records pair
+    // with the realm display states through the media element's
+    // element-map id (the D189 token); the first track (tree order) with
+    // an active cue at the element's position rides per media element
+    // (the v0 selection shape); the active cue's text paints over the
+    // `<video>` box's area (the D158 band-glyph surface at scale 2 —
+    // the D177 design set: the bottom-centered line stack above the
+    // controls bar). The geometry pins ride the same 300x150 video box
+    // at the origin (the D177/D178 design set).
+
+    #[test]
+    fn should_skip_storing_a_track_whose_media_ancestor_carries_no_element_map_id() {
+        // The uncommitted realm-created shape (the D189 seam's `None`
+        // band): a script-built media ancestor carries no element-map id
+        // until the next D83 snapshot commit — the fetch pass skips the
+        // store honestly (the gate stays claimed — the D173
+        // failed-record posture extends; a realm restart re-drives).
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>\
+             <div id=\"d\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></div>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        eval_app(
+            &mut app,
+            "var built = document.createElement('video'); \
+             var t = document.getElementById('t'); \
+             built.appendChild(t); \
+             document.body.appendChild(built);",
+        );
+        app.tick_scripts_at(0);
+        assert!(
+            app.media_host.track_cue_records().is_empty(),
+            "the track's media ancestor carries no element-map id (the \
+             uncommitted realm-created shape) — the store skips the record \
+             honestly (the gate stays claimed)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').duration"),
+            ScriptValue::Number(1.0),
+            "the media load settles unaffected (the skipped pairing never \
+             touches the element's drive)"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_active_caption_over_the_video_area() {
+        // The D189 end-to-end shape: the tick drives the load + the
+        // track fetch (the D188 store) + the autoplay; the clock
+        // advances into the cue window; the repaint pairs the record
+        // with the display state through the element-map id and paints
+        // the active cue over the video area. The geometry: "Hello
+        // captions" — 14 chars at scale 2 (the advance 8 — the
+        // trailing gap rides, the D158 pen shape): line width 14x8 =
+        // 112; centered x = (300-112)/2 = 94; the line's top y = 122
+        // (the area's bottom) - 4 (margin) - 10 (glyph height) = 108.
+        // 'H' row 0 = 5 (the left + right columns): pixel(94, 108)
+        // rides the left column.
+        let mut app = app_over(&format!(
+            "<video controls autoplay src=\"{}\"><track src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        app.tick_scripts_at(0);
+        app.tick_scripts_at(500);
+        app.repaint();
+        let white = Color::new(255, 255, 255, 255);
+        let black = Color::new(0, 0, 0, 255);
+        assert_eq!(
+            app.framebuffer.pixel(94, 108),
+            Some(white),
+            "the active cue's first glyph rides the video area (the \
+             bottom-centered line stack — the D189 design set)"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(250, 108),
+            Some(black),
+            "past the caption's right edge the video area stays black"
+        );
+    }
+
+    #[test]
+    fn should_leave_the_caption_off_past_its_cue_window() {
+        // The end-exclusive window shape: the cue [0.0, 1.0) leaves its
+        // caption at t = 1.0 (the ended posture's clamped position —
+        // the record's half-open shape rides).
+        let mut app = app_over(&format!(
+            "<video controls autoplay src=\"{}\"><track src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        app.tick_scripts_at(0);
+        app.tick_scripts_at(1000);
+        app.repaint();
+        let black = Color::new(0, 0, 0, 255);
+        assert_eq!(
+            app.framebuffer.pixel(94, 108),
+            Some(black),
+            "the cue's window is half-open ([start, end)) — at the end \
+             boundary the caption leaves the frame"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_first_track_with_an_active_cue_at_the_position() {
+        // The v0 selection shape: the first track (tree order) with an
+        // active cue at the element's position rides per media element.
+        // At t = 0.25 track 1's cue [0, 0.5) is active ("First" — 5
+        // chars: line width 5x8 = 40; centered x = (300-40)/2 = 130 —
+        // 'F' row 0 = 7, the left column rides x 130); at t = 0.75 it
+        // leaves its window and track 2's cue [0.5, 1.0) rides ("Second"
+        // — 6 chars: line width 6x8 = 48; centered x = (300-48)/2 =
+        // 126 — 'S' row 0 = 6, the center column rides x 128..130).
+        let mut app = app_over(&format!(
+            "<video controls autoplay src=\"{}\">\
+             <track src=\"data:text/vtt;base64,{}\"></track>\
+             <track src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(b"WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nFirst\n"),
+            base64_of(b"WEBVTT\n\n00:00:00.500 --> 00:00:01.000\nSecond\n")
+        ));
+        app.tick_scripts_at(0);
+        app.tick_scripts_at(250);
+        app.repaint();
+        let white = Color::new(255, 255, 255, 255);
+        let black = Color::new(0, 0, 0, 255);
+        assert_eq!(
+            app.framebuffer.pixel(130, 108),
+            Some(white),
+            "the first track's active cue rides (the 'F' left column at \
+             x 130)"
+        );
+        assert_eq!(
+            app.framebuffer.pixel(128, 108),
+            Some(black),
+            "the pixels before the first track's text stay black (the \
+             second track never rides while the first is active)"
+        );
+        app.tick_scripts_at(500);
+        app.repaint();
+        assert_eq!(
+            app.framebuffer.pixel(129, 108),
+            Some(white),
+            "the first track leaves its cue window — the second track's \
+             active cue rides (the 'S' center column at x 129)"
         );
     }
 

@@ -339,6 +339,43 @@ impl JsEngine {
             .map_err(|error| classify(&error))
     }
 
+    /// The element-map ids of every realm media element in tree order
+    /// (the D189 display-leg pairing seam — the captions display leg's
+    /// read side): the D60 element-map token of the which-th media
+    /// element — the identity space the display read
+    /// ([`media_display_states`](JsEngine::media_display_states)) + the
+    /// layout/hit identities pair against. `None` — an element the
+    /// element map does not carry (the uncommitted realm-created shape:
+    /// a script-built element joins the map at the next D83 snapshot
+    /// commit — the honest posture — the host leg fail-closes the
+    /// pairing rather than fabricating an identity). Fail-closed on a
+    /// malformed tree (the D56 class — the walk's `node_state` gate;
+    /// the media-field reads never ride — the identity resolution does
+    /// not read the state fields).
+    pub fn media_element_ids(&mut self) -> Result<Vec<Option<usize>>, ScriptError> {
+        let elements =
+            crate::media::media_elements(&mut self.context).map_err(|error| classify(&error))?;
+        // The element borrows (from the walk) and the element-map borrow
+        // are disjoint fields of the engine (the `media_display_states`
+        // shape).
+        Ok(elements
+            .iter()
+            .map(|element| self.element_id_of(element))
+            .collect())
+    }
+
+    /// The element-map id of one realm element (`None` — the map does
+    /// not carry it: the uncommitted realm-created shape). The identity
+    /// comparison rides the object identity (the GC-handle pointer
+    /// equality — a clone of the same object compares equal; a distinct
+    /// object with identical data does not — the boa `equals` shape).
+    fn element_id_of(&self, element: &boa_engine::JsObject) -> Option<usize> {
+        self.element_map
+            .iter()
+            .find(|(_, mapped)| boa_engine::JsObject::equals(mapped, element))
+            .map(|(id, _)| *id)
+    }
+
     /// Notes the metadata pass for the `which`-th media element (tree
     /// order) — the host-feed seam mirroring the D167 `note_metadata`:
     /// the loading posture only, fail closed elsewhere; a negative or

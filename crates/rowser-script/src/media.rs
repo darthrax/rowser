@@ -1545,6 +1545,74 @@ mod tests {
     }
 
     #[test]
+    fn should_resolve_the_element_map_ids_of_every_media_element_in_tree_order() {
+        // The D189 display-leg pairing seam: the tree-order media
+        // elements ride their element-map ids (the D60 identity space the
+        // display read + the layout/hit identities pair against).
+        let mut engine = hydrate(
+            "<div id=\"d\"></div><audio id=\"a\"></audio><video id=\"v\" \
+             src=\"t.wav\"></video>",
+        );
+        let ids = engine.media_element_ids().expect("the id seam rides");
+        let states = engine
+            .media_display_states()
+            .expect("the display states read");
+        assert_eq!(
+            ids.len(),
+            2,
+            "the audio + the video ride the tree-order id records"
+        );
+        assert_eq!(
+            (ids[0], ids[1]),
+            (Some(states[0].id), Some(states[1].id)),
+            "the seam resolves the same element-map ids the display read \
+             carries (the one identity space — the D60 token)"
+        );
+        assert!(
+            ids[0].is_some() && ids[1].is_some() && ids[0] < ids[1],
+            "the ids ride the tree order (the audio precedes the video)"
+        );
+    }
+
+    #[test]
+    fn should_report_none_for_a_media_element_the_element_map_does_not_carry() {
+        // The uncommitted realm-created shape: a script-built element
+        // joins the element map at the next D83 snapshot commit — until
+        // then the seam reports `None` (the honest shape — the host leg
+        // fail-closes the pairing rather than fabricating an identity).
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        eval(
+            &mut engine,
+            "var built = document.createElement('video'); \
+             document.body.appendChild(built);",
+        );
+        let ids = engine.media_element_ids().expect("the id seam rides");
+        assert_eq!(
+            ids,
+            vec![Some(0), None],
+            "the hydrated element resolves its map id; the uncommitted \
+             realm-created element reports `None`"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_when_the_tree_walk_is_tampered_for_the_id_seam() {
+        // The seam rides the tree walk's enumeration gate (the D56
+        // class): a malformed hidden DOM state fail-closes the walk —
+        // the identity resolution never rides a fabricated enumeration.
+        let mut engine = hydrate("<video id=\"v\" src=\"t.wav\"></video>");
+        eval(
+            &mut engine,
+            "document.getElementById('v').__rowser_script_dom = 42;",
+        );
+        assert!(
+            engine.media_element_ids().is_err(),
+            "a tampered hidden DOM state fails closed on the id seam (the \
+             tree walk's D56 gate rides)"
+        );
+    }
+
+    #[test]
     fn should_toggle_playback_through_the_parser_id_interaction_seam() {
         // The D178 interaction seam: the controls' button-zone toggle
         // rides the D172 play/pause shapes (play from paused — the

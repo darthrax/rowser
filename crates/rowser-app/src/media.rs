@@ -32,10 +32,12 @@
 //! The captions host fetch rides (leg 180 — the D188 slice): the tick's
 //! track pass reads the D187 discovery seam, drives every paired track's
 //! source through the D170 loader + the D186 WebVTT parser, and stores
-//! the cue list paired with the media element through the which-th token
-//! ([`MediaHostState::track_cue_records`] — the display leg's read
-//! seam). Orphan tracks ride the recorded ignore posture; the fetch-once
-//! gate ([`MediaHostState::should_drive_track`]) stops the re-fetch.
+//! the cue list paired with the media element through the element-map id
+//! (the D189 token — reshaped from the D188 which-th token at the
+//! display seat; [`MediaHostState::track_cue_records`] — the display
+//! leg's read seam). Orphan tracks ride the recorded ignore posture; the
+//! fetch-once gate ([`MediaHostState::should_drive_track`]) stops the
+//! re-fetch.
 
 use std::fmt;
 
@@ -113,20 +115,22 @@ impl fmt::Display for TrackFetchError {
 impl std::error::Error for TrackFetchError {}
 
 /// One paired track's fetched caption record (the leg-180 cue store's
-/// entry): the media element's which-th index (the D187 pairing token) +
-/// the source as fetched (the gate's identity token) + the parsed cue
-/// list (the D186 parser's output — the display leg consumes it).
-// The cue store's read seam rides the captions' display leg (the
-// recorded map — the control_json read-vocabulary precedent — the
-// bin-crate dead-code class); the fetch leg writes, the display leg
-// reads.
-#[allow(dead_code)] // the read seam rides the captions' display leg
+/// entry, reshaped at leg 181 — the D189 display seat): the media
+/// element's element-map id (the D189 pairing token — the identity space
+/// the display leg pairs against; the D188 which-th token gave way at
+/// the store) + the source as fetched (the gate's identity token) + the
+/// parsed cue list (the D186 parser's output — the display leg consumes
+/// it).
 #[derive(Debug)]
 pub struct TrackCueRecord {
-    /// The nearest media ancestor's which-th index (the D187 pairing —
-    /// the D172 enumeration's order the feed seams ride).
-    pub media_which: usize,
+    /// The nearest media ancestor's element-map id (the D189 pairing —
+    /// the D60 identity space the display read + the layout/hit
+    /// identities pair against).
+    pub media_id: usize,
     /// The track source as fetched (the fetch-once gate's identity).
+    // The provenance field — no reader rides it yet (the D188 shape
+    // carried it; the recorded refinement class).
+    #[allow(dead_code)] // the provenance field — no reader rides it yet
     pub src: String,
     /// The parsed cue list (the D186 parser's output — the display leg's
     /// payload).
@@ -253,7 +257,6 @@ impl MediaHostState {
     /// The fetched cue records (the display leg's read seam — indexed by
     /// the track's tree-order position; the `None` slots are unfetched or
     /// failed tracks).
-    #[allow(dead_code)] // the read seam rides the captions' display leg
     pub fn track_cue_records(&self) -> &[Option<TrackCueRecord>] {
         &self.track_cues
     }

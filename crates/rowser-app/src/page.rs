@@ -95,7 +95,9 @@ const CARET: Color = Color::new(0, 95, 204, 255);
 /// its identity's seed checkedness. `media_states` carries the realm's
 /// media display states (the D177 read seam): a media box's paint rides
 /// its state's glyph/progress/text; a box without state rides the
-/// default (paused, zero position, unknown duration).
+/// default (paused, zero position, unknown duration). `captions` carries
+/// the active caption texts per media element id (the D189 display
+/// seat): a video box with a caption paints the text over its area.
 pub(crate) fn display_list(
     result: &LayoutResult,
     text: &TextContext<'_>,
@@ -103,6 +105,7 @@ pub(crate) fn display_list(
     checked: &BTreeMap<RunPath, bool>,
     caret: Option<usize>,
     media_states: &[MediaDisplayState],
+    captions: &[(usize, String)],
 ) -> Result<DisplayList, PaintError> {
     let mut list = DisplayList::new();
     list.push(PaintOp::Clear {
@@ -117,6 +120,7 @@ pub(crate) fn display_list(
         checked,
         caret,
         media_states,
+        captions,
         &mut Vec::new(),
         true,
     )?;
@@ -135,6 +139,7 @@ pub(crate) fn display_list(
             checked,
             caret,
             media_states,
+            captions,
             &mut entry.path,
             false,
         )?;
@@ -205,19 +210,23 @@ fn paint_box(
     checked: &BTreeMap<RunPath, bool>,
     caret: Option<usize>,
     media_states: &[MediaDisplayState],
+    captions: &[(usize, String)],
     path: &mut Vec<usize>,
     skip_positioned: bool,
 ) -> Result<(), PaintError> {
     // The media hook (leg 169, D177): a media box's chrome stands in for
     // the generic box paint — the realm display state rides the controls
     // bar; the fallback content does not paint in v0 (the recorded
-    // refinement).
-    if laid.media.is_some() {
-        let state = laid
-            .media
-            .as_ref()
-            .and_then(|media| media_states.iter().find(|s| s.id == media.index));
-        crate::media_paint::paint_media_box(list, laid, state);
+    // refinement). Leg 181 (D189): the box's identity also pairs the
+    // caption text (the display seat's payload) — the text paints over
+    // the video area when a caption rides the id.
+    if let Some(media) = laid.media.as_ref() {
+        let state = media_states.iter().find(|s| s.id == media.index);
+        let caption = captions
+            .iter()
+            .find(|(caption_id, _)| *caption_id == media.index)
+            .map(|(_, caption_text)| caption_text.as_str());
+        crate::media_paint::paint_media_box(list, laid, state, caption);
         return Ok(());
     }
     let style = &laid.style;
@@ -253,6 +262,7 @@ fn paint_box(
                     checked,
                     caret,
                     media_states,
+                    captions,
                     path,
                     skip_positioned,
                 )?;
@@ -848,15 +858,44 @@ mod tests {
     /// Builds the display list for `html` without focus or toggles
     /// (panics on the impossible raster-seam failure).
     fn list_of(html: &str) -> DisplayList {
-        display_list(&layout(html), &TEXT, None, &BTreeMap::new(), None, &[])
+        display_list(&layout(html), &TEXT, None, &BTreeMap::new(), None, &[], &[])
             .expect("the fixture font must rasterize")
     }
 
     /// Builds the display list for `html` with the given media display
     /// states riding (the D177 media rendering shape).
     fn list_of_media(html: &str, states: &[MediaDisplayState]) -> DisplayList {
-        display_list(&layout(html), &TEXT, None, &BTreeMap::new(), None, states)
-            .expect("the fixture font must rasterize")
+        display_list(
+            &layout(html),
+            &TEXT,
+            None,
+            &BTreeMap::new(),
+            None,
+            states,
+            &[],
+        )
+        .expect("the fixture font must rasterize")
+    }
+
+    /// Builds the display list for `html` with the given media display
+    /// states + caption texts riding (the D189 captions display shape —
+    /// the captions pair as `(id, text)` entries keyed by the media
+    /// box's identity).
+    fn list_of_media_captions(
+        html: &str,
+        states: &[MediaDisplayState],
+        captions: &[(usize, String)],
+    ) -> DisplayList {
+        display_list(
+            &layout(html),
+            &TEXT,
+            None,
+            &BTreeMap::new(),
+            None,
+            states,
+            captions,
+        )
+        .expect("the fixture font must rasterize")
     }
 
     // --- The media element rendering (leg 169, D177) ------------------------
@@ -1014,6 +1053,151 @@ mod tests {
         assert!(
             fills_with(&list, red).is_empty(),
             "the media chrome stands in for the generic box paint"
+        );
+    }
+
+    // --- The captions cue display (leg 181 — the D189 slice) --------------
+    //
+    // The display seat rides the display-list glue: the active caption
+    // text paints over the `<video>` box's area (the bottom-centered
+    // line stack — the D158 band-glyph surface at scale 2; the D189
+    // design set: the 4 px bottom margin, the 12 px line pitch (the 10
+    // px glyph + the 2 px gap), the truncation at the box width). The
+    // geometry pins are the D189 design set.
+
+    #[test]
+    fn should_paint_the_caption_bottom_centered_over_the_video_area() {
+        // "Hi" — 2 chars at scale 2 (the advance 8 — the trailing gap
+        // rides): line width 16; centered x = (300-16)/2 = 142; no
+        // controls → the area is the whole box; the line's top y =
+        // 150 - 4 (margin) - 10 (glyph height) = 136. 'H' row 0 = 5 →
+        // the left column rides (142, 136).
+        let list = list_of_media_captions(
+            "<video></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 0.0,
+                duration: Some(1.0),
+            }],
+            &[(0, "Hi".to_owned())],
+        );
+        let black = Color::new(0, 0, 0, 255);
+        let white = Color::new(255, 255, 255, 255);
+        assert!(
+            fills_with(&list, black).contains(&Rect::new(0, 0, 300, 150)),
+            "the video area placeholder covers the box"
+        );
+        assert!(
+            fills_with(&list, white).contains(&Rect::new(142, 136, 2, 2)),
+            "the caption line rides bottom-centered over the video area"
+        );
+    }
+
+    #[test]
+    fn should_paint_the_caption_above_the_controls_bar() {
+        // With controls the area excludes the bar: the line's top y =
+        // 122 - 4 - 10 = 108.
+        let list = list_of_media_captions(
+            "<video controls></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 0.0,
+                duration: Some(1.0),
+            }],
+            &[(0, "Hi".to_owned())],
+        );
+        let white = Color::new(255, 255, 255, 255);
+        assert!(
+            fills_with(&list, white).contains(&Rect::new(142, 108, 2, 2)),
+            "the caption rides above the bar (the area excludes the \
+             bottom 28 px)"
+        );
+    }
+
+    #[test]
+    fn should_stack_multi_line_captions_upward_from_the_bottom() {
+        // "One\nTwo" — two lines at the 12 px pitch: the last line's
+        // top rides the bottom margin (136); the first line rides one
+        // pitch above (124). "One" — 3 chars: x = (300-24)/2 = 138;
+        // 'O' row 0 = 2 → the center column rides (140, 124). "Two" —
+        // 'T' row 0 = 7 → the left column rides (138, 136).
+        let list = list_of_media_captions(
+            "<video></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 0.0,
+                duration: Some(1.0),
+            }],
+            &[(0, "One\nTwo".to_owned())],
+        );
+        let white = Color::new(255, 255, 255, 255);
+        let fills = fills_with(&list, white);
+        assert!(
+            fills.contains(&Rect::new(140, 124, 2, 2)),
+            "the first line rides above (the stack grows upward from \
+             the bottom)"
+        );
+        assert!(
+            fills.contains(&Rect::new(138, 136, 2, 2)),
+            "the last line rides at the bottom margin"
+        );
+    }
+
+    #[test]
+    fn should_truncate_a_caption_line_at_the_box_width() {
+        // 50 chars at the advance 8: the capacity = 300/8 = 37 chars;
+        // the truncated line width 296 → centered x = 2; the first
+        // glyph's left column rides (2, 136); no fill rides past the
+        // box (the wrap shape rides a recorded refinement).
+        let long = "H".repeat(50);
+        let list = list_of_media_captions(
+            "<video></video>",
+            &[MediaDisplayState {
+                id: 0,
+                paused: true,
+                current_time: 0.0,
+                duration: Some(1.0),
+            }],
+            &[(0, long)],
+        );
+        let white = Color::new(255, 255, 255, 255);
+        let fills = fills_with(&list, white);
+        assert!(
+            fills.contains(&Rect::new(2, 136, 2, 2)),
+            "the truncated line rides centered at the box width"
+        );
+        assert!(
+            fills.iter().all(|r| r.x < 300),
+            "no caption fill rides past the box width"
+        );
+    }
+
+    #[test]
+    fn should_leave_the_audio_box_caption_free() {
+        // The caption rides the `<video>` box's area; the audio box IS
+        // the bar (no area) — the video-area gate drops the caption
+        // (the white fills ride identical to the no-caption shape).
+        let state = MediaDisplayState {
+            id: 0,
+            paused: true,
+            current_time: 0.0,
+            duration: Some(1.0),
+        };
+        let with_caption = list_of_media_captions(
+            "<audio controls></audio>",
+            &[state],
+            &[(0, "Hi".to_owned())],
+        );
+        let without = list_of_media("<audio controls></audio>", &[state]);
+        let white = Color::new(255, 255, 255, 255);
+        assert_eq!(
+            fills_with(&with_caption, white),
+            fills_with(&without, white),
+            "the audio box rides no caption (the video-area gate — the \
+             audio box is the bar)"
         );
     }
 
@@ -1185,6 +1369,7 @@ mod tests {
             Some(&[0, 0, 0, 0]),
             &BTreeMap::new(),
             None,
+            &[],
             &[],
         )
         .expect("the fixture font must rasterize");
@@ -1385,6 +1570,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize");
         // Fragment (20, 20, 17.6, 16.0) -> ring strips, snapped:
@@ -1406,7 +1592,7 @@ mod tests {
         // The default path is unchanged: no focus -> no ring strips (the
         // byte-compared gate references cover the pixel side).
         let result = layout(RING_HTML);
-        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), None, &[])
+        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), None, &[], &[])
             .expect("the fixture font must rasterize");
         assert!(ring_strips(&list).is_empty(), "no ring without focus");
         // An invalid focus path (no such child) must not panic or paint.
@@ -1417,6 +1603,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert!(
@@ -1424,7 +1611,7 @@ mod tests {
             "an invalid path paints no ring"
         );
         // A path ending at a block child (never a run) paints no ring.
-        let truncated = display_list(&result, &TEXT, Some(&[0]), &BTreeMap::new(), None, &[])
+        let truncated = display_list(&result, &TEXT, Some(&[0]), &BTreeMap::new(), None, &[], &[])
             .expect("the fixture font must rasterize");
         assert!(
             ring_strips(&truncated).is_empty(),
@@ -1447,6 +1634,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert_eq!(
@@ -1468,6 +1656,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert_eq!(ring_strips(&list).len(), 4, "one fragment, four strips");
@@ -1484,6 +1673,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize")
         .rasterize(&mut fb);
@@ -1497,7 +1687,7 @@ mod tests {
         assert_eq!(fb.pixel(18, 19), Some(Color::WHITE));
         // Without focus the same pixel is blank.
         let mut blank = Framebuffer::new(640, 360);
-        display_list(&result, &TEXT, None, &BTreeMap::new(), None, &[])
+        display_list(&result, &TEXT, None, &BTreeMap::new(), None, &[], &[])
             .expect("the fixture font must rasterize")
             .rasterize(&mut blank);
         assert_eq!(blank.pixel(19, 19), Some(Color::WHITE));
@@ -1572,7 +1762,7 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0], true);
         let result = layout("<body><input type=\"checkbox\"></body>");
-        let list = display_list(&result, &TEXT, None, &toggles, None, &[])
+        let list = display_list(&result, &TEXT, None, &toggles, None, &[], &[])
             .expect("the fixture font must rasterize");
         assert!(
             box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
@@ -1581,7 +1771,7 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0], false);
         let result = layout("<body><input type=\"checkbox\" checked></body>");
-        let list = display_list(&result, &TEXT, None, &toggles, None, &[])
+        let list = display_list(&result, &TEXT, None, &toggles, None, &[], &[])
             .expect("the fixture font must rasterize");
         assert_eq!(
             box_strips(&list).len(),
@@ -1597,7 +1787,7 @@ mod tests {
         let mut toggles = BTreeMap::new();
         toggles.insert(vec![0, 0, 0, 0], true);
         let result = layout("<body><div><input type=\"checkbox\"></div></body>");
-        let list = display_list(&result, &TEXT, None, &toggles, None, &[])
+        let list = display_list(&result, &TEXT, None, &toggles, None, &[], &[])
             .expect("the fixture font must rasterize");
         assert!(
             box_strips(&list).contains(&Rect::new(4, 4, 8, 8)),
@@ -1835,6 +2025,7 @@ mod tests {
             &BTreeMap::new(),
             Some(0),
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert!(
@@ -1854,6 +2045,7 @@ mod tests {
             Some(&CARET_PATH),
             &BTreeMap::new(),
             Some(1),
+            &[],
             &[],
         )
         .expect("the fixture font must rasterize");
@@ -1880,6 +2072,7 @@ mod tests {
             &BTreeMap::new(),
             Some(1),
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert!(
@@ -1903,6 +2096,7 @@ mod tests {
             Some(&CARET_PATH),
             &BTreeMap::new(),
             Some(0),
+            &[],
             &[],
         )
         .expect("the fixture font must rasterize");
@@ -1928,11 +2122,12 @@ mod tests {
             &BTreeMap::new(),
             Some(0),
             &[],
+            &[],
         )
         .expect("the fixture font must rasterize");
         assert_eq!(ring_strips(&list).len(), 4, "the ring only, no caret bar");
         // No focus: the caret is unrouted (the ring's routing gates it).
-        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), Some(0), &[])
+        let list = display_list(&result, &TEXT, None, &BTreeMap::new(), Some(0), &[], &[])
             .expect("the fixture font must rasterize");
         assert!(ring_strips(&list).is_empty(), "no focus: no caret");
         // An invalid focus path paints nothing either.
@@ -1942,6 +2137,7 @@ mod tests {
             Some(&[0, 9, 0]),
             &BTreeMap::new(),
             Some(0),
+            &[],
             &[],
         )
         .expect("the fixture font must rasterize");
@@ -1963,6 +2159,7 @@ mod tests {
             Some(&CARET_PATH),
             &BTreeMap::new(),
             Some(0),
+            &[],
             &[],
         )
         .expect("the fixture font must rasterize")

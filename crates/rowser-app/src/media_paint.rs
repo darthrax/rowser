@@ -21,8 +21,15 @@
 //! The colors are the v0 design set: the video area rides the browser
 //! placeholder black; the bar rides the dark band's 40,40,40; the track
 //! rides a mid gray; the glyph/fill/text ride white.
+//!
+//! Leg 181 (D189) added the captions layer: the active `<track>` cue's
+//! text rides the video area's bottom (the bottom-centered line stack —
+//! the band-glyph surface at [`GLYPH_SCALE`], the D158 precedent); the
+//! [`active_caption_text`] selection + the [`push_caption`] geometry are
+//! the D189 design set.
 
 use rowser_layout::{LaidBox, LaidChild, MediaBox, RectF};
+use rowser_media::webvtt::WebVttCue;
 use rowser_render::{Color, DisplayList, PaintOp, Rect};
 use rowser_script::MediaDisplayState;
 
@@ -43,6 +50,12 @@ const TRACK_HEIGHT: f32 = 6.0;
 /// The band glyph scale the time text rides (the D158 surface — the
 /// omnibox rides the same scale).
 const GLYPH_SCALE: u32 = 2;
+/// The caption text's bottom margin in px (the D189 design set — the v0
+/// geometry is the design set, the D177 precedent).
+const CAPTION_MARGIN: i32 = 4;
+/// The line gap in grid px between two caption lines (the D189 design
+/// set — the line pitch rides `(GLYPH_HEIGHT + gap) x GLYPH_SCALE`).
+const CAPTION_LINE_GAP_GRID: u32 = 1;
 
 /// The video area placeholder (the browser's pre-frame black).
 const VIDEO_AREA: Color = Color::new(0, 0, 0, 255);
@@ -64,10 +77,15 @@ const INK: Color = Color::new(255, 255, 255, 255);
 /// `state` is the element's realm display state ([`MediaDisplayState`]);
 /// `None` rides the default state (paused, zero position, unknown
 /// duration — the pre-feed shape).
+///
+/// `caption` carries the active caption text (the D189 display seat):
+/// a video box paints it over the video area's bottom; an audio box
+/// (the bar-only shape) rides no caption (the video-area gate).
 pub(crate) fn paint_media_box(
     list: &mut DisplayList,
     laid: &LaidBox,
     state: Option<&MediaDisplayState>,
+    caption: Option<&str>,
 ) {
     let Some(media) = &laid.media else {
         return;
@@ -80,6 +98,9 @@ pub(crate) fn paint_media_box(
     let border = laid.border_box;
     if is_video {
         push_snapped(list, border, VIDEO_AREA);
+        if let Some(caption) = caption {
+            push_caption(list, border, media.controls, caption);
+        }
     }
     if !media.controls {
         return;
@@ -390,6 +411,70 @@ fn push_fill(list: &mut DisplayList, x: i32, y: i32, width: i32, height: i32, co
     }
 }
 
+/// The active caption's text at `current_time` (the D189 selection
+/// shape): the first cue whose `[start, end)` window contains the
+/// position — the start boundary rides inclusive, the end boundary
+/// exclusive (the half-open posture); the first match wins on overlapping
+/// windows (the v0 shape — the default/srclang/kind selection rides a
+/// recorded refinement). `None` outside every window, on an empty cue
+/// list, or on a non-finite position.
+pub(crate) fn active_caption_text(cues: &[WebVttCue], current_time: f64) -> Option<&str> {
+    cues.iter()
+        .find(|cue| cue.start <= current_time && current_time < cue.end)
+        .map(|cue| cue.text.as_str())
+}
+
+/// Pushes one caption's lines over the video area (the D189 design
+/// set): the lines stack upward from the area's bottom (the last line
+/// rides the bottom margin); each line centers within the area's width
+/// and truncates at the box's character capacity (the wrap/clip shapes
+/// ride recorded refinements); empty lines skip (the v0 shape). The
+/// glyphs ride the D158 band-glyph surface at [`GLYPH_SCALE`] — the
+/// same surface + ink as the controls bar's text.
+fn push_caption(list: &mut DisplayList, border: RectF, controls: bool, text: &str) {
+    // The caption area: the border box, minus the bar when controls
+    // ride (the caption stacks over the video area, never over the bar).
+    let area_x = border.x.floor() as i32;
+    let area_y = border.y.floor() as i32;
+    let area_w = border.width.floor() as i32;
+    let area_bottom = if controls {
+        bar_rect(border, true).y.floor() as i32
+    } else {
+        (border.y + border.height).floor() as i32
+    };
+    let area_h = area_bottom - area_y;
+    if area_w <= 0 || area_h <= 0 {
+        return;
+    }
+    let lines: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let advance = band_font::advance(GLYPH_SCALE) as i32;
+    let max_chars = area_w / advance;
+    if advance <= 0 || max_chars <= 0 {
+        return;
+    }
+    let line_height = (band_font::GLYPH_HEIGHT + CAPTION_LINE_GAP_GRID) as i32 * GLYPH_SCALE as i32;
+    let glyph_height = band_font::GLYPH_HEIGHT as i32 * GLYPH_SCALE as i32;
+    // The last line's top: the area's bottom minus the margin minus the
+    // glyph height; the stack grows upward one line pitch per line.
+    let last_top = area_bottom - CAPTION_MARGIN - glyph_height;
+    let count = lines.len() as i32;
+    for (index, line) in lines.iter().enumerate() {
+        let y = last_top - (count - 1 - index as i32) * line_height;
+        if y < area_y {
+            // The line does not fit above the area — drop it (the v0
+            // shape: the overflow clips at the area's top).
+            continue;
+        }
+        let truncated: String = line.chars().take(max_chars as usize).collect();
+        let line_w = truncated.chars().count() as i32 * advance;
+        let x = area_x + (area_w - line_w) / 2;
+        push_band_text(list, x, y, &truncated, INK);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +776,74 @@ mod tests {
             media: None,
         };
         assert!(media_box_at(&plain, 100.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn should_select_the_active_cue_by_the_half_open_window() {
+        // The D189 selection shape: the cue whose [start, end) window
+        // contains the position rides (the start boundary inclusive,
+        // the end boundary exclusive — the half-open posture); the
+        // first match wins on overlapping windows (the v0 shape).
+        use rowser_media::webvtt::WebVttCue;
+        let cues = vec![
+            WebVttCue {
+                id: None,
+                start: 0.0,
+                end: 1.0,
+                text: "First".to_owned(),
+            },
+            WebVttCue {
+                id: None,
+                start: 1.5,
+                end: 2.0,
+                text: "Second".to_owned(),
+            },
+        ];
+        assert_eq!(
+            active_caption_text(&cues, 0.0),
+            Some("First"),
+            "the start boundary rides inclusive"
+        );
+        assert_eq!(active_caption_text(&cues, 0.5), Some("First"));
+        assert_eq!(
+            active_caption_text(&cues, 1.0),
+            None,
+            "the end boundary rides exclusive"
+        );
+        assert_eq!(
+            active_caption_text(&cues, 1.25),
+            None,
+            "between the cues' windows no caption rides"
+        );
+        assert_eq!(active_caption_text(&cues, 1.75), Some("Second"));
+        assert_eq!(
+            active_caption_text(&cues, 2.0),
+            None,
+            "past the last cue's window rides no caption"
+        );
+        assert_eq!(
+            active_caption_text(&[], 0.5),
+            None,
+            "an empty cue list rides no caption"
+        );
+        let overlap = vec![
+            WebVttCue {
+                id: None,
+                start: 0.0,
+                end: 2.0,
+                text: "First".to_owned(),
+            },
+            WebVttCue {
+                id: None,
+                start: 0.5,
+                end: 1.0,
+                text: "Second".to_owned(),
+            },
+        ];
+        assert_eq!(
+            active_caption_text(&overlap, 0.75),
+            Some("First"),
+            "the first match wins on overlapping windows (the v0 shape)"
+        );
     }
 }
