@@ -1,17 +1,17 @@
 //! The media playback pipeline v0 (leg 163 — the Phase 5 decoder/output
 //! leg's orchestration layer): the pure glue that opens a loaded media
 //! resource (bytes + mediatype — the D169/D170 resource shape) onto the
-//! decoder dispatch (v0: the D168 WAV family) and the D167 element
-//! metadata/clock seams.
+//! decoder dispatch (v0: the D168 WAV family + the D193 WebM container
+//! family) and the D167 element metadata/clock seams.
 //!
 //! The pipeline owns the load sequence the decoder/output leg drives:
 //!
 //! - [`MediaPipeline::load`] resets the element (the D167 `set_src`
 //!   load shape — `loadstart` rides), normalizes the mediatype token
 //!   (trim + lowercase + the parameter strip), dispatches to the v0
-//!   decoder (the WAV family aliases), and notes the decoder's duration
-//!   through the element's metadata seam (`loadedmetadata` rides;
-//!   autoplay starts playback when set).
+//!   dispatch (the WAV family aliases + the WebM family), and notes the
+//!   resource's duration through the element's metadata seam
+//!   (`loadedmetadata` rides; autoplay starts playback when set).
 //! - Every failure shape fails closed (the D56/D57 posture — a failed
 //!   open never becomes a partial playback session): the element stays
 //!   in the loading posture and the previously opened resource is
@@ -19,9 +19,10 @@
 //!   load algorithm reruns on every source set).
 //!
 //! The pipeline is pure state — zero dependencies (the crate stays
-//! dependency-free; the cpal output + the FLAC/MP3/Ogg/Opus/WebM
-//! decoders ride later legs per the plan §2 crate table's Tier-A
-//! reservation). The host loading layer (the document-base resolution +
+//! dependency-free; the cpal output + the FLAC/MP3/Ogg/Opus decoders
+//! ride later legs per the plan §2 crate table's Tier-A reservation —
+//! the WebM container demux landed at leg 185 (D193) as the pure
+//! parse layer). The host loading layer (the document-base resolution +
 //! the http(s)/file fetch) rides rowser-shell's `load_media_resource`
 //! (D170) — the pipeline consumes its resource shape.
 //!
@@ -70,6 +71,7 @@ use std::fmt;
 use crate::element::MediaElement;
 use crate::element::MediaKind;
 use crate::wav::{WavDecoder, WavError};
+use crate::webm::{WebmDemux, WebmError};
 
 /// Why a media resource could not be opened on the pipeline (the
 /// fail-closed D56/D57 posture — a failed open never becomes a partial
@@ -82,13 +84,16 @@ pub enum MediaPipelineError {
     /// defaultable extension (the D174 table).
     MissingMediaType,
     /// The mediatype names a media family the v0 decoder dispatch does
-    /// not open (v0: the WAV family only — the FLAC/MP3/Ogg/Opus
-    /// decoders + the WebM demux ride later legs). The normalized token
+    /// not open (v0: the WAV family + the WebM container family — the
+    /// FLAC/MP3/Ogg/Opus decoders ride later legs). The normalized token
     /// rides.
     UnsupportedMediaType(String),
     /// The WAV family matched but the payload failed to parse — the
     /// D168 decoder's fail-closed taxonomy rides.
     Decode(WavError),
+    /// The WebM family matched but the container failed to demux — the
+    /// D193 demuxer's fail-closed taxonomy rides.
+    Demux(WebmError),
 }
 
 impl fmt::Display for MediaPipelineError {
@@ -106,6 +111,11 @@ impl fmt::Display for MediaPipelineError {
                 // the variant names carry the meaning).
                 write!(f, "the media payload failed to decode: {err:?}")
             }
+            Self::Demux(err) => {
+                // WebmError is a Debug-only taxonomy (the D193 shape —
+                // the variant names carry the meaning).
+                write!(f, "the media payload failed to demux: {err:?}")
+            }
         }
     }
 }
@@ -117,17 +127,36 @@ impl std::error::Error for MediaPipelineError {}
 /// lowercased, parameter-stripped).
 const WAV_MEDIA_TYPES: [&str; 4] = ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"];
 
+/// The mediatype tokens the v0 decoder dispatch opens as WebM (the
+/// container family — the D174 file table's `.webm` default rides the
+/// `video/webm` token; the audio-only shape rides `audio/webm`).
+const WEBM_MEDIA_TYPES: [&str; 2] = ["video/webm", "audio/webm"];
+
 /// One playback session: the D167 element state spine + the opened
-/// decoder resource (v0: the WAV decoder — the dispatch seam later
-/// decoder legs extend). The pipeline owns the load sequence; the
-/// element owns the posture/events/clock.
+/// resource (the dispatch seam the decoder/output legs extend — the v0
+/// set: the WAV decoder + the WebM demux). The pipeline owns the load
+/// sequence; the element owns the posture/events/clock.
 ///
 /// See the [module documentation](self) for the load shape + the
 /// fail-closed posture.
 #[derive(Debug)]
 pub struct MediaPipeline {
     element: MediaElement,
-    decoder: Option<WavDecoder>,
+    resource: Option<OpenedResource>,
+}
+
+/// The resource a successful open left on the pipeline (the v0 set —
+/// the WAV decoder (the D168 PCM payload + the duration) + the WebM
+/// demux (the D193 container metadata — the duration the element's
+/// metadata seam consumes; the decode legs pair the track records)).
+// The payload fields ride for the decode legs' pairing — no reader
+// rides them yet (the D188 provenance-field precedent — the
+// recorded refinement class).
+#[allow(dead_code)] // the payload fields — the decode legs' pairing rides later legs
+#[derive(Debug)]
+enum OpenedResource {
+    Wav(WavDecoder),
+    Webm(WebmDemux),
 }
 
 impl MediaPipeline {
@@ -137,7 +166,7 @@ impl MediaPipeline {
     pub fn new(kind: MediaKind) -> Self {
         Self {
             element: MediaElement::new(kind),
-            decoder: None,
+            resource: None,
         }
     }
 
@@ -155,10 +184,10 @@ impl MediaPipeline {
 
     /// Opens a loaded media resource onto the pipeline: the element's
     /// source is set (the D167 load shape — `loadstart` rides), the
-    /// mediatype token is normalized and dispatched to the v0 decoder
-    /// (the WAV family), and the decoder's duration feeds the element's
-    /// metadata seam (`loadedmetadata` rides; autoplay starts playback
-    /// when set).
+    /// mediatype token is normalized and dispatched to the v0 dispatch
+    /// (the WAV family + the WebM container family), and the duration
+    /// feeds the element's metadata seam (`loadedmetadata` rides;
+    /// autoplay starts playback when set).
     ///
     /// `bytes` is the resource payload (the D169/D170 resource shape —
     /// the inline `data:` decode, the http(s) fetch body, or the `file:`
@@ -177,19 +206,25 @@ impl MediaPipeline {
     ) -> Result<(), MediaPipelineError> {
         // A new load replaces any previously opened resource (the
         // browser shape — the load algorithm reruns on every source set).
-        self.decoder = None;
+        self.resource = None;
         self.element.set_src(src);
 
         let token = normalize_media_type(media_type).ok_or(MediaPipelineError::MissingMediaType)?;
-        let decoder = if WAV_MEDIA_TYPES.contains(&token.as_str()) {
-            WavDecoder::parse(bytes).map_err(MediaPipelineError::Decode)?
+        let duration = if WAV_MEDIA_TYPES.contains(&token.as_str()) {
+            let decoder = WavDecoder::parse(bytes).map_err(MediaPipelineError::Decode)?;
+            let duration = decoder.duration();
+            self.resource = Some(OpenedResource::Wav(decoder));
+            Some(duration)
+        } else if WEBM_MEDIA_TYPES.contains(&token.as_str()) {
+            let demux = WebmDemux::parse(bytes).map_err(MediaPipelineError::Demux)?;
+            let duration = demux.duration();
+            self.resource = Some(OpenedResource::Webm(demux));
+            duration
         } else {
             return Err(MediaPipelineError::UnsupportedMediaType(token));
         };
 
-        let duration = decoder.duration();
-        self.decoder = Some(decoder);
-        self.element.note_metadata(Some(duration));
+        self.element.note_metadata(duration);
         Ok(())
     }
 }
@@ -429,5 +464,122 @@ mod tests {
 
         pipeline.element_mut().set_loop(true);
         assert!(pipeline.element().is_looping());
+    }
+
+    // --- the WebM dispatch pins (the D193 container layer) ---
+
+    /// The EBML element ID bytes at the minimal width (the D168/D186
+    /// hand-built-bytes shape — the D193 module's builder rides).
+    fn id_bytes(id: u64) -> Vec<u8> {
+        let width = (1u32..=8)
+            .find(|&w| id < (1u64 << (7 * (w + 1))))
+            .expect("the ID fits the 8-byte width");
+        (0..width).rev().map(|s| (id >> (8 * s)) as u8).collect()
+    }
+
+    /// The data-size bytes at the minimal known width.
+    fn size_bytes(value: usize) -> Vec<u8> {
+        let value = value as u64;
+        let width = (1u32..=8)
+            .find(|&w| value < (1u64 << (7 * w)) - 1)
+            .expect("the size fits the 8-byte width");
+        let marker = 1u8 << (8 - width);
+        let mut out = vec![(value >> (8 * (width - 1))) as u8 | marker];
+        out.extend((0..width - 1).rev().map(|s| (value >> (8 * s)) as u8));
+        out
+    }
+
+    /// One EBML element: the ID + the known data size + the body.
+    fn el(id: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = id_bytes(id);
+        out.extend_from_slice(&size_bytes(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn uint_el(id: u64, value: u64) -> Vec<u8> {
+        let bytes = if value == 0 {
+            vec![0]
+        } else {
+            value.to_be_bytes().to_vec()
+        };
+        let first = bytes.iter().position(|&b| b != 0).expect("non-zero");
+        el(id, &bytes[first..])
+    }
+
+    fn string_el(id: u64, s: &str) -> Vec<u8> {
+        el(id, s.as_bytes())
+    }
+
+    fn f64_el(id: u64, v: f64) -> Vec<u8> {
+        el(id, &v.to_be_bytes())
+    }
+
+    /// The minimal WebM fixture (the D193 shape): the EBML header (the
+    /// `webm` DocType) + the Segment with the 1 MHz scale + the 1000.0
+    /// f64 duration (the 1.0-second shape — the measured ffmpeg token
+    /// shape rides).
+    fn minimal_webm() -> Vec<u8> {
+        let mut header = uint_el(0x4286, 1); // EBMLVersion
+        header.extend_from_slice(&string_el(0x4282, "webm")); // DocType
+        let ebml = el(0x1A45DFA3, &header);
+        let mut info = uint_el(0x2AD7B1, 1_000_000); // TimestampScale
+        info.extend_from_slice(&f64_el(0x4489, 1000.0)); // Duration
+        let info = el(0x1549A966, &info);
+        let segment = el(0x18538067, &info);
+        [ebml, segment].concat()
+    }
+
+    #[test]
+    fn should_open_a_webm_resource_and_note_metadata() {
+        let mut pipeline = MediaPipeline::new(MediaKind::Video);
+        pipeline
+            .load("clip.webm", &minimal_webm(), Some("video/webm"))
+            .expect("the webm resource opens");
+
+        let element = pipeline.element();
+        assert_eq!(element.state(), PlaybackState::Paused);
+        assert_eq!(element.duration(), Some(1.0));
+        assert_eq!(
+            pipeline.element_mut().drain_events(),
+            vec![
+                MediaEvent::LoadStart,
+                MediaEvent::LoadedMetadata {
+                    duration: Some(1.0)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_open_an_audio_webm_resource() {
+        // The audio/webm token family rides the same demux arm (the
+        // audio-only WebM shape — the D8/D9 floor's container family).
+        let mut pipeline = MediaPipeline::new(MediaKind::Audio);
+        pipeline
+            .load("tone.webm", &minimal_webm(), Some("audio/webm"))
+            .expect("the audio webm resource opens");
+        assert_eq!(pipeline.element().duration(), Some(1.0));
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_malformed_webm_payload() {
+        let mut pipeline = MediaPipeline::new(MediaKind::Video);
+        let err = pipeline
+            .load("broken.webm", b"not a webm at all", Some("video/webm"))
+            .expect_err("a malformed payload fails closed");
+        assert!(matches!(err, MediaPipelineError::Demux(_)));
+        assert_eq!(pipeline.element().state(), PlaybackState::Loading);
+        assert_eq!(pipeline.element().duration(), None);
+    }
+
+    #[test]
+    fn should_start_playback_when_autoplay_rides_the_webm_load() {
+        let mut pipeline = MediaPipeline::new(MediaKind::Video);
+        pipeline.element_mut().set_autoplay(true);
+        pipeline
+            .load("clip.webm", &minimal_webm(), Some("video/webm"))
+            .expect("the webm resource opens");
+        assert_eq!(pipeline.element().state(), PlaybackState::Playing);
     }
 }

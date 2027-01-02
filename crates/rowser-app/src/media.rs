@@ -24,10 +24,11 @@
 //! The mediatype seam rides (D174): the http(s) band carries the
 //! response's `Content-Type` verbatim and the `file:` band defaults the
 //! mediatype from the path's extension (the D8/D9 media-floor table —
-//! unknown extensions fail closed `None`). The v0 dispatch still opens
-//! the WAV family only, so the `bench/video.html` `test.webm` shape
-//! reaches the dispatch as `video/webm` and fails closed
-//! `UnsupportedMediaType` until the WebM demux leg rides.
+//! unknown extensions fail closed `None`). The v0 dispatch opens the
+//! WAV family + the WebM container family (D193): the `bench/video.html`
+//! `test.webm` shape reaches the dispatch as `video/webm` and demuxes
+//! its container metadata (the duration + the track records) — the
+//! cluster payload walk + the codec decoders ride later legs.
 //!
 //! The captions host fetch rides (leg 180 — the D188 slice): the tick's
 //! track pass reads the D187 discovery seam, drives every paired track's

@@ -20,7 +20,15 @@
 //! - [`pipeline`] — the media playback pipeline v0 (D171): the pure
 //!   orchestration layer of the decoder/output leg — the resource shape
 //!   (bytes + mediatype) opened onto the decoder dispatch (v0: the WAV
-//!   family) and the element metadata/clock seams.
+//!   family + the WebM container family) and the element metadata/clock
+//!   seams.
+//! - [`webm`] — the WebM (EBML/Matroska) container demux v0 (D193): the
+//!   pure parse layer of the WebM demux — the EBML header walk (the
+//!   DocType gate) + the Segment's Info (the timestamp scale + the
+//!   duration in seconds) + the Tracks block (the track records — the
+//!   type/codec/audio-rate/channels/pixel-dimension surface); the
+//!   stop-at-Cluster v0 walk shape; the cluster payload walk + the
+//!   codec decoders ride later legs.
 //! - [`webvtt`] — the WebVTT caption parser v0 (D186): the first pure
 //!   layer of the captions floor (features.md M2) — the fail-closed
 //!   parse gate (the UTF-8 + the BOM strip + the CRLF normalization +
@@ -30,12 +38,13 @@
 //!
 //! What stands (the D167–D172 recorded refinement maps): the rest of the
 //! decoder/output leg (the D8/D9 cpal output + the FLAC/MP3/Ogg/Opus
-//! decoders; video best-effort WebM per D9), the layout/paint (the
-//! element rendering + the basic-controls UI — features.md M1), and the
-//! captions' consumer legs (features.md M2's `<track>` element surface +
-//! the host fetch + the cue display — the parser layer landed at D186;
-//! the inline markup + the cue settings + the region wiring ride the
-//! recorded refinements). The realm surface
+//! decoders; the WebM container demux landed at D193 — the VP8/VP9 +
+//! Vorbis/Opus decoders + the cluster payload walk ride later legs per
+//! D9), the layout/paint (the element rendering + the basic-controls UI
+//! — features.md M1), and the captions' consumer legs (features.md M2's
+//! `<track>` element surface + the host fetch + the cue display — the
+//! parser layer landed at D186; the inline markup + the cue settings +
+//! the region wiring ride the recorded refinements). The realm surface
 //! (`HTMLMediaElement` JS bindings) landed at D172 (rowser-script's
 //! `media.rs` — the D167 spine's binding-layer mirror); the host
 //! resource loader landed at D170 and the orchestration seam at D171.
@@ -47,4 +56,5 @@ pub mod element;
 pub mod pipeline;
 pub mod source;
 pub mod wav;
+pub mod webm;
 pub mod webvtt;

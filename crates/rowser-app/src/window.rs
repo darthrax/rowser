@@ -17843,6 +17843,56 @@ mod tests {
         format!("data:audio/wav;base64,{}", base64_of(&one_second_wav()))
     }
 
+    /// The minimal WebM fixture (the D193 hand-built-bytes shape — the
+    /// D168 wav-builder precedent — FS-free): the EBML header (the
+    /// `webm` DocType) + the Segment with the 1 MHz scale + the 1000.0
+    /// f64 duration (the 1.0-second shape — the measured ffmpeg token
+    /// shape rides).
+    fn minimal_webm() -> Vec<u8> {
+        fn id_bytes(id: u64) -> Vec<u8> {
+            let width = (1u32..=8)
+                .find(|&w| id < (1u64 << (7 * (w + 1))))
+                .expect("the ID fits the 8-byte width");
+            (0..width).rev().map(|s| (id >> (8 * s)) as u8).collect()
+        }
+        fn size_bytes(value: usize) -> Vec<u8> {
+            let value = value as u64;
+            let width = (1u32..=8)
+                .find(|&w| value < (1u64 << (7 * w)) - 1)
+                .expect("the size fits the 8-byte width");
+            let marker = 1u8 << (8 - width);
+            let mut out = vec![(value >> (8 * (width - 1))) as u8 | marker];
+            out.extend((0..width - 1).rev().map(|s| (value >> (8 * s)) as u8));
+            out
+        }
+        fn el(id: u64, body: &[u8]) -> Vec<u8> {
+            let mut out = id_bytes(id);
+            out.extend_from_slice(&size_bytes(body.len()));
+            out.extend_from_slice(body);
+            out
+        }
+        fn uint_el(id: u64, value: u64) -> Vec<u8> {
+            let bytes = value.to_be_bytes();
+            let first = bytes.iter().position(|&b| b != 0).expect("non-zero");
+            el(id, &bytes[first..])
+        }
+        let mut header = uint_el(0x4286, 1); // EBMLVersion
+        header.extend_from_slice(&el(0x4282, b"webm")); // DocType
+        let ebml = el(0x1A45DFA3, &header);
+        let mut info = uint_el(0x2AD7B1, 1_000_000); // TimestampScale
+        info.extend_from_slice(&el(0x4489, &1000.0f64.to_be_bytes())); // Duration
+        let info = el(0x1549A966, &info);
+        let segment = el(0x18538067, &info);
+        [ebml, segment].concat()
+    }
+
+    /// A minimal WebM as a `data:` URL with the inline mediatype (the
+    /// D193 e2e proof shape — the `bench/video.html` `test.webm`
+    /// file-band shape's container-band sibling).
+    fn data_url_webm() -> String {
+        format!("data:video/webm;base64,{}", base64_of(&minimal_webm()))
+    }
+
     /// Evaluates `source` on the app's realm (the test seam — the pins
     /// read the JS-observable element state).
     fn eval_app(app: &mut WindowApp, source: &str) -> ScriptValue {
@@ -17883,6 +17933,40 @@ mod tests {
             eval_app(&mut app, "document.getElementById('v').duration"),
             ScriptValue::Number(1.0),
             "the decoder duration feeds the element (the D171 pipeline)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(true),
+            "the element rides paused after the metadata (no autoplay)"
+        );
+    }
+
+    #[test]
+    fn should_drive_a_data_url_webm_load_through_the_tick() {
+        // The D193 container layer rides the D173 host-wiring shape: the
+        // data-url WebM reaches the dispatch as `video/webm`, the demux
+        // notes its duration through the metadata feed — the
+        // `bench/video.html` `test.webm` shape's container band.
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"></video>",
+            data_url_webm()
+        ));
+        eval_app(
+            &mut app,
+            "var v = document.getElementById('v'); window.__got = ''; \
+             v.addEventListener('loadedmetadata', function () { window.__got += 'loadedmetadata'; });",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "window.__got"),
+            ScriptValue::String("loadedmetadata".to_owned()),
+            "the tick drives the pending webm load: the metadata feed \
+             delivers (the D193 demux)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').duration"),
+            ScriptValue::Number(1.0),
+            "the demuxed duration feeds the element (the D193 container layer)"
         );
         assert_eq!(
             eval_app(&mut app, "document.getElementById('v').paused"),
