@@ -948,6 +948,17 @@ impl WindowApp {
                 }
             }
         }
+        // The cue-event pass (leg 184 — the D192 seat): every track's
+        // active set re-checks against the last-checked snapshot; a
+        // changed set moves the snapshot + dispatches `cuechange` at the
+        // track element (the D57/D61 model — the TimeMarchesOn posture:
+        // the baseline silence rides the D191 feed seam, so the pre-play
+        // posture never fires). Report-and-continue (the D26 posture).
+        if let Some(script) = self.script.as_mut()
+            && let Err(err) = script.media_check_cue_events()
+        {
+            eprintln!("rowser-app: the media tick could not check the cue events ({err})");
+        }
         // The playback cadence (the D178 leg): the fresh posture read
         // drives the wake flag + the repaint — the load pass can start
         // playback (the autoplay feed) and the clock pass can end it, so
@@ -18344,6 +18355,84 @@ mod tests {
                 .len(),
             2,
             "the cues ride the store after the first fetch"
+        );
+    }
+
+    #[test]
+    fn should_fire_cuechange_through_the_tick_when_the_active_set_changes() {
+        // The D192 end-to-end shape: the first tick feeds the cues + the
+        // silent baseline + starts playback (autoplay at the metadata
+        // seam); the second tick's clock pass advances past the first
+        // cue window's end — the cue-event pass observes the changed
+        // active set and `cuechange` fires at the track element (the WPT
+        // TimeMarchesOn posture — the D57/D61 model).
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\" autoplay><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        eval_app(
+            &mut app,
+            "window.__fired = 0; window.__target_ok = false; \
+             document.getElementById('t').addEventListener('cuechange', function (event) { \
+                 window.__fired += 1; \
+                 window.__target_ok = event.target === document.getElementById('t'); });",
+        );
+        app.tick_scripts_at(0);
+        assert_eq!(
+            eval_app(&mut app, "window.__fired"),
+            ScriptValue::Number(0.0),
+            "the feed tick stays silent — the baseline silence rides the \
+             feed seam (the WPT `no-cuechange-before-play` posture)"
+        );
+        // The second tick: the clock pass advances the playing element
+        // past the first cue window's end (the 1.0 s position rides the
+        // ended seam — the half-open window drops the first cue) — the
+        // active set changes and the event fires.
+        app.tick_scripts_at(1200);
+        assert_eq!(
+            eval_app(&mut app, "window.__fired"),
+            ScriptValue::Number(1.0),
+            "the changed active set fires exactly one `cuechange` through \
+             the tick (the D192 cue-event pass)"
+        );
+        assert_eq!(
+            eval_app(&mut app, "window.__target_ok"),
+            ScriptValue::Boolean(true),
+            "the event's target is the track element (the WPT auto-dispatch \
+             shape — the chrono test reads `event.target.track`)"
+        );
+    }
+
+    #[test]
+    fn should_not_fire_cuechange_before_playback() {
+        // The WPT `no-cuechange-before-play` posture: the paused element
+        // never advances, the position stays at the feed-time baseline,
+        // and the cue-event pass stays silent across the elapsed ticks.
+        let mut app = app_over(&format!(
+            "<video id=\"v\" src=\"{}\"><track id=\"t\" src=\"data:text/vtt;base64,{}\"></track></video>",
+            data_url_wav(),
+            base64_of(sample_vtt().as_bytes())
+        ));
+        eval_app(
+            &mut app,
+            "window.__fired = 0; \
+             document.getElementById('t').addEventListener('cuechange', function () { \
+                 window.__fired += 1; });",
+        );
+        app.tick_scripts_at(0);
+        app.tick_scripts_at(500);
+        app.tick_scripts_at(1000);
+        assert_eq!(
+            eval_app(&mut app, "document.getElementById('v').paused"),
+            ScriptValue::Boolean(true),
+            "the element rides paused (no autoplay) across the ticks"
+        );
+        assert_eq!(
+            eval_app(&mut app, "window.__fired"),
+            ScriptValue::Number(0.0),
+            "the paused posture never fires `cuechange` — the baseline \
+             silence + the unadvanced position (the WPT shape)"
         );
     }
 

@@ -23,12 +23,18 @@
 //! with the `item` method — the cue objects carry the timing/text/id
 //! surface over their own hidden state) + the `note_track_cues`
 //! host-feed seam the captions fetch pass drives after a successful
-//! parse. `activeCues` computes live at access time: the ancestor-chain
-//! walk (the D61 shape) resolves the nearest media ancestor's hidden
-//! `currentTime` and the half-open `[start, end)` window selection (the
-//! D189 display shape) filters the list — an orphan track reports the
-//! empty list honestly. The mode selection, the cue events, and the
-//! cue styling ride later legs (the D186 recorded map).
+//! parse. Leg 184 (D192) landed the cue-event pass: the `last_active`
+//! snapshot field (the change-detection pairing — the feed seam
+//! establishes the baseline at feed time, the baseline silence) +
+//! [`check_cue_events`] (`JsEngine::media_check_cue_events` — the
+//! host-driven pass dispatches `cuechange` at the track element when the
+//! active set changes; the WPT `no-cuechange-before-play` posture rides
+//! the baseline silence). `activeCues` computes live at access time: the
+//! ancestor-chain walk (the D61 shape) resolves the nearest media
+//! ancestor's hidden `currentTime` and the half-open `[start, end)`
+//! window selection (the D189 display shape) filters the list — an
+//! orphan track reports the empty list honestly. The mode selection and
+//! the cue styling ride later legs (the D186 recorded map).
 //!
 //! The discovery seam ([`track_intents`] / [`JsEngine::media_track_intents`])
 //! mirrors the D173 load-intent read side: every `<track>` in tree order
@@ -52,6 +58,7 @@ use crate::dom::{
     KIND_ELEMENT, ancestor_chain, native_function, node_state, state_attrs, state_kids, state_kind,
     type_error,
 };
+use crate::events::{self, DispatchDrain};
 
 /// The hidden property on a track element carrying its track state (the
 /// D56 hidden-state discipline — page script could inspect or tamper
@@ -69,7 +76,12 @@ const FIELD_MODE: &str = "mode";
 const FIELD_TEXT_TRACK: &str = "text_track";
 const FIELD_CUES: &str = "cues";
 const FIELD_ACTIVE_CUES: &str = "active_cues";
+const FIELD_LAST_ACTIVE: &str = "last_active";
 const FIELD_TRACK_ELEMENT: &str = "track_element";
+
+/// The cue-event vocabulary token (the D192 seat — the HTML spec's event
+/// name; the dispatch shape rides the D172 media-event vocabulary).
+const EVENT_CUECHANGE: &str = "cuechange";
 
 /// The hidden property on a cue object carrying its cue state (the
 /// D56 hidden-state discipline — the D187 `TRACK_PROPERTY` shape at the
@@ -143,9 +155,12 @@ pub(crate) fn is_track_tag(tag: &str) -> bool {
 pub(crate) fn init_track_state(element: &JsObject, context: &mut Context) -> JsResult<()> {
     // The cue lists (the D191 cue feed): the stable arrays carrying the
     // `item` method — built before the initializer borrows the context
-    // (the build-before-borrow precedent).
+    // (the build-before-borrow precedent). The D192 snapshot list rides
+    // the same shape (the change-detection pairing — the feed seam
+    // establishes the baseline at feed time).
     let cues_list = build_cue_list(context)?;
     let active_list = build_cue_list(context)?;
+    let last_active_list = build_cue_list(context)?;
     let state = ObjectInitializer::new(context)
         .property(JsString::from(FIELD_SRC), JsValue::null(), Attribute::all())
         .property(
@@ -187,6 +202,11 @@ pub(crate) fn init_track_state(element: &JsObject, context: &mut Context) -> JsR
         .property(
             JsString::from(FIELD_ACTIVE_CUES),
             JsValue::from(active_list),
+            Attribute::all(),
+        )
+        .property(
+            JsString::from(FIELD_LAST_ACTIVE),
+            JsValue::from(last_active_list),
             Attribute::all(),
         )
         .property(
@@ -671,24 +691,36 @@ fn text_track_active_cues_get_shim(
 }
 
 /// Recomputes the active cue list in place (the D191 live shape): the
-/// ancestor-chain walk (the D61 shape — the cycle + depth gates ride) resolves
-/// the nearest media ancestor's hidden `currentTime`; the half-open
-/// `[start, end)` window selection (the D189 display shape — the start
-/// boundary inclusive, the end exclusive) filters the full list — the
-/// same cue objects ride (the identity the realm surface pairs
-/// against). An orphan track (no media ancestor) clears the list
-/// honestly. Fail-closed on a tampered hidden field (the D56 class).
+/// computed active set (the D192 `compute_active_cues` walk — the D189
+/// window rule rides verbatim) filters the list in place — the same cue
+/// objects ride (the identity the realm surface pairs against). An
+/// orphan track (no media ancestor) clears the list honestly.
+/// Fail-closed on a tampered hidden field (the D56 class).
 fn rebuild_active_cues(state: &JsObject, context: &mut Context) -> JsResult<()> {
     let active = state_cue_list(state, FIELD_ACTIVE_CUES, context)?;
+    let computed = compute_active_cues(state, context)?;
+    clear_list(&active, context)?;
+    for cue in computed {
+        active.push(JsValue::from(cue), context)?;
+    }
+    Ok(())
+}
+
+/// Computes the active cue set (the D191 window rule): the ancestor-chain
+/// walk (the D61 shape — the cycle + depth gates ride) resolves the
+/// nearest media ancestor's hidden `currentTime`; the half-open
+/// `[start, end)` window selection (the D189 display shape — the start
+/// boundary inclusive, the end exclusive) filters the full list. The same
+/// cue objects ride (the identity the realm surface + the D192 snapshot
+/// pair against). An orphan track (no media ancestor) reports the empty
+/// set honestly. Fail-closed on a tampered hidden field (the D56 class).
+fn compute_active_cues(state: &JsObject, context: &mut Context) -> JsResult<Vec<JsObject>> {
     let position = match nearest_media_time(state, context)? {
         Some(position) => position,
-        None => {
-            clear_list(&active, context)?;
-            return Ok(());
-        }
+        None => return Ok(Vec::new()),
     };
     let cues = state_cue_list(state, FIELD_CUES, context)?;
-    clear_list(&active, context)?;
+    let mut found = Vec::new();
     let length = cues.length(context)?;
     for index in 0..length {
         let item = cues.at(index as i64, context)?;
@@ -702,10 +734,52 @@ fn rebuild_active_cues(state: &JsObject, context: &mut Context) -> JsResult<()> 
         let start = get_cue_number(&cue_state, FIELD_CUE_START, context)?;
         let end = get_cue_number(&cue_state, FIELD_CUE_END, context)?;
         if start <= position && position < end {
-            active.push(item, context)?;
+            found.push(cue);
         }
     }
+    Ok(found)
+}
+
+/// Writes the active-set snapshot in place (the D192 change-detection
+/// pairing): the stable list's length truncation keeps the identity —
+/// the feed seam establishes the baseline at feed time (the baseline
+/// silence), the check pass moves it on a fire.
+fn write_active_snapshot(
+    state: &JsObject,
+    cues: &[JsObject],
+    context: &mut Context,
+) -> JsResult<()> {
+    let snapshot = state_cue_list(state, FIELD_LAST_ACTIVE, context)?;
+    clear_list(&snapshot, context)?;
+    for cue in cues {
+        snapshot.push(JsValue::from(cue.clone()), context)?;
+    }
     Ok(())
+}
+
+/// Whether the computed active set matches the snapshot (the D192
+/// change detection): the length gate + the element-wise object identity
+/// (the GC-handle pointer equality — the D189 `element_id_of` precedent;
+/// a distinct object with identical data does not compare equal).
+fn same_active_set(
+    found: &[JsObject],
+    snapshot: &JsArray,
+    context: &mut Context,
+) -> JsResult<bool> {
+    let length = snapshot.length(context)?;
+    if length as usize != found.len() {
+        return Ok(false);
+    }
+    for index in 0..length {
+        let value = snapshot.at(index as i64, context)?;
+        let Some(recorded) = value.as_object() else {
+            return Ok(false);
+        };
+        if !boa_engine::JsObject::equals(&recorded, &found[index as usize]) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The nearest media ancestor's hidden `currentTime` (`None` — an
@@ -887,7 +961,61 @@ pub(crate) fn note_track_cues(
         list.push(cue, context)?;
     }
     let active = state_cue_list(&state, FIELD_ACTIVE_CUES, context)?;
-    clear_list(&active, context)
+    clear_list(&active, context)?;
+    // The D192 baseline silence: the snapshot pairs the next check pass
+    // against the feed-time active set — the pre-play posture never fires
+    // (the WPT `no-cuechange-before-play` shape — the feed never
+    // dispatches; only the check pass does).
+    let baseline = compute_active_cues(&state, context)?;
+    write_active_snapshot(&state, &baseline, context)
+}
+
+/// The host-driven cue-event pass (the D192 realm-feed seat): every
+/// realm `<track>` in tree order — recompute the active set at the
+/// paired position (the D191 window rule rides verbatim through
+/// [`compute_active_cues`]), compare against the last-checked snapshot
+/// (the object-identity pairing — the D189 precedent), and on a change
+/// move the snapshot + dispatch `cuechange` at the track element (the
+/// D57/D61 model — the bubbles token rides the D172 media-event
+/// vocabulary shape; the D115 host-originated per-listener drain). The
+/// baseline silence rides the feed seam ([`note_track_cues`] establishes
+/// the snapshot at feed time — the pre-play posture never fires). The
+/// active list stays the D191 lazy shape (the access-time recompute —
+/// the listener reads it fresh inside the dispatch). Returns the number
+/// of tracks that fired. Fail-closed on a tampered hidden field (the
+/// D56 class).
+pub(crate) fn check_cue_events(context: &mut Context) -> JsResult<usize> {
+    let elements = track_elements(context)?;
+    let mut fired = 0;
+    for element in elements {
+        if check_one_cue_event(&element, context)? {
+            fired += 1;
+        }
+    }
+    Ok(fired)
+}
+
+/// One track's cue-event check: the active-set comparison + the snapshot
+/// move + the `cuechange` dispatch (the [`check_cue_events`] shape —
+/// fail-closed on a malformed hidden state, the D56 class).
+fn check_one_cue_event(element: &JsObject, context: &mut Context) -> JsResult<bool> {
+    let (_, state) = require_track(&JsValue::from(element.clone()), "check_cue_events", context)?;
+    let found = compute_active_cues(&state, context)?;
+    let snapshot = state_cue_list(&state, FIELD_LAST_ACTIVE, context)?;
+    if same_active_set(&found, &snapshot, context)? {
+        return Ok(false);
+    }
+    write_active_snapshot(&state, &found, context)?;
+    let event = events::make_event(
+        context,
+        EVENT_CUECHANGE.to_owned(),
+        true,
+        false,
+        false,
+        None,
+    )?;
+    events::dispatch_event_object(context, element, &event, DispatchDrain::PerListener)?;
+    Ok(true)
 }
 
 /// Resolves the `which`-th track element in tree order (the host-feed
@@ -1445,6 +1573,145 @@ mod tests {
             engine.evaluate("document.getElementById('t').src").is_err(),
             "the accessor fails closed on a tampered hidden field too \
              (the D56 class — the receiver gate reads the state)"
+        );
+    }
+
+    // --- the D192 cue-event pass ------------------------------------------
+
+    /// Registers a `cuechange` listener on the track element that counts
+    /// the fires + records the event shape (the D57/D61 listener model —
+    /// the D172 media-event delivery shape).
+    fn arm_cuechange_listener(engine: &mut JsEngine) {
+        eval(
+            engine,
+            "window.__fired = 0; window.__type = ''; window.__target_ok = false; \
+             window.__active_text = '-'; \
+             document.getElementById('t').addEventListener('cuechange', function (event) { \
+                 window.__fired += 1; window.__type = event.type; \
+                 window.__target_ok = event.target === document.getElementById('t'); \
+                 var a = document.getElementById('t').track.activeCues; \
+                 window.__active_text = a.length > 0 ? a.item(0).text : '-'; });",
+        );
+    }
+
+    /// The fire-shape read after a check pass (the `__fired` counter +
+    /// the recorded event shape).
+    fn cuechange_record(engine: &mut JsEngine) -> ScriptValue {
+        eval(
+            engine,
+            "[window.__fired, window.__type, window.__target_ok, window.__active_text].join('|')",
+        )
+    }
+
+    #[test]
+    fn should_not_fire_cuechange_while_the_active_set_is_unchanged() {
+        let mut engine = hydrate("<video id=\"v\" src=\"v.wav\"><track id=\"t\"></track></video>");
+        engine
+            .media_note_metadata(0, Some(3.0))
+            .expect("the metadata feeds");
+        engine
+            .media_note_track_cues(0, &sample_cue_feeds())
+            .expect("the cue list feeds");
+        arm_cuechange_listener(&mut engine);
+        // The feed-time baseline pairs the next pass against the feed-time
+        // active set — the position never moved, so nothing fires (the WPT
+        // `no-cuechange-before-play` posture).
+        let fired = engine
+            .media_check_cue_events()
+            .expect("the cue-event pass rides");
+        assert_eq!(
+            fired, 0,
+            "the unchanged active set stays silent — the baseline silence \
+             rides the feed seam"
+        );
+        assert_eq!(
+            eval(&mut engine, "window.__fired"),
+            ScriptValue::Number(0.0),
+            "the listener never fires on the unchanged set"
+        );
+    }
+
+    #[test]
+    fn should_fire_cuechange_at_the_track_element_when_the_active_set_changes() {
+        let mut engine = hydrate("<video id=\"v\" src=\"v.wav\"><track id=\"t\"></track></video>");
+        engine
+            .media_note_metadata(0, Some(3.0))
+            .expect("the metadata feeds");
+        engine
+            .media_note_track_cues(0, &sample_cue_feeds())
+            .expect("the cue list feeds");
+        arm_cuechange_listener(&mut engine);
+        // The position crosses the first cue window's end boundary (the
+        // D191 seekable posture shape — the currentTime setter rides the
+        // D172 seek shape): the active set moves from the first cue to the
+        // second.
+        eval(
+            &mut engine,
+            "document.getElementById('v').currentTime = 1.2;",
+        );
+        let fired = engine
+            .media_check_cue_events()
+            .expect("the cue-event pass rides");
+        assert_eq!(
+            fired, 1,
+            "the changed active set fires exactly one `cuechange`"
+        );
+        assert_eq!(
+            cuechange_record(&mut engine),
+            ScriptValue::String("1|cuechange|true|World".to_owned()),
+            "the event rides the D57/D61 model at the track element: the \
+             type token + the element target + the fresh `activeCues` \
+             inside the listener (the D191 lazy recompute serves it)"
+        );
+        // A second pass at the unchanged position stays silent (the
+        // snapshot moved with the fire).
+        let fired = engine
+            .media_check_cue_events()
+            .expect("the cue-event pass rides");
+        assert_eq!(
+            fired, 0,
+            "the snapshot moved with the fire — the unchanged set stays \
+             silent"
+        );
+    }
+
+    #[test]
+    fn should_stay_silent_for_an_orphan_track_on_the_cue_event_pass() {
+        let mut engine = hydrate("<div id=\"d\"><track id=\"t\"></track></div>");
+        engine
+            .media_note_track_cues(0, &sample_cue_feeds())
+            .expect("the cue list feeds");
+        arm_cuechange_listener(&mut engine);
+        let fired = engine
+            .media_check_cue_events()
+            .expect("the cue-event pass rides");
+        assert_eq!(
+            fired, 0,
+            "an orphan track reports honestly: no media ancestor carries a \
+             position, the active set stays empty, and nothing fires (the \
+             D187 D26 posture extends)"
+        );
+        assert_eq!(
+            eval(&mut engine, "window.__fired"),
+            ScriptValue::Number(0.0),
+            "the listener never fires for the orphan track"
+        );
+    }
+
+    #[test]
+    fn should_fail_closed_on_a_tampered_active_snapshot() {
+        let mut engine = hydrate("<video id=\"v\"><track id=\"t\"></track></video>");
+        engine
+            .media_note_track_cues(0, &sample_cue_feeds())
+            .expect("the cue list feeds");
+        eval(
+            &mut engine,
+            "document.getElementById('t').__rowser_script_track.last_active = 42;",
+        );
+        assert!(
+            engine.media_check_cue_events().is_err(),
+            "a tampered snapshot field fails closed on the cue-event pass \
+             (the D56 class)"
         );
     }
 }

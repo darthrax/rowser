@@ -363,6 +363,18 @@ impl JsEngine {
             .map_err(|error| classify(&error))
     }
 
+    /// The host-driven cue-event pass (the D192 realm-feed seat): every
+    /// realm `<track>` re-checks its active set against the last-checked
+    /// snapshot; a changed set moves the snapshot and dispatches
+    /// `cuechange` at the track element (the D57/D61 model — the D115
+    /// host-originated posture). The baseline silence rides the D191 feed
+    /// seam (the feed establishes the snapshot at feed time — the
+    /// pre-play posture never fires). Returns the number of tracks that
+    /// fired. Fail-closed on a malformed hidden state (the D56 class).
+    pub fn media_check_cue_events(&mut self) -> Result<usize, ScriptError> {
+        crate::track::check_cue_events(&mut self.context).map_err(|error| classify(&error))
+    }
+
     /// The number of realm media elements in tree order (the D172
     /// host-feed enumeration — the decoder/output wiring leg loops it to
     /// feed every pending element).

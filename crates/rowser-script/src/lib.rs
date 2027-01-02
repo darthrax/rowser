@@ -79,7 +79,10 @@
 //! captions leg, D187; the stable `TextTrack` object + the ready-state
 //! host feed landed at D190; the cue-list feed — the stable
 //! `cues`/`activeCues` surfaces + the live `activeCues` recompute +
-//! the `media_note_track_cues` host-feed seam — landed at D191). The
+//! the `media_note_track_cues` host-feed seam — landed at D191; the
+//! cue-event pass — the `last_active` snapshot baseline +
+//! `media_check_cue_events` dispatching `cuechange` at the track
+//! element on an active-set change — landed at D192). The
 //! engine type never leaks past this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
