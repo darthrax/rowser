@@ -318,6 +318,18 @@ impl JsEngine {
         crate::media::load_intents(&mut self.context).map_err(|error| classify(&error))
     }
 
+    /// The track intents of every realm `<track>` element (the D187
+    /// discovery seam — the captions host-fetch leg's read side): every
+    /// track in tree order with its media-pairing record (the nearest
+    /// media ancestor's which-th index in the D172 enumeration — `None`
+    /// for an orphan track). Fail-closed on a malformed hidden state
+    /// (the D56 class — the `media_load_intents` shape).
+    pub fn media_track_intents(
+        &mut self,
+    ) -> Result<Vec<crate::track::MediaTrackIntent>, ScriptError> {
+        crate::track::track_intents(&mut self.context).map_err(|error| classify(&error))
+    }
+
     /// The number of realm media elements in tree order (the D172
     /// host-feed enumeration — the decoder/output wiring leg loops it to
     /// feed every pending element).

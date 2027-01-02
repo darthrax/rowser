@@ -531,6 +531,13 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     } else {
         None
     };
+    // The track surface (D187): `<track>` carries the HTMLTrackElement
+    // surface — the same build-before-borrow precedent.
+    let track_surface = if crate::track::is_track_tag(&tag) {
+        Some(crate::track::build_track_surface(context)?)
+    } else {
+        None
+    };
 
     let mut initializer = ObjectInitializer::new(context);
     initializer
@@ -757,6 +764,9 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     if let Some(surface) = media_surface {
         crate::media::attach_surface(&mut initializer, surface);
     }
+    if let Some(surface) = track_surface {
+        crate::track::attach_track_surface(&mut initializer, surface);
+    }
     let element = initializer.build();
     element.set(JsString::from(DOM_STATE_PROPERTY), state, true, context)?;
     let class_list = build_class_list(context, element.clone())?;
@@ -779,6 +789,11 @@ pub(crate) fn build_element(context: &mut Context, tag: String) -> JsResult<JsOb
     // the hydration seed and every surface call find it ready.
     if crate::media::is_media_tag(&tag) {
         crate::media::init_state(&element, &tag, context)?;
+    }
+    // The track state (D187): the hidden state initializes at build so
+    // the hydration seed and every surface call find it ready.
+    if crate::track::is_track_tag(&tag) {
+        crate::track::init_track_state(&element, context)?;
     }
     Ok(element)
 }

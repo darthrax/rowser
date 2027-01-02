@@ -72,7 +72,11 @@
 //! element surface — the D167 state spine's binding-layer mirror: the
 //! hydration attribute seed + the property/method surface + the event
 //! vocabulary over the D57/D61 event model + the host-feed seams — the
-//! Phase 5 realm-surface leg, D172). The engine type never leaks past
+//! Phase 5 realm-surface leg, D172), then the realm-side
+//! `HTMLTrackElement` surface (the `<track>` element surface — the D186
+//! WebVTT parser's first consumer: the hydration attribute seed + the
+//! getter-only surface + the media-pairing discovery seam — the Phase 5
+//! captions leg, D187). The engine type never leaks past
 //! this crate's public API.
 //!
 //! See docs/from-scratch-plan.md §2 (crate table) and docs/decisions.md (tiers).
@@ -96,6 +100,7 @@ mod snapshot;
 mod storage;
 mod style;
 mod timers;
+mod track;
 mod url;
 mod websocket;
 mod xhr;
@@ -106,4 +111,5 @@ pub use media::{MediaDisplayState, MediaLoadIntent};
 pub use scripts::{ScriptSlot, collect_script_slots};
 pub use snapshot::RealmSnapshot;
 pub use storage::{StorageWrite, StorageWriteKind, StorageWriteOp};
+pub use track::MediaTrackIntent;
 pub use websocket::{WsOpenRequest, WsSend, WsSendRequest};

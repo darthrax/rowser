@@ -93,6 +93,11 @@ fn hydrate_inner(context: &mut Context, document: &Document) -> JsResult<HashMap
                     if crate::media::is_media_tag(&element.name) {
                         crate::media::seed_attributes(&child, context)?;
                     }
+                    // The track seed (D187): the captions' attribute seed
+                    // rides the same page-load shape as the media seed.
+                    if crate::track::is_track_tag(&element.name) {
+                        crate::track::seed_track_attributes(&child, context)?;
+                    }
                     link_child(&parent, &child, context)?;
                     map.insert(element.id, child.clone());
                     if !element.children.is_empty() {

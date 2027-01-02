@@ -106,6 +106,16 @@ pub(crate) fn is_media_tag(tag: &str) -> bool {
     tag.eq_ignore_ascii_case("audio") || tag.eq_ignore_ascii_case("video")
 }
 
+/// Whether an element carries the hidden media state (the D187 track
+/// discovery walk pairs `<track>` elements with their nearest media
+/// ancestor through it — the D56 hidden-state discipline).
+pub(crate) fn has_media_state(element: &JsObject, context: &mut Context) -> JsResult<bool> {
+    Ok(element
+        .get(JsString::from(MEDIA_PROPERTY), context)?
+        .as_object()
+        .is_some())
+}
+
 /// The media kind token for a tag (the D167 `MediaKind` shape — the host
 /// legs read it to pick the element kind).
 fn kind_of_tag(tag: &str) -> &'static str {
