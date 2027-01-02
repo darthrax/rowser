@@ -26,7 +26,19 @@
 //! discipline). The v3 extension (leg 173 — D181) adds the W3C
 //! screenshot command `GET /session/{id}/screenshot` — the value
 //! rides the base64 PNG over the shared capture seam the MCP
-//! `screenshot` tool rides (one capture body, both surfaces). Window
+//! `screenshot` tool rides (one capture body, both surfaces). The v6
+//! extension (leg 177 — D185) adds the downloads + preferences routes
+//! — `GET /session/{id}/downloads`,
+//! `POST /session/{id}/downloads/delete`,
+//! `POST /session/{id}/downloads/clear`,
+//! `GET /session/{id}/preferences`,
+//! `POST /session/{id}/preferences/set`,
+//! `POST /session/{id}/preferences/remove` — the mutation bodies ride
+//! the shared MCP tool gate (the `parse_command` vocabulary — one
+//! gate, both surfaces; the `/input` shape extends) over the shared
+//! dispatch vocabulary; the storage commands ride the app-level
+//! storage seam and skip the window-handle validation (the MCP
+//! surface's posture — the two surfaces cannot drift). Window
 //! handles are the D162 tab-index strings (the model is index-based —
 //! the stable-handle shape rides a recorded refinement); sessions
 //! track the current handle and validate it per command (a dangling
@@ -43,12 +55,14 @@
 //! non-empty args list fails closed); the session ids ride as an
 //! ephemeral monotonic counter; one connection at a time; no element
 //! commands (the D8 nouns ride later legs — input injection landed at
-//! leg 171, D179; screenshot capture landed at leg 173, D181); the
+//! leg 171, D179; screenshot capture landed at leg 173, D181;
+//! downloads + preferences landed at leg 177, D185); the
 //! navigation rides fire-and-forget (the D159 entry converges on the
 //! tick). The `/input` route is the endpoint's recorded non-W3C shape
 //! (the W3C Actions API rides a refinement); the downloads +
-//! preferences nouns ride the MCP surface until their WebDriver
-//! routes land.
+//! preferences routes are the endpoint's recorded non-W3C shapes too
+//! (the W3C classic protocol carries neither noun — the route tokens
+//! ride the MCP tool vocabulary).
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
@@ -57,7 +71,7 @@ use std::time::Duration;
 
 use rowser_net::Url;
 
-use crate::control::{ControlCommand, dispatch_command, parse_input_arguments};
+use crate::control::{ControlCommand, dispatch_command, parse_command, parse_input_arguments};
 use crate::control_json::Json;
 use crate::webdriver_http::{HttpParse, HttpRequest, HttpResponse, parse_request};
 use crate::window::WindowApp;
@@ -289,6 +303,27 @@ pub(crate) enum WdRoute {
     /// leg 173, D181; the value rides the base64 PNG directly, over
     /// the shared capture seam the MCP `screenshot` tool rides).
     Screenshot(String),
+    /// `GET /session/{id}/downloads` (the control plane v6 storage
+    /// route — leg 177, D185; the body rides the shared MCP tool gate).
+    ListDownloads(String),
+    /// `POST /session/{id}/downloads/delete` (the control plane v6
+    /// storage route — leg 177, D185; the body's `id` rides the shared
+    /// gate).
+    DeleteDownload(String),
+    /// `POST /session/{id}/downloads/clear` (the control plane v6
+    /// storage route — leg 177, D185).
+    ClearDownloads(String),
+    /// `GET /session/{id}/preferences` (the control plane v6 storage
+    /// route — leg 177, D185).
+    ListPreferences(String),
+    /// `POST /session/{id}/preferences/set` (the control plane v6
+    /// storage route — leg 177, D185; the body's `key`/`value` ride
+    /// the shared gate).
+    SetPreference(String),
+    /// `POST /session/{id}/preferences/remove` (the control plane v6
+    /// storage route — leg 177, D185; the body's `key` rides the
+    /// shared gate).
+    RemovePreference(String),
     /// The path shape knows the method; the given method differs.
     MethodNotAllowed,
     /// The path shape is unlisted.
@@ -340,6 +375,18 @@ pub(crate) fn classify(method: &str, target: &str) -> WdRoute {
                 (_, ["input"]) => WdRoute::MethodNotAllowed,
                 ("GET", ["screenshot"]) => WdRoute::Screenshot(id),
                 (_, ["screenshot"]) => WdRoute::MethodNotAllowed,
+                ("GET", ["downloads"]) => WdRoute::ListDownloads(id),
+                ("POST", ["downloads", "delete"]) => WdRoute::DeleteDownload(id),
+                ("POST", ["downloads", "clear"]) => WdRoute::ClearDownloads(id),
+                ("GET", ["preferences"]) => WdRoute::ListPreferences(id),
+                ("POST", ["preferences", "set"]) => WdRoute::SetPreference(id),
+                ("POST", ["preferences", "remove"]) => WdRoute::RemovePreference(id),
+                (_, ["downloads"])
+                | (_, ["downloads", "delete"])
+                | (_, ["downloads", "clear"])
+                | (_, ["preferences"])
+                | (_, ["preferences", "set"])
+                | (_, ["preferences", "remove"]) => WdRoute::MethodNotAllowed,
                 _ => WdRoute::UnknownCommand,
             }
         }
@@ -431,7 +478,13 @@ pub(crate) fn handle_request(
                 | WdRoute::NewWindow(id)
                 | WdRoute::CloseWindow(id)
                 | WdRoute::Input(id)
-                | WdRoute::Screenshot(id) => id.clone(),
+                | WdRoute::Screenshot(id)
+                | WdRoute::ListDownloads(id)
+                | WdRoute::DeleteDownload(id)
+                | WdRoute::ClearDownloads(id)
+                | WdRoute::ListPreferences(id)
+                | WdRoute::SetPreference(id)
+                | WdRoute::RemovePreference(id) => id.clone(),
                 _ => unreachable!("the non-session routes matched above"),
             };
             if sessions.get(&id).is_none() {
@@ -443,10 +496,22 @@ pub(crate) fn handle_request(
                 .expect("the session was just found")
                 .current_handle;
             // The window commands validate the session's current handle
-            // (the switch command validates its target instead).
+            // (the switch command validates its target instead). The
+            // storage commands skip the validation — they ride the
+            // app-level storage seam, never the window state (the MCP
+            // surface's posture: the two surfaces cannot drift — the
+            // D49 one-vocabulary discipline).
             let validates_current = !matches!(
                 route,
-                WdRoute::GetWindow(_) | WdRoute::NewWindow(_) | WdRoute::SwitchWindow(_)
+                WdRoute::GetWindow(_)
+                    | WdRoute::NewWindow(_)
+                    | WdRoute::SwitchWindow(_)
+                    | WdRoute::ListDownloads(_)
+                    | WdRoute::DeleteDownload(_)
+                    | WdRoute::ClearDownloads(_)
+                    | WdRoute::ListPreferences(_)
+                    | WdRoute::SetPreference(_)
+                    | WdRoute::RemovePreference(_)
             );
             if validates_current && handle >= app.tabs.len() {
                 return WdError::no_such_window(format!(
@@ -601,6 +666,12 @@ fn dispatch_session_command(
                 Err(err) => WdError::unknown_error(err).to_response(),
             }
         }
+        WdRoute::ListDownloads(_) => storage_route(app, "list_downloads", request),
+        WdRoute::DeleteDownload(_) => storage_route(app, "delete_download", request),
+        WdRoute::ClearDownloads(_) => storage_route(app, "clear_downloads", request),
+        WdRoute::ListPreferences(_) => storage_route(app, "list_preferences", request),
+        WdRoute::SetPreference(_) => storage_route(app, "set_preference", request),
+        WdRoute::RemovePreference(_) => storage_route(app, "remove_preference", request),
         WdRoute::WindowHandles(_) => value_response(Json::Array(
             (0..app.tabs.len())
                 .map(|index| Json::String(index.to_string()))
@@ -666,6 +737,29 @@ fn dispatch_session_command(
             value_response(Json::Null)
         }
         _ => WdError::unknown_command("the route is not session-scoped").to_response(),
+    }
+}
+
+/// The storage-route shape (leg 177 — the D179/D181 recorded
+/// refinement's seat — the downloads + preferences WebDriver routes):
+/// the body rides the shared MCP tool gate (the [`parse_command`]
+/// vocabulary — one gate, both surfaces; the `/input` route's
+/// `parse_input_arguments` shape extends) and the execution rides the
+/// shared [`dispatch_command`] vocabulary (the D49 discipline). The
+/// gate failure fails closed 400 (the invalid-argument band); the
+/// dispatch failure rides 500 (the SetUrl/Input posture).
+fn storage_route(app: &mut WindowApp, tool: &str, request: &HttpRequest) -> WdOutcome {
+    let body = match parse_body_json(request) {
+        Ok(body) => body,
+        Err(err) => return err.to_response(),
+    };
+    let command = match parse_command(tool, &body) {
+        Ok(command) => command,
+        Err(err) => return WdError::invalid_argument(err).to_response(),
+    };
+    match dispatch_command(app, command) {
+        Ok(value) => value_response(value),
+        Err(err) => WdError::unknown_error(err).to_response(),
     }
 }
 
@@ -1085,6 +1179,74 @@ mod tests {
         );
         assert_eq!(classify("GET", "status"), WdRoute::UnknownCommand);
         assert_eq!(classify("GET", "/session//url"), WdRoute::UnknownCommand);
+    }
+
+    #[test]
+    fn should_classify_the_storage_route_shapes() {
+        assert_eq!(
+            classify("GET", "/session/abc/downloads"),
+            WdRoute::ListDownloads("abc".to_owned())
+        );
+        assert_eq!(
+            classify("POST", "/session/abc/downloads/delete"),
+            WdRoute::DeleteDownload("abc".to_owned())
+        );
+        assert_eq!(
+            classify("POST", "/session/abc/downloads/clear"),
+            WdRoute::ClearDownloads("abc".to_owned())
+        );
+        assert_eq!(
+            classify("GET", "/session/abc/preferences"),
+            WdRoute::ListPreferences("abc".to_owned())
+        );
+        assert_eq!(
+            classify("POST", "/session/abc/preferences/set"),
+            WdRoute::SetPreference("abc".to_owned())
+        );
+        assert_eq!(
+            classify("POST", "/session/abc/preferences/remove"),
+            WdRoute::RemovePreference("abc".to_owned())
+        );
+    }
+
+    #[test]
+    fn should_report_method_not_allowed_when_the_storage_routes_meet_a_bad_method() {
+        assert_eq!(
+            classify("DELETE", "/session/abc/downloads"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("GET", "/session/abc/downloads/delete"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("PUT", "/session/abc/downloads/clear"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("POST", "/session/abc/preferences"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("GET", "/session/abc/preferences/set"),
+            WdRoute::MethodNotAllowed
+        );
+        assert_eq!(
+            classify("DELETE", "/session/abc/preferences/remove"),
+            WdRoute::MethodNotAllowed
+        );
+    }
+
+    #[test]
+    fn should_report_unknown_command_when_the_storage_path_is_unlisted() {
+        assert_eq!(
+            classify("GET", "/session/abc/downloads/nope"),
+            WdRoute::UnknownCommand
+        );
+        assert_eq!(
+            classify("GET", "/session/abc/preferences/nope"),
+            WdRoute::UnknownCommand
+        );
     }
 
     #[test]

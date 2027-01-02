@@ -19337,6 +19337,190 @@ mod tests {
     }
 
     #[test]
+    fn should_drive_the_downloads_when_the_webdriver_storage_routes_ride() {
+        let store = memory_store();
+        let first = store
+            .add_download("http://d.test/a", "a", 1_000)
+            .expect("the seed lands");
+        store
+            .add_download("http://d.test/b", "b", 2_000)
+            .expect("the seed lands");
+        let mut app = app_over_with("<body><p>x</p></body>", None, Some(store), BTreeMap::new());
+        let mut sessions = WdSessionStore::new();
+        let session = sessions.create(app.active_tab);
+        // The listing rides the shared vocabulary (the newest-first order).
+        let target = format!("/session/{session}/downloads");
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        let downloads = value
+            .get("downloads")
+            .and_then(Json::as_array)
+            .expect("the listing rides");
+        assert_eq!(downloads.len(), 2, "both seeds ride");
+        assert_eq!(
+            downloads[0].get("url"),
+            Some(&Json::String("http://d.test/b".to_owned())),
+            "the newest rides first"
+        );
+        // The delete rides the known id (the body rides the shared gate).
+        let delete_target = format!("/session/{session}/downloads/delete");
+        let request = webdriver_request(
+            "POST",
+            &delete_target,
+            Some(&format!(r#"{{"id":"{first}"}}"#)),
+        );
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(value.get("removed"), Some(&Json::String(first.clone())));
+        // The unknown id fails closed (the dispatch's honest report).
+        let request = webdriver_request("POST", &delete_target, Some(r#"{"id":"nope"}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 500, "the unknown id fails closed");
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value.get("error"),
+            Some(&Json::String("unknown error".to_owned()))
+        );
+        // The listing observes the deletion.
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value
+                .get("downloads")
+                .and_then(Json::as_array)
+                .expect("the listing rides")
+                .len(),
+            1,
+            "the deletion landed"
+        );
+        // The clear empties the rest.
+        let clear_target = format!("/session/{session}/downloads/clear");
+        let request = webdriver_request("POST", &clear_target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(value.get("cleared"), Some(&Json::Bool(true)));
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value
+                .get("downloads")
+                .and_then(Json::as_array)
+                .expect("the listing rides")
+                .len(),
+            0,
+            "the clear landed"
+        );
+        // The dangling session fails closed.
+        let request = webdriver_request("GET", "/session/nope/downloads", None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 404);
+    }
+
+    #[test]
+    fn should_drive_the_preferences_when_the_webdriver_storage_routes_ride() {
+        let mut app = app_over_with(
+            "<body><p>x</p></body>",
+            None,
+            Some(memory_store()),
+            BTreeMap::new(),
+        );
+        let mut sessions = WdSessionStore::new();
+        let session = sessions.create(app.active_tab);
+        // The listing rides the known-keys vocabulary (unset rides null).
+        let target = format!("/session/{session}/preferences");
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(value.get("theme"), Some(&Json::Null));
+        for (key, _) in SETTINGS_KEYS {
+            assert!(value.get(key).is_some(), "{key} rides");
+        }
+        // The set rides the known key + the value.
+        let set_target = format!("/session/{session}/preferences/set");
+        let request = webdriver_request(
+            "POST",
+            &set_target,
+            Some(r#"{"key":"theme","value":"dark"}"#),
+        );
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(value.get("key"), Some(&Json::String("theme".to_owned())));
+        assert_eq!(value.get("value"), Some(&Json::String("dark".to_owned())));
+        // The listing observes the write.
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(value.get("theme"), Some(&Json::String("dark".to_owned())));
+        // The unknown key fails closed (the shared gate's vocabulary).
+        let request = webdriver_request("POST", &set_target, Some(r#"{"key":"nope","value":"x"}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 400);
+        // The empty trimmed value fails closed toward remove.
+        let request = webdriver_request(
+            "POST",
+            &set_target,
+            Some(r#"{"key":"theme","value":"   "}"#),
+        );
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 400);
+        // The remove rides (the idempotent shape).
+        let remove_target = format!("/session/{session}/preferences/remove");
+        let request = webdriver_request("POST", &remove_target, Some(r#"{"key":"theme"}"#));
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(
+            value.get("removed"),
+            Some(&Json::String("theme".to_owned()))
+        );
+        // The listing observes the removal (the unset key rides null).
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 200);
+        let value = outcome.body.get("value").expect("the value rides");
+        assert_eq!(value.get("theme"), Some(&Json::Null));
+        // The dangling session fails closed.
+        let request = webdriver_request("GET", "/session/nope/preferences", None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 404);
+    }
+
+    #[test]
+    fn should_skip_the_window_validation_when_the_storage_routes_ride_a_dangling_handle() {
+        let mut app = app_over_with(
+            "<body><p>x</p></body>",
+            None,
+            Some(memory_store()),
+            BTreeMap::new(),
+        );
+        let mut sessions = WdSessionStore::new();
+        // The handle dangles (the tab closed outside the session).
+        let session = sessions.create(app.tabs.len());
+        let target = format!("/session/{session}/downloads");
+        let request = webdriver_request("GET", &target, None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(
+            outcome.status, 200,
+            "the storage commands ride the app-level seam (the MCP surface's posture — no window state rides; the D49 one-vocabulary discipline: the two surfaces cannot drift)"
+        );
+        // The window-riding route still validates the handle (the exception is storage-specific).
+        let request = webdriver_request("GET", &format!("/session/{session}/url"), None);
+        let outcome = handle_request(&mut app, &mut sessions, &request);
+        assert_eq!(outcome.status, 404, "the window routes still validate");
+    }
+
+    #[test]
     fn should_accept_a_fresh_session_when_the_first_client_disconnects() {
         let mut app = app_over("<title>Ctl</title>ctl");
         app.control = Some(ControlListener::bind(0).expect("the bind succeeds"));
